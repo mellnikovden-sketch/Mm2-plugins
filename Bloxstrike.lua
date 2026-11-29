@@ -2841,20 +2841,30 @@ do
         return net and net.C4
     end
     local function refreshObjective()
-        showToggle(ui.esp, "BOMB ESP", controls.esp, false)
-        showToggle(ui.timer, "BOMB TIMER", controls.timer, false)
-        local p = packets()
-        local available = p and p.StartDefuse and type(p.StartDefuse.Send)=="function" and p.Defused and type(p.Defused.Send)=="function"
-        showToggle(ui.defuse, "AUTO DEFUSE", controls.defuse, controls.defuse and not available)
-        showToggle(ui.plant, "AUTO PLANT", controls.plant, controls.plant and not (state.rapid and state.rapid.ready))
+        local failures={}
+        local function attempt(name,fn,...)
+            local ok,value=pcall(fn,...)
+            if not ok then failures[#failures+1]=name..": "..tostring(value);return nil end
+            return value
+        end
+        attempt("bomb ESP control",showToggle,ui.esp,"BOMB ESP",controls.esp,false)
+        attempt("bomb timer control",showToggle,ui.timer,"BOMB TIMER",controls.timer,false)
+        local available=attempt("defuse remotes",function()
+            local p=packets()
+            return p and p.StartDefuse and type(p.StartDefuse.Send)=="function" and p.Defused and type(p.Defused.Send)=="function"
+        end)
+        attempt("defuse control",showToggle,ui.defuse,"AUTO DEFUSE",controls.defuse,controls.defuse and not available)
+        attempt("plant control",showToggle,ui.plant,"AUTO PLANT",controls.plant,controls.plant and not (state.rapid and state.rapid.ready))
+        if #failures>0 then error(table.concat(failures," | "),0) end
     end
     for key, item in pairs(ui) do
         bindClick(item,function()
             controls[key] = not controls[key]
-            refreshObjective()
+            local ok,err=pcall(refreshObjective)
+            if not ok then warn("[NOIR / Objective / settings] "..tostring(err)) end
         end)
     end
-    refreshObjective()
+    do local ok,err=pcall(refreshObjective);if not ok then warn("[NOIR / Objective / settings] "..tostring(err)) end end
 
      
     local marker = Instance.new("TextLabel")
@@ -4944,7 +4954,7 @@ do
         Bloom=false,BloomIntensity=1,BloomSize=24,BloomThreshold=2,
         ColorCorrection=false,Tint=Color3.new(1,1,1),Saturation=0,Brightness=0,Contrast=0,
         Tracers=false,TracerColor=Color3.fromRGB(120,255,170),TracerWidth=0.05,TracerLife=1.2,
-        Impacts=false,ImpactColor=Color3.fromRGB(255,180,90),ImpactLife=3,
+        Impacts=false,ImpactColor=Color3.fromRGB(255,180,90),ImpactLife=3,SourceImpacts=false,SourceImpactStatus="off",
         Triggerbot=false,TriggerPart="Any",TriggerDelay=0.12,TriggerRange=2000,
         TriggerMulti=false,TriggerParts={Head=true,Chest=true,Stomach=true,Arms=true},TriggerReaction=0,TriggerScoped=false,
         TriggerDamageEnabled=false,TriggerMinDamage=20,TriggerChanceEnabled=false,TriggerMinChance=70,TriggerStatus="off",
@@ -5001,7 +5011,57 @@ do
         part.CFrame=CFrame.lookAt((a+b)/2,b)
         marker(part,q.TracerLife)
     end
+    local sourceImpacts={};local impactFailed=false
+    local function clearSourceImpacts()
+        for i=#sourceImpacts,1,-1 do
+            local item=sourceImpacts[i];sourceImpacts[i]=nil
+            pcall(item.part.Destroy,item.part)
+        end
+    end
+    function q.SetSourceImpacts(value)
+        q.SourceImpacts=value==true;impactFailed=false;clearSourceImpacts()
+        q.SourceImpactStatus=q.SourceImpacts and "waiting for bullet impacts" or "off"
+    end
+    local function sourceImpact(pos)
+        if impactFailed or not gui.Parent then return end
+        local part
+        local ok,err=pcall(function()
+            local life=tonumber(q.ImpactLife) or 3
+            if life~=life or math.abs(life)==math.huge then life=3 end
+            life=math.clamp(life,1,30)
+            part=Instance.new("Part");part.Name="NoirSourceImpact";part.Transparency=1
+            part.Size=Vector3.new(0.05,0.05,0.05);part.CFrame=CFrame.new(pos)
+            local box=Instance.new("BoxHandleAdornment");box.Name="NoirImpactBox";box.Adornee=part
+            box.Size=Vector3.new(0.35,0.35,0.35);box.CFrame=CFrame.new();box.AlwaysOnTop=true
+            box.ZIndex=10;box.Color3=q.ImpactColor;box.Transparency=0;box.Visible=true;box.Parent=part
+            marker(part,life+0.5)
+            if #sourceImpacts>=120 then
+                local oldest=table.remove(sourceImpacts,1);pcall(oldest.part.Destroy,oldest.part)
+            end
+            sourceImpacts[#sourceImpacts+1]={part=part,box=box,born=os.clock(),life=life}
+        end)
+        if not ok then
+            if part then pcall(part.Destroy,part) end
+            impactFailed=true;clearSourceImpacts();q.SourceImpactStatus="unavailable; toggle to retry"
+            warn("[NOIR / Bullet impact] "..tostring(err))
+        else q.SourceImpactStatus="active (local effect)" end
+    end
+    local function stepSourceImpacts(now)
+        if not q.SourceImpacts or not q.Impacts then
+            clearSourceImpacts()
+            if q.SourceImpacts and not impactFailed then q.SourceImpactStatus="waiting for bullet impacts" end
+            return
+        end
+        for i=#sourceImpacts,1,-1 do
+            local item=sourceImpacts[i]
+            local fraction=(now-item.born)/item.life
+            if not item.part.Parent or fraction<0 or fraction>=1 then
+                pcall(item.part.Destroy,item.part);table.remove(sourceImpacts,i)
+            else item.box.Transparency=math.clamp(fraction,0,1) end
+        end
+    end
     local function impact(pos)
+        if q.SourceImpacts then sourceImpact(pos);return end
         local part=Instance.new("Part");part.Name="NoirBulletImpact";part.Color=q.ImpactColor
         part.Shape=Enum.PartType.Ball;part.Size=Vector3.new(0.22,0.22,0.22);part.CFrame=CFrame.new(pos)
         marker(part,q.ImpactLife)
@@ -5017,7 +5077,7 @@ do
         for _,hit in ipairs(hits) do
             if type(hit)=="table" and typeof(hit.Position)=="Vector3" then
                 count+=1;if q.Tracers then tracer(pos,hit.Position) end
-                if q.Impacts and not hit.Exit then impact(hit.Position) end
+                if q.Impacts and (q.SourceImpacts or not hit.Exit) then impact(hit.Position) end
                 pos=hit.Position
                 if count>=12 then break end
             end
@@ -5380,9 +5440,13 @@ do
     local con
     con=RunService.Heartbeat:Connect(function()
         if not gui.Parent then
-            con:Disconnect();cleanup();for _,p in ipairs(made) do pcall(p.Destroy,p) end;table.clear(made);return
+            con:Disconnect();pcall(clearSourceImpacts);cleanup();for _,p in ipairs(made) do pcall(p.Destroy,p) end;table.clear(made);return
         end
         local now=os.clock()
+        if q.SourceImpacts or #sourceImpacts>0 then
+            local ok,err=pcall(stepSourceImpacts,now)
+            if not ok then impactFailed=true;pcall(clearSourceImpacts);q.SourceImpactStatus="unavailable; toggle to retry";warn("[NOIR / Bullet impact] "..tostring(err)) end
+        end
         if now-lastStep>=0.1 then
             lastStep=now
             local ok,err=pcall(lighting)
@@ -6041,30 +6105,56 @@ end
 do
 (function()
     local Lighting=game:GetService("Lighting")
-    local q={Sky=false,SkyPreset="Jungle",Weather=false,WeatherType="Snow",WeatherColor=Color3.fromRGB(235,255,245),WeatherRate=250,
+    local q={Sky=false,SkyPreset="Jungle",SkyStatus="off",Weather=false,WeatherType="Snow",WeatherColor=Color3.fromRGB(235,255,245),WeatherRate=250,WeatherStatus="off",
         ViewOffset=false,ViewX=0,ViewY=0,ViewZ=0}
     state.worldExtras=q
     local names={"SkyboxBk","SkyboxDn","SkyboxFt","SkyboxLf","SkyboxRt","SkyboxUp"}
     local presets={
         Jungle={214399891,214399887,214399894,214405668,214399899,214399889},
         Blossom={271042516,271077243,271042556,271042310,271042467,271077958},
-        ["Red night"]={401664839,401664862,401664960,401664881,401664936},
+        ["Red night"]={401664839,401664862,401664960,401664881,401664901,401664936},
         Purple={13694952867,13694968325,13694980654,13694998113,13695002700,13695007103},
         Foggy={1370717244,1370717336,1370717438,1370717567,1370717698,1370717782}}
     local customSkyAssets={Galaxy=15983996673,Anime=13107361022,Minecraft=2758029221}
     local hiddenSkies={};local sky,skyPreset
     local requests,responses={},{};local loading=0;local closed=false;local closedAt=0;local lastSkyWarning=0
-    local function hideOriginalSkies()
+    local function hideOriginalSkies(except)
         for _,child in ipairs(Lighting:GetChildren()) do
-            if child~=sky and child:IsA("Sky") then hiddenSkies[child]=child.Parent;child.Parent=nil end
+            if child~=sky and child~=except and child:IsA("Sky") then hiddenSkies[child]=child.Parent;child.Parent=nil end
         end
     end
     local function restoreSky()
-        if sky then sky:Destroy();sky=nil;skyPreset=nil end
-        for object,parent in pairs(hiddenSkies) do
-            pcall(function() if object.Parent==nil and parent then object.Parent=parent end end)
-            hiddenSkies[object]=nil
+        local failed=false
+        if sky then
+            local ok=pcall(sky.Destroy,sky)
+            if ok then sky=nil;skyPreset=nil else failed=true end
         end
+        for object,parent in pairs(hiddenSkies) do
+            local ok=pcall(function()if object.Parent==nil and parent then object.Parent=parent end end)
+            if ok then hiddenSkies[object]=nil else failed=true end
+        end
+        return not failed
+    end
+    local function commitSky(candidate,name)
+        local before={};for object in pairs(hiddenSkies) do before[object]=true end
+        local ok,err=pcall(function()
+            candidate.Name="NoirCustomSky";candidate.Parent=Lighting
+            hideOriginalSkies(candidate)
+        end)
+        if not ok then
+            pcall(candidate.Destroy,candidate)
+            for object,parent in pairs(hiddenSkies) do
+                if not before[object] then
+                    local restored=pcall(function()if object.Parent==nil and parent then object.Parent=parent end end)
+                    if restored then hiddenSkies[object]=nil end
+                end
+            end
+            return false,err
+        end
+        local previous=sky;sky=candidate;skyPreset=name
+        if previous and previous~=candidate then pcall(previous.Destroy,previous) end
+        q.SkyStatus="active (assets unconfirmed)"
+        return true
     end
     local function cleanupLoaded(objects)
         if type(objects)~="table" then return end
@@ -6091,23 +6181,23 @@ do
             end
             cleanupLoaded(response.objects)
             if newSky then
-                 
-                local ok=pcall(function()
-                    hideOriginalSkies()
-                    newSky.Name="NoirCustomSky";newSky.Parent=Lighting
-                    if sky then sky:Destroy() end
-                    sky=newSky;skyPreset=response.name
-                end)
-                if not ok then pcall(function()newSky:Destroy()end);restoreSky() end
-            elseif selected and os.clock()-lastSkyWarning>10 then
-                lastSkyWarning=os.clock();warn("[NOIR / Sky] Asset недоступен или не содержит Sky: "..response.name)
+                local ok,err=commitSky(newSky,response.name)
+                if not ok then
+                    q.SkyStatus="unavailable; retrying"
+                    if os.clock()-lastSkyWarning>10 then lastSkyWarning=os.clock();warn("[NOIR / World / sky] "..tostring(err)) end
+                end
+            elseif selected then
+                q.SkyStatus="asset unavailable; retrying"
+                if os.clock()-lastSkyWarning>10 then
+                    lastSkyWarning=os.clock();warn("[NOIR / Sky] Asset недоступен или не содержит Sky: "..response.name)
+                end
             end
         end
     end
     local function requestSky(name,id,now)
         local last=requests[name]
         if loading>=2 or (last and now-last<12) then return end
-        requests[name]=now;loading+=1
+        requests[name]=now;loading+=1;q.SkyStatus="loading asset"
         task.spawn(function()
              
             local ok,objects=pcall(function()return game:GetObjects("rbxassetid://"..tostring(id))end)
@@ -6115,59 +6205,79 @@ do
         end)
     end
     local function updateSky()
-        if not q.Sky then restoreSky();return end
+        if not q.Sky then
+            q.SkyStatus=restoreSky() and "off" or "restore incomplete; retrying"
+            return
+        end
         local id=customSkyAssets[q.SkyPreset]
         if id then
-            if sky and sky.Parent and skyPreset==q.SkyPreset then hideOriginalSkies();return end
+            if sky and sky.Parent and skyPreset==q.SkyPreset then hideOriginalSkies();q.SkyStatus="active (assets unconfirmed)";return end
             requestSky(q.SkyPreset,id,os.clock());return
         end
         local ids=presets[q.SkyPreset] or presets.Jungle
-        hideOriginalSkies()
-        if not sky or not sky.Parent or skyPreset~=q.SkyPreset then
-            if sky then sky:Destroy() end
-            sky=Instance.new("Sky");sky.Name="NoirCustomSky"
-            for i,property in ipairs(names) do sky[property]="rbxassetid://"..tostring(ids[i]) end
-            sky.Parent=Lighting;skyPreset=q.SkyPreset
+        if sky and sky.Parent and skyPreset==q.SkyPreset then hideOriginalSkies();q.SkyStatus="active (assets unconfirmed)";return end
+        local candidate
+        local ok,err=pcall(function()
+            candidate=Instance.new("Sky")
+            for i,property in ipairs(names) do
+                if type(ids[i])~="number" then error("missing sky face: "..property) end
+                candidate[property]="rbxassetid://"..tostring(ids[i])
+            end
+        end)
+        if not ok then
+            if candidate then pcall(candidate.Destroy,candidate) end
+            q.SkyStatus="unavailable; retrying";error(err,0)
         end
+        local committed,why=commitSky(candidate,q.SkyPreset)
+        if not committed then q.SkyStatus="unavailable; retrying";error(why,0) end
     end
-    local part,emitter,weatherType,weatherColor,weatherRate
+    local part,emitter,weatherType,weatherColor,weatherRate,volumeMode
     local function stopWeather()
-        if part then part:Destroy();part=nil;emitter=nil end
-        weatherType=nil;weatherColor=nil;weatherRate=nil
+        if part then pcall(part.Destroy,part) end
+        part=nil;emitter=nil;weatherType=nil;weatherColor=nil;weatherRate=nil;volumeMode=nil
     end
     local function updateWeather()
-        if not q.Weather then stopWeather();return end
+        if not q.Weather then stopWeather();q.WeatherStatus="off";return end
         local cam=Workspace.CurrentCamera
-        if not cam then return end
-        if not part or not part.Parent then
-            if part then part:Destroy() end
+        if not cam then q.WeatherStatus="waiting for camera";return end
+        if not part or not part.Parent or not emitter or not emitter.Parent then
+            stopWeather()
             part=Instance.new("Part");part.Name="NoirWeather";part.Anchored=true;part.CanCollide=false;part.CanTouch=false;part.CanQuery=false;part.Transparency=1
-            part.Size=Vector3.new(260,1,260);part.Parent=Workspace
+            part.Size=Vector3.new(260,140,260);part.Parent=Workspace
             emitter=Instance.new("ParticleEmitter");emitter.Name="NoirWeatherEmitter";emitter.Parent=part
-            emitter.EmissionDirection=Enum.NormalId.Bottom;emitter.LightInfluence=0;emitter.LightEmission=0.4
-            pcall(function()emitter.Shape=Enum.ParticleEmitterShape.Box;emitter.ShapeStyle=Enum.ParticleEmitterShapeStyle.Volume end)
-            weatherType=nil
+            emitter.EmissionDirection=Enum.NormalId.Bottom;emitter.LightInfluence=0;emitter.LightEmission=0.4;emitter.LockedToPart=false
+            volumeMode=pcall(function()emitter.Shape=Enum.ParticleEmitterShape.Box;emitter.ShapeStyle=Enum.ParticleEmitterShapeStyle.Volume end)
+            if not volumeMode then part.Size=Vector3.new(90,1,90) end
+            pcall(function()emitter.Orientation=Enum.ParticleOrientation.FacingCamera;emitter.Brightness=1 end)
         end
-        part.CFrame=CFrame.new(cam.CFrame.Position+Vector3.new(0,60,0))
+        local look=cam.CFrame.LookVector
+        local horizontal=Vector3.new(look.X,0,look.Z)
+        horizontal=horizontal.Magnitude>=0.05 and horizontal.Unit or Vector3.new(0,0,-1)
+        part.CFrame=CFrame.new(cam.CFrame.Position+horizontal*(volumeMode and 57.2 or 10)+Vector3.new(0,volumeMode and 44 or 12,0))
         if weatherType~=q.WeatherType or weatherColor~=q.WeatherColor or weatherRate~=q.WeatherRate then
-            weatherType=q.WeatherType;weatherColor=q.WeatherColor;weatherRate=q.WeatherRate
+            local rate=tonumber(q.WeatherRate) or 250
+            if rate~=rate or math.abs(rate)==math.huge then rate=250 end
+            rate=math.clamp(rate,20,900)
             emitter.Color=ColorSequence.new(q.WeatherColor)
             emitter.Texture=q.WeatherType=="Stars" and "rbxasset://textures/particles/sparkles_main.dds" or "rbxasset://textures/particles/smoke_main.dds"
-            emitter.Rate=q.WeatherType=="Stars" and math.max(10,q.WeatherRate*0.4) or q.WeatherRate
+            emitter.Rate=q.WeatherType=="Stars" and math.max(10,rate*0.4) or rate
             if q.WeatherType=="Stars" then
                 emitter.Lifetime=NumberRange.new(6,9);emitter.Speed=NumberRange.new(4,8);emitter.Acceleration=Vector3.new(1,-3,0.6)
                 emitter.SpreadAngle=Vector2.new(16,16);emitter.Rotation=NumberRange.new(0,360);emitter.RotSpeed=NumberRange.new(-14,14)
                 emitter.Size=NumberSequence.new(0.5);emitter.Transparency=NumberSequence.new(0);emitter.LightEmission=0.15
             elseif q.WeatherType=="Sakura" then
-                emitter.Lifetime=NumberRange.new(5,10);emitter.Speed=NumberRange.new(5,10);emitter.Acceleration=Vector3.new(4,-5,2)
+                emitter.Lifetime=NumberRange.new(5,7);emitter.Speed=NumberRange.new(5,10);emitter.Acceleration=Vector3.new(4,-5,2)
                 emitter.SpreadAngle=Vector2.new(40,40);emitter.Rotation=NumberRange.new(0,360);emitter.RotSpeed=NumberRange.new(-80,80)
-                emitter.Size=NumberSequence.new(0.5);emitter.Transparency=NumberSequence.new(0.15);emitter.LightEmission=0.4
+                emitter.Size=NumberSequence.new(0.5);emitter.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,0.15),NumberSequenceKeypoint.new(0.85,0.25),NumberSequenceKeypoint.new(1,1)});emitter.LightEmission=0.4
             else
                 emitter.Lifetime=NumberRange.new(4,6);emitter.Speed=NumberRange.new(6,12);emitter.Acceleration=Vector3.new(2,-6,1)
                 emitter.SpreadAngle=Vector2.new(35,35);emitter.Rotation=NumberRange.new(0,360);emitter.RotSpeed=NumberRange.new(-40,40)
-                emitter.Size=NumberSequence.new(0.55);emitter.Transparency=NumberSequence.new(0.2);emitter.LightEmission=0.4
+                emitter.Size=NumberSequence.new(0.55);emitter.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,0.2),NumberSequenceKeypoint.new(0.8,0.3),NumberSequenceKeypoint.new(1,1)});emitter.LightEmission=0.4
             end
+            emitter:Emit(math.clamp(math.floor(rate*0.16),30,140))
+            weatherType=q.WeatherType;weatherColor=q.WeatherColor;weatherRate=q.WeatherRate
         end
+        q.WeatherStatus=volumeMode and "active (local; visibility unconfirmed)" or "active (fallback; visibility unconfirmed)"
     end
     local offsets,offsetOriginal,offsetApplied
     local function restoreOffsets()
@@ -6192,7 +6302,7 @@ do
         local values={["X Offset"]=q.ViewX,["Y Offset"]=q.ViewY,["Z Offset"]=q.ViewZ}
         for key,value in pairs(values) do current[key]=value;offsetApplied[key]=value end
     end
-    local last,lastWarn=0,0;local con
+    local last=0;local warnAt={};local nextWeatherRetry,nextSkyRetry=0,0;local con
     con=RunService.Heartbeat:Connect(function()
         if not gui.Parent and not closed then
             closed=true;closedAt=os.clock();pcall(restoreSky);pcall(stopWeather);pcall(restoreOffsets)
@@ -6203,9 +6313,19 @@ do
             return
         end
         local now=os.clock();if now-last<0.2 then return end;last=now
-        for _,fn in ipairs({updateSky,updateWeather,updateOffsets}) do
-            local ok,err=pcall(fn)
-            if not ok and now-lastWarn>5 then lastWarn=now;warn("[NOIR / World] "..tostring(err)) end
+        for _,step in ipairs({{"sky",updateSky},{"weather",updateWeather},{"viewmodel",updateOffsets}}) do
+            local name,fn=step[1],step[2]
+            local ready=(name~="weather" or not q.Weather or now>=nextWeatherRetry)
+                and (name~="sky" or not q.Sky or now>=nextSkyRetry)
+            if ready then
+                local ok,err=pcall(fn)
+                if not ok then
+                    if name=="weather" then pcall(stopWeather);q.WeatherStatus="unavailable; retrying";nextWeatherRetry=now+2
+                    elseif name=="sky" then q.SkyStatus="unavailable; retrying";nextSkyRetry=now+2 end
+                    if now-(warnAt[name] or -math.huge)>5 then warnAt[name]=now;warn("[NOIR / World / "..name.."] "..tostring(err)) end
+                elseif name=="weather" then nextWeatherRetry=0
+                elseif name=="sky" then nextSkyRetry=0 end
+            end
         end
     end)
 end)()
@@ -31090,6 +31210,8 @@ local function buildAirflow()
     slider(bulletFx,"Bullet tracer width",0.01,0.2,0.01,sh.TracerWidth," st",function(v)sh.TracerWidth=v end)
     slider(bulletFx,"Bullet tracer life",0.2,4,0.1,sh.TracerLife," s",function(v)sh.TracerLife=v end)
     bulletFx:CreateToggle({Name="Bullet impacts",Desc="Local ray data; requires bullet hook",CurrentValue=false,Callback=function(v)sh.Impacts=v end})
+    bulletFx:CreateToggle({Name="Source-style bullet impacts",Desc="Opt-in: fading local impact boxes including exit points; requires Bullet impacts",CurrentValue=false,Callback=sh.SetSourceImpacts})
+    bulletFx:CreateLabel({Text="Bullet impacts: off",Update=function()return "Bullet impacts: "..sh.SourceImpactStatus end,UpdateRate=0.5})
     bulletFx:CreateColorPicker({Name="Bullet impact color",Color=sh.ImpactColor,Callback=function(v)sh.ImpactColor=v end})
     slider(bulletFx,"Bullet impact life",1,30,1,sh.ImpactLife," s",function(v)sh.ImpactLife=v end)
 
@@ -31197,8 +31319,10 @@ local function buildAirflow()
     local skyPanel=left(skyPage,"Skybox","cloud")
     skyPanel:CreateToggle({Name="Custom skybox",Desc="Galaxy / Anime / Minecraft require access to Roblox assets",CurrentValue=false,Callback=function(v)worldExtra.Sky=v end})
     dropdown(skyPanel,"Skybox preset",{"Jungle","Blossom","Red night","Purple","Foggy","Galaxy","Anime","Minecraft"},worldExtra.SkyPreset,function(v)worldExtra.SkyPreset=v end)
+    skyPanel:CreateLabel({Text="Skybox: off",Update=function()return "Skybox: "..worldExtra.SkyStatus end,UpdateRate=0.5})
     local weather=right(skyPage,"Weather effects","sparkles")
     weather:CreateToggle({Name="World weather",Desc="Local particles around the camera",CurrentValue=false,Callback=function(v)worldExtra.Weather=v end})
+    weather:CreateLabel({Text="Weather: off",Update=function()return "Weather: "..worldExtra.WeatherStatus end,UpdateRate=0.5})
     dropdown(weather,"Weather type",{"Snow","Sakura","Stars"},worldExtra.WeatherType,function(v)worldExtra.WeatherType=v end)
     weather:CreateColorPicker({Name="Weather color",Color=worldExtra.WeatherColor,Callback=function(v)worldExtra.WeatherColor=v end})
     slider(weather,"Weather rate",20,900,10,worldExtra.WeatherRate,"/s",function(v)worldExtra.WeatherRate=v end)
