@@ -23,6 +23,7 @@ local config = {
     visibilityCheck = true,
     teamCheck = true,
     originRadius = 6, -- плавная настройка от 0 до 9 studs
+    silentVerifyTargets = false,
     silentHitboxSelection = false, silentParts = {Head=true,Chest=true,Stomach=true,Arms=true}, silentPreferred = "Head",
     silentFovLimit = false, silentFovAngle = 30, -- полуразмер конуса в градусах; выключено = прежние 360°
 }
@@ -672,20 +673,97 @@ end
 
 -- Приоритет выбранных игроков не запрещает остальных: fallback на доступную цель.
 local preferredPlayers={picked={}};state.preferredPlayers=preferredPlayers
-local function isPreferredPlayer(model)
-    local owner=Players:FindFirstChild(model.Name)
+local function isPreferredPlayer(model,owners)
+    local owner=(owners and owners[model]) or Players:FindFirstChild(model.Name)
     return owner~=nil and preferredPlayers.picked[owner.UserId]==true
 end
-local function preferredFirst(models)
+local function preferredFirst(models,owners)
     if next(preferredPlayers.picked)==nil then return models end
     local ordered={}
-    for _,model in ipairs(models) do if isPreferredPlayer(model) then ordered[#ordered+1]=model end end
-    for _,model in ipairs(models) do if not isPreferredPlayer(model) then ordered[#ordered+1]=model end end
+    for _,model in ipairs(models) do if isPreferredPlayer(model,owners) then ordered[#ordered+1]=model end end
+    for _,model in ipairs(models) do if not isPreferredPlayer(model,owners) then ordered[#ordered+1]=model end end
     return ordered
+end
+
+-- Дополнительная проверка цели включается отдельно, чтобы старый Silent Aim
+-- сохранял подтверждённое пользователем поведение по умолчанию.
+local silentSafety={stats=nil,error=nil};state.silentSafety=silentSafety
+local silentRoster={at=-math.huge,folder=nil,models={},owners={}}
+local silentShields=setmetatable({},{__mode="k"})
+local function silentModels(folder,now)
+    if not config.silentVerifyTargets then return folder:GetChildren(),nil end
+    if silentRoster.folder==folder and now-silentRoster.at>=0 and now-silentRoster.at<0.1 then return silentRoster.models,silentRoster.owners end
+    local models,owners,seen={},{},{}
+    for i,model in ipairs(folder:GetChildren()) do
+        if i>512 then break end
+        if model:IsA("Model") then seen[model]=true;models[#models+1]=model end
+    end
+    for i,player in ipairs(Players:GetPlayers()) do
+        if i>256 then break end
+        local model=player.Character
+        if model and model.Parent and model:IsA("Model") and model:IsDescendantOf(Workspace) then
+            owners[model]=player
+            if not seen[model] then seen[model]=true;models[#models+1]=model end
+        end
+    end
+    local bots=state.aaBots
+    if bots and type(bots.refresh)=="function" then pcall(bots.refresh,now) end
+    silentRoster.at=now;silentRoster.folder=folder;silentRoster.models=models;silentRoster.owners=owners
+    return models,owners
+end
+local function silentCandidate(model,own,ffa,mine,now,owners,stats)
+    if not config.silentVerifyTargets then return isEnemy(model,own,ffa,mine) end
+    local function reject(reason)
+        if stats and stats[reason]~=nil then stats[reason]+=1 end
+        return false
+    end
+    if not model:IsA("Model") or not model.Parent or not model:IsDescendantOf(Workspace) then return reject("hidden") end
+    local bots=state.aaBots
+    local bot=model:GetAttribute("Bot")==true and bots and bots.byCombatant and bots.byCombatant[model:GetAttribute("CombatantId")] or nil
+    local owner=bot or (owners and owners[model]) or Players:FindFirstChild(model.Name)
+    if model==own or model.Name==localPlayer.Name or owner==localPlayer then return false end
+    if model:GetAttribute("ClientCharacterPresentationVisible")==false then return reject("hidden") end
+    if tostring(model:GetAttribute("Dead"))=="true" or model:GetAttribute("Invincible")==true then return reject("dead") end
+    local hp=tonumber(model:GetAttribute("Health"));if hp and hp<=0 then return reject("dead") end
+    if owner then
+        if owner:GetAttribute("Dead")==true or owner:GetAttribute("Invincible")==true or (tonumber(owner:GetAttribute("Health")) or 1)<=0 then return reject("dead") end
+        if owner:IsA("Player") then
+            local current=owner.Character
+            if current and current~=model and current.Parent and current:IsDescendantOf(Workspace) then return reject("duplicate") end
+        end
+    elseif model:GetAttribute("Health")==nil then return false end
+    if config.teamCheck and not ffa then
+        local other=owner and owner:GetAttribute("Team") or teamOf(model)
+        if mine==nil or other==nil or mine==other then return false end
+    end
+    local cached=silentShields[model]
+    if not cached or now<cached.at or now-cached.at>=0.1 then
+        local ok,shield=pcall(model.FindFirstChildWhichIsA,model,"ForceField",true)
+        cached={at=now,blocked=not ok or shield~=nil,available=ok};silentShields[model]=cached
+    end
+    if cached.blocked then return reject(cached.available and "shield" or "unavailable") end
+    if stats then stats.eligible+=1 end
+    return true
+end
+function silentSafety.GetStatus()
+    if not config.silentVerifyTargets then return "off" end
+    if not config.enabled then return "enable Silent Aim" end
+    if silentSafety.error then return "selection error" end
+    local x=silentSafety.stats;if not x then return "waiting" end
+    local msg=string.format("%d eligible · %d duplicate · %d shielded",x.eligible,x.duplicate,x.shield)
+    if x.unavailable>0 then msg=msg.." · shield check unavailable" end
+    return msg
 end
 
 local losParams = RaycastParams.new()
 losParams.FilterType = Enum.RaycastFilterType.Exclude
+local silentLOSBase={}
+local function silentLOSFor(model,characters)
+    if not config.silentVerifyTargets or not config.visibilityCheck then return end
+    local exclusions=table.clone(silentLOSBase)
+    if not model:IsDescendantOf(characters) then exclusions[#exclusions+1]=model end
+    losParams.FilterDescendantsInstances=exclusions
+end
 
 -- Автопробитие учитывает реальные расчёты игры и значение Penetration оружия.
 -- Это выбор пробиваемой цели, а не обещание пробить любую поверхность.
@@ -870,7 +948,7 @@ local function rageChance(weapon,part,distance,offset)
     local angle=math.atan2(radius,math.max(distance,0.01));local half=math.rad(spread*0.5)
     return math.clamp((angle/half)^2*100,0,100)
 end
-local function selectRageTarget(characters,ownCharacter,freeForAll,myTeam,origin,look,camera,now,minDot)
+local function selectRageTarget(models,owners,ownCharacter,freeForAll,myTeam,origin,look,camera,now,minDot,stats,characters)
     local weapon=rageWeapon();local needsDamage=rage.MinimumEnabled or rage.WallMinimumEnabled or rage.BodyLethal or rage.Priority=="Highest damage"
     if needsDamage and not weapon then rage.Status="waiting for weapon damage data";return nil end
     if rage.ChanceEnabled and not weapon then rage.Status="waiting for spread data";return nil end
@@ -883,8 +961,9 @@ local function selectRageTarget(characters,ownCharacter,freeForAll,myTeam,origin
         for _,group in ipairs(silentGroupOrder) do if group~=preferred and selected[group] then groups[#groups+1]=group end end
     else groups={"Head","Chest","Stomach"} end
     local partsBudget=0
-    for _,model in ipairs(preferredFirst(characters:GetChildren())) do
-        if isEnemy(model,ownCharacter,freeForAll,myTeam) then
+    for _,model in ipairs(preferredFirst(models,owners)) do
+        if silentCandidate(model,ownCharacter,freeForAll,myTeam,now,owners,stats) then
+            silentLOSFor(model,characters)
             local hp=tonumber(model:GetAttribute("Health"));if not hp or hp>0 then
                 local ordered=groups
                 if rage.BodyLethal and hp and weapon then
@@ -952,7 +1031,7 @@ local function selectRageTarget(characters,ownCharacter,freeForAll,myTeam,origin
                     local distance=(candidate.Position-origin).Magnitude
                     local rank=rage.Priority=="Closest" and -distance or rage.Priority=="Lowest health" and -(hp or math.huge)
                         or rage.Priority=="Highest damage" and candidateDamage or candidateDot
-                    local preferred=isPreferredPlayer(model)
+                    local preferred=isPreferredPlayer(model,owners)
                     if (preferred and not bestPreferred) or (preferred==bestPreferred and (rank>bestRank or (rank==bestRank and candidateDot>bestDot))) then
                         best,bestOffset,bestRank,bestDot,bestDamage,bestChance=candidate,candidateOffset,rank,candidateDot,candidateDamage,candidateChance
                         bestPreferred=preferred
@@ -968,35 +1047,46 @@ end
 local function selectTarget()
     local camera = Workspace.CurrentCamera
     local characters = Workspace:FindFirstChild("Characters")
+    silentSafety.stats=nil;silentSafety.error=nil
     if not camera or not characters or tostring(localPlayer:GetAttribute("Dead")) == "true" then return nil end
     local ownCharacter = characters:FindFirstChild(localPlayer.Name) or localPlayer.Character
     if not ownCharacter or not ownCharacter.Parent then return nil end
+    if config.silentVerifyTargets then
+        local hp=tonumber(ownCharacter:GetAttribute("Health"))
+        if not ownCharacter:IsDescendantOf(Workspace) or ownCharacter:GetAttribute("Dead")==true or (hp and hp<=0) then return nil end
+    end
     local origin, look = camera.CFrame.Position, camera.CFrame.LookVector
     local myTeam = localPlayer:GetAttribute("Team") or teamOf(ownCharacter)
     local freeForAll = string.find(tostring(Workspace:GetAttribute("Gamemode")), "Deathmatch", 1, true) ~= nil
     local best, bestDot = nil, -math.huge
     local minDot=config.silentFovLimit and math.cos(math.rad(math.clamp(tonumber(config.silentFovAngle) or 30,1,180))) or -math.huge
     local now = os.clock()
+    local models,owners=silentModels(characters,now)
+    local stats=config.silentVerifyTargets and {eligible=0,duplicate=0,shield=0,unavailable=0,dead=0,hidden=0} or nil
+    silentSafety.stats=stats
     if config.visibilityCheck then
         local exclusions = {camera, characters}
+        if config.silentVerifyTargets and not ownCharacter:IsDescendantOf(characters) then exclusions[#exclusions+1]=ownCharacter end
         local debris = Workspace:FindFirstChild("Debris")
         local stash = Workspace:FindFirstChild("ThirdPersonWeaponStash")
         if debris then table.insert(exclusions, debris) end
         if stash then table.insert(exclusions, stash) end
         losParams.FilterDescendantsInstances = exclusions
+        if config.silentVerifyTargets then silentLOSBase=exclusions end
     end
     if rage.MinimumEnabled or rage.WallMinimumEnabled or rage.BodyLethal or rage.Multipoint or rage.ChanceEnabled or rage.Priority~="Crosshair" then
-        return selectRageTarget(characters,ownCharacter,freeForAll,myTeam,origin,look,camera,now,minDot)
+        return selectRageTarget(models,owners,ownCharacter,freeForAll,myTeam,origin,look,camera,now,minDot,stats,characters)
     end
     rage.Status="off"
     local bestPreferred=false
-    for _, character in ipairs(preferredFirst(characters:GetChildren())) do
-        if isEnemy(character, ownCharacter, freeForAll, myTeam) then
+    for _, character in ipairs(preferredFirst(models,owners)) do
+        if silentCandidate(character,ownCharacter,freeForAll,myTeam,now,owners,stats) then
+            silentLOSFor(character,characters)
             local hp = tonumber(character:GetAttribute("Health"))
             if not hp or hp>0 then
                 if config.silentHitboxSelection then
                     local part,score=selectSilentPart(character,origin,look,camera,now,minDot)
-                    local preferred=isPreferredPlayer(character)
+                    local preferred=isPreferredPlayer(character,owners)
                     if part and ((preferred and not bestPreferred) or (preferred==bestPreferred and score>bestDot)) then best,bestDot,bestPreferred=part,score,preferred end
                 else
                     -- Прежний вариант остаётся без изменений, пока выбор хитбоксов выключен.
@@ -1007,7 +1097,7 @@ local function selectTarget()
                         local distance = delta.Magnitude
                         if distance > 0.01 and distance <= config.maxDistance then
                             local score = look:Dot(delta.Unit)
-                            local preferred=isPreferredPlayer(character)
+                            local preferred=isPreferredPlayer(character,owners)
                             if ((preferred and not bestPreferred) or (preferred==bestPreferred and score>bestDot)) and score>=minDot then
                                 local blocked = config.visibilityCheck and Workspace:Raycast(origin, delta, losParams)
                                 local reachable = not blocked
@@ -1032,6 +1122,7 @@ RunService.Heartbeat:Connect(function()
         return
     end
     local ok, result, offset = pcall(selectTarget)
+    if not ok and config.silentVerifyTargets then silentSafety.error=tostring(result) end
     state.target = ok and result or nil
     state.ragePoint = ok and result and offset and {part=result,offset=offset} or nil
 end)
@@ -1596,36 +1687,57 @@ task.spawn(function()
 end)
 
 -- Общий ограничитель Auto Scope: один вызов для обоих циклов.
+local scopeGuard={RequireAim=false,Status="off"};state.scopeGuard=scopeGuard
 local function requestScope(weapon, now)
-    if now-(state.scopeLastCall or -math.huge)<0.35 then return nil end
-    state.scopeLastCall=now
+    if state.scopeLastWeapon==weapon and now-(state.scopeLastCall or -math.huge)<0.35 then return nil end
+    state.scopeLastWeapon=weapon;state.scopeLastCall=now
     local ok,result=pcall(weapon.scope,weapon,true)
     return ok and result~=false
+end
+local function clearScopeWait()
+    state.scopeWeapon,state.scopeWaitAt=nil,nil
 end
 
 -- Auto Shoot вызывает обычную функцию оружия; без цели или Silent Aim не стреляет.
 local nextAutoAttempt = 0
 local lastAutoWarning = 0
 RunService.Heartbeat:Connect(function()
-    if not extras.autoShoot or not config.enabled or not state.ready or not state.target or not state.target.Parent then return end
+    if not extras.autoShoot or not config.enabled or not state.ready or not state.target or not state.target.Parent then
+        clearScopeWait();scopeGuard.Status=scopeGuard.RequireAim and "waiting for Auto Shoot and target" or "off";return
+    end
     local controller = state.rapid and state.rapid.controller
-    if not controller then return end
+    if not controller then clearScopeWait();scopeGuard.Status=scopeGuard.RequireAim and "waiting for weapon" or "off";return end
     local now = os.clock()
     if now < nextAutoAttempt then return end
     local ok, weapon = pcall(controller.peekCurrentEquippedForMovement)
     if not ok or type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed
         or weapon.IsReloading or weapon.IsShooting or type(weapon.shoot) ~= "function"
-        or (tonumber(weapon.Rounds) or 1) <= 0 then return end
+        or (tonumber(weapon.Rounds) or 1) <= 0 then
+        clearScopeWait();scopeGuard.Status=scopeGuard.RequireAim and "weapon not ready" or "off";return
+    end
     local properties = weapon.Properties
-    if extras.autoScope and type(properties)=="table" and (properties.HasScope or properties.AimingOptions=="SniperScope") and not weapon.IsAiming and type(weapon.scope)=="function" then
-        if state.scopeWeapon~=weapon then state.scopeWeapon=weapon;state.scopeWaitAt=now end
-        if now-(state.scopeWaitAt or now)<1.2 then
-            local scoped=requestScope(weapon,now)
-            if scoped~=false then nextAutoAttempt=now+0.15;return end
+    local hasScope=type(properties)=="table" and (properties.HasScope or properties.AimingOptions=="SniperScope")
+    if extras.autoScope and hasScope and ((scopeGuard.RequireAim and weapon.IsAiming~=true) or (not scopeGuard.RequireAim and not weapon.IsAiming)) then
+        if type(weapon.scope)=="function" then
+            if state.scopeWeapon~=weapon then state.scopeWeapon=weapon;state.scopeWaitAt=now end
+            if scopeGuard.RequireAim then
+                local scoped=requestScope(weapon,now)
+                scopeGuard.Status=scoped==false and "scope call failed; fire blocked" or "waiting for weapon aiming flag"
+                nextAutoAttempt=now+0.15;return
+            elseif now-(state.scopeWaitAt or now)<1.2 then
+                local scoped=requestScope(weapon,now)
+                if scoped~=false then nextAutoAttempt=now+0.15;return end
+            end
+        elseif scopeGuard.RequireAim then
+            clearScopeWait();scopeGuard.Status="scope method unavailable; fire blocked";return
         end
     else
-        state.scopeWeapon,state.scopeWaitAt=nil,nil
+        clearScopeWait()
     end
+    if not scopeGuard.RequireAim then scopeGuard.Status="off"
+    elseif not extras.autoScope then scopeGuard.Status="enable Auto scope"
+    elseif not hasScope then scopeGuard.Status="weapon has no scope"
+    else scopeGuard.Status="weapon aiming flag true" end
     local modes = type(properties) == "table" and properties.FireModes
     local primary = type(modes) == "table" and modes.Primary
     local delay = tonumber(type(primary) == "table" and primary.FireRate)
@@ -1639,20 +1751,133 @@ RunService.Heartbeat:Connect(function()
     end
 end)
 
--- Auto Reload: обычная перезарядка при пустом магазине, не чаще раза в секунду.
-local nextReload = 0
+-- Auto Reload: порог 0 сохраняет прежнюю перезарядку при пустом магазине.
+local autoReload={Threshold=0,Status="off"};state.autoReload=autoReload
+local mobileReloadGuard={Enabled=false,Known=false,Held=false,Status="off"};state.mobileReloadGuard=mobileReloadGuard
+local nextReload=0
+local reloadTracked,reloadSeq,reloadShotAt=nil,nil,nil
 RunService.Heartbeat:Connect(function()
-    if not extras.autoReload or os.clock() < nextReload then return end
-    local controller = state.rapid and state.rapid.controller
-    if not controller or type(controller.peekCurrentEquippedForMovement) ~= "function" then return end
-    local ok, weapon = pcall(controller.peekCurrentEquippedForMovement)
-    if not ok or type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed
-        or weapon.IsReloading or tonumber(weapon.Rounds) ~= 0 or type(weapon.reload) ~= "function" then return end
-    if (tonumber(weapon.Capacity) or 0) <= 0 and Workspace:GetAttribute("Gamemode") ~= "Deathmatch" then return end
-    nextReload = os.clock() + 1
-    local worked, err = pcall(weapon.reload, weapon)
-    if not worked then warn("[Auto Reload] " .. tostring(err)) end
+    if not extras.autoReload then
+        autoReload.Status="off";reloadTracked,reloadSeq,reloadShotAt=nil,nil,nil;return
+    end
+    local now=os.clock()
+    local controller=state.rapid and state.rapid.controller
+    if not controller or type(controller.peekCurrentEquippedForMovement)~="function" then
+        autoReload.Status="waiting for weapon controller";reloadTracked,reloadSeq,reloadShotAt=nil,nil,nil;return
+    end
+    local ok,weapon=pcall(controller.peekCurrentEquippedForMovement)
+    if not ok or type(weapon)~="table" or weapon.Player~=localPlayer or weapon.IsDestroyed or type(weapon.reload)~="function" then
+        autoReload.Status="waiting for weapon";reloadTracked,reloadSeq,reloadShotAt=nil,nil,nil;return
+    end
+    if weapon~=reloadTracked then
+        reloadTracked,reloadSeq,reloadShotAt=weapon,weapon.ShotSeq,nil
+    else
+        local seq=weapon.ShotSeq
+        if seq~=nil and reloadSeq~=nil and seq~=reloadSeq then reloadShotAt=now end
+        reloadSeq=seq
+    end
+    if now<nextReload then autoReload.Status="cooldown";return end
+    if weapon.IsReloading then autoReload.Status="reloading";return end
+    local rounds=tonumber(weapon.Rounds)
+    if not rounds or rounds~=rounds or rounds<0 then autoReload.Status="ammo data unavailable";return end
+    local threshold=math.clamp(math.floor(tonumber(autoReload.Threshold) or 0),0,30)
+    if rounds>threshold then autoReload.Status="above threshold";return end
+    if rounds>0 then
+        -- Непустой магазин — новая опция: не прерываем известное действие или свежий выстрел.
+        local props=weapon.Properties
+        local maximum=type(props)=="table" and tonumber(props.Rounds) or nil
+        if type(props)~="table" or props.Class~="Weapon" or not maximum or maximum~=maximum or maximum<=0 then
+            autoReload.Status="partial reload: magazine data unavailable";return
+        end
+        if rounds>=maximum then autoReload.Status="magazine full";return end
+        if weapon.IsEquipped==false or weapon.IsShooting or weapon.IsAdjustingSuppressor or weapon.IsChargeFiring
+            or (reloadShotAt and now-reloadShotAt<0.35) then autoReload.Status="waiting for weapon action";return end
+        if mobileReloadGuard.Enabled then
+            if not mobileReloadGuard.Known then autoReload.Status="mobile fire state unknown";return end
+            if mobileReloadGuard.Held then autoReload.Status="waiting for mobile fire release";return end
+        end
+        local mouseOk,mouseHeld=pcall(UserInputService.IsMouseButtonPressed,UserInputService,Enum.UserInputType.MouseButton1)
+        if mouseOk and mouseHeld then autoReload.Status="waiting for fire release";return end
+    end
+    if (tonumber(weapon.Capacity) or 0)<=0 and Workspace:GetAttribute("Gamemode")~="Deathmatch" then
+        autoReload.Status="no reserve ammo";return
+    end
+    nextReload=now+1
+    local worked,result=pcall(weapon.reload,weapon)
+    if not worked then autoReload.Status="reload call failed";warn("[Auto Reload] "..tostring(result))
+    elseif result==false then autoReload.Status="reload declined"
+    else autoReload.Status="reload requested (unconfirmed)" end
 end)
+
+-- Необязательная защита мобильной частичной перезарядки. Пока событие отпускания
+-- или нажатия не наблюдалось, частичная перезарядка не считается безопасной.
+do
+    local module,original,wrapper=nil,nil,nil
+    local active=false;local uncertain=false;local nextProbe=0;local generation=0
+    local function detach()
+        generation+=1;active=false;mobileReloadGuard.Known=false;mobileReloadGuard.Held=false
+        if not module then return end
+        local current=rawget(module,"SetManualFireHeld")
+        if current==wrapper then
+            local ok=pcall(function()module.SetManualFireHeld=original end)
+            if not ok or rawget(module,"SetManualFireHeld")~=original then uncertain=true end
+        else
+            -- Другой код мог обернуть наш метод. Не затираем его и не ставим второй хук.
+            uncertain=true
+        end
+        module,original,wrapper=nil,nil,nil
+    end
+    function mobileReloadGuard.SetEnabled(value)
+        mobileReloadGuard.Enabled=value==true
+        if not mobileReloadGuard.Enabled then detach();mobileReloadGuard.Status="off"
+        else mobileReloadGuard.Known=false;mobileReloadGuard.Held=false;mobileReloadGuard.Status="waiting for auto reload";nextProbe=0 end
+    end
+    local function install()
+        if uncertain then mobileReloadGuard.Status="hook state uncertain; rejoin";return end
+        local controllers=ReplicatedStorage:FindFirstChild("Controllers")
+        local node=controllers and controllers:FindFirstChild("MobileAutoShootController")
+        if not node or not node:IsA("ModuleScript") then mobileReloadGuard.Status="mobile controller unavailable";return end
+        local ok,value=pcall(require,node)
+        if not ok or type(value)~="table" then mobileReloadGuard.Status="mobile controller unavailable";return end
+        local fn=rawget(value,"SetManualFireHeld")
+        if type(fn)~="function" then mobileReloadGuard.Status="mobile fire method unavailable";return end
+        local myGeneration=generation+1
+        local candidate=function(held,...)
+            if active and generation==myGeneration then
+                if type(held)=="boolean" then mobileReloadGuard.Known=true;mobileReloadGuard.Held=held
+                else mobileReloadGuard.Known=false end
+            end
+            return fn(held,...)
+        end
+        local wrote=pcall(function()value.SetManualFireHeld=candidate end)
+        local actual=rawget(value,"SetManualFireHeld")
+        if actual==candidate then
+            module,original,wrapper=value,fn,candidate;generation=myGeneration;active=true
+            mobileReloadGuard.Status="waiting for mobile fire event"
+        else
+            -- Не повторяем неоднозначную замену метода автоматически.
+            if actual~=fn then uncertain=true end
+            mobileReloadGuard.Status=uncertain and "hook state uncertain; rejoin" or "mobile method is readonly"
+            if not wrote then uncertain=true end
+        end
+    end
+    local conn
+    conn=RunService.Heartbeat:Connect(function()
+        if not gui.Parent then detach();conn:Disconnect();return end
+        if not mobileReloadGuard.Enabled or not extras.autoReload or (tonumber(autoReload.Threshold) or 0)<=0 then
+            if module then detach() end
+            if mobileReloadGuard.Enabled then mobileReloadGuard.Status="enable Auto reload and set threshold above zero" end
+            return
+        end
+        if module then
+            if rawget(module,"SetManualFireHeld")~=wrapper then detach();mobileReloadGuard.Status="hook changed; rejoin";return end
+            mobileReloadGuard.Status=mobileReloadGuard.Known and (mobileReloadGuard.Held and "mobile fire held" or "mobile fire released") or "waiting for mobile fire event"
+            return
+        end
+        local now=os.clock();if now<nextProbe then return end;nextProbe=now+2
+        install()
+    end)
+end
 
 -- Insta Reload: находим класс независимо от наличия оружия при запуске.
 -- Пока класс или сеть недоступны, обычный reload не блокируется.
@@ -1670,7 +1895,8 @@ end
 do
     local radarButton=makeToggle("RADAR",40)
     local hitsButton=makeToggle("HIT LOG",41)
-    local hudState={radar=false,hits=false,range=500}
+    local hudState={radar=false,hits=false,range=500,EstimateDamage=false,DamageStatus="off",
+        ObservedHitHealth=false,SeparateEventLogs=false,LogImpact=true,LogKill=true,GroupHitParts=false,ExpandedKillLog=false}
     state.hud=hudState
     local function refreshHud()
         showToggle(radarButton,"RADAR",hudState.radar,false)
@@ -1847,18 +2073,19 @@ end
         refreshHud()
     end)
     local function arrange()
-        for index,item in ipairs(notes) do item.Position=UDim2.new(1,-222,0,90+(index-1)*35) end
+        for index,item in ipairs(notes) do item.Position=UDim2.new(1,-item.Size.X.Offset-16,0,90+(index-1)*35) end
     end
-    local function notifyText(message)
+    local function notifyText(message,estimated)
         if not hudState.hits or not gui.Parent then return end
         local card=Instance.new("Frame")
-        card.Name,card.Size= "NoirHitNotice",UDim2.fromOffset(206,30)
+        card.Name,card.Size= "NoirHitNotice",UDim2.fromOffset(estimated and 320 or 206,30)
         card.BackgroundColor3,card.BackgroundTransparency,card.BorderSizePixel,card.ZIndex,card.Parent=Color3.fromRGB(14,25,17),0.08,0,7,gui
         round(card,7)
         local edge=Instance.new("UIStroke")
         edge.Color,edge.Transparency,edge.Parent=Color3.fromRGB(110,157,119),0.3,card
         local text=label(card,message,UDim2.new(1,-16,1,0),UDim2.fromOffset(8,0),10)
         text.TextColor3,text.ZIndex=Color3.fromRGB(212,238,219),8
+        if estimated then text.TextScaled=true end
         table.insert(notes,1,card)
         while #notes>4 do table.remove(notes):Destroy() end
         arrange()
@@ -1871,18 +2098,108 @@ end
         if type(value)~="string" then value=default end
         return (value:gsub("[%c<>]", "?"):sub(1,limit))
     end
+    local function allowLog(killed)
+        if not hudState.SeparateEventLogs then return true end
+        return killed and hudState.LogKill or (not killed and hudState.LogImpact)
+    end
     local function notify(model,before,after)
+        if not allowLog(after<=0) then return end
         notifyText(string.format("HP Δ / %s · -%d · %d HP",clean(model.Name,"?",24),math.floor(before-after+0.5),math.max(0,math.floor(after+0.5))))
     end
-    state.noteGameHit=function(player,packet)
-        local name=clean(player and (player.DisplayName or player.Name),"?",24)
-        local part=clean(packet.HitPartName,"body",18)
-        notifyText("HIT / "..name.." · "..part)
+    local function actorName(actor,default)
+        if not actor then return clean(default,"?",24) end
+        local ok,display=pcall(function()return actor.DisplayName end)
+        if not ok or type(display)~="string" or display=="" then
+            local good,value=pcall(actor.GetAttribute,actor,"DisplayName")
+            display=good and value or nil
+        end
+        if type(display)~="string" or display=="" then
+            local good,value=pcall(function()return actor.Name end);display=good and value or nil
+        end
+        return clean(display,default,24)
     end
-    state.noteGameKill=function(player,packet)
-        local name=clean(player and (player.DisplayName or player.Name),"player "..tostring(packet.Victim),24)
+    -- Оценка по текущему оружию, не подтверждение серверного урона и не реальный HP.
+    local function impactPartName(packet)
+        if type(packet.HitPartName)=="string" then return packet.HitPartName end
+        local got,hit=pcall(function()return packet.Instance end)
+        if got and typeof(hit)=="Instance" then
+            local ok,name=pcall(function()return hit.Name end)
+            if ok and type(name)=="string" then return name end
+        end
+        return nil
+    end
+    local hitPartLabels={Head="head",UpperTorso="chest",Torso="chest",LowerTorso="stomach",HumanoidRootPart="body",
+        LeftUpperArm="left arm",LeftLowerArm="left arm",LeftHand="left arm",["Left Arm"]="left arm",
+        RightUpperArm="right arm",RightLowerArm="right arm",RightHand="right arm",["Right Arm"]="right arm",
+        LeftUpperLeg="left leg",LeftLowerLeg="left leg",LeftFoot="left leg",["Left Leg"]="left leg",
+        RightUpperLeg="right leg",RightLowerLeg="right leg",RightFoot="right leg",["Right Leg"]="right leg"}
+    local function estimateImpact(actor,packet,model,position)
+        local part=damageKeys[impactPartName(packet)]
+        if not part or not actor or not model then return nil end
+        local controller=state.rapid and state.rapid.controller
+        local getter=controller and controller.peekCurrentEquippedForMovement
+        if type(getter)~="function" then return nil end
+        local ok,weapon=pcall(getter)
+        if not ok or type(weapon)~="table" or weapon.Player~=localPlayer or weapon.IsDestroyed then return nil end
+        local props=weapon.Properties;local per=type(props)=="table" and props.DamagePerPart
+        local damage=type(per)=="table" and tonumber(per[part]) or nil
+        if not damage or damage~=damage or damage<=0 or damage>10000 then return nil end
+        local modifier=tonumber(props.RangeModifier) or 1
+        if modifier~=modifier or modifier<0 or modifier>1 then return nil end
+        if modifier~=1 then
+            local own=localPlayer.Character
+            local root=own and (own.PrimaryPart or own:FindFirstChild("HumanoidRootPart") or own:FindFirstChild("Head"))
+            if not root or not root:IsA("BasePart") or typeof(position)~="Vector3" then return nil end
+            local distance=(root.Position-position).Magnitude
+            if distance~=distance or distance==math.huge then return nil end
+            damage*=modifier^(math.max(distance,0)/100)
+        end
+        if packet.IsWallbang==true then damage*=math.clamp(tonumber(props.WallbangMultiplier) or 1,0,1) end
+        local armor,helmet=rageArmor(actor,model)
+        if armor>0 and (part~="Head" or helmet or packet.WasHelmetHeadshot==true) then
+            local reduced=damage*math.clamp(tonumber(props.ArmorPenetration) or 1,0,1)
+            damage=math.max(0,(damage-reduced)*0.5>armor and damage-armor/0.5 or reduced)
+        end
+        if damage~=damage or damage==math.huge then return nil end
+        return math.max(1,math.floor(damage+0.5))
+    end
+    -- Наблюдаемое HP может относиться к моменту до или после события, не вычитаем оценку урона.
+    local function observedHealth(model)
+        if not model then return nil end
+        local ok,value=pcall(healthOf,model)
+        value=ok and tonumber(value) or nil
+        if not value or value~=value or value<0 or value>100000 then return nil end
+        return math.floor(value+0.5)
+    end
+    state.noteGameHit=function(actor,packet,model,position)
+        if not allowLog(false) then return end
+        local name=actorName(actor,"?")
+        local useEstimate=hudState.EstimateDamage and hudState.hits
+        local useGroups=hudState.GroupHitParts and hudState.hits
+        local rawPart=(useEstimate or useGroups) and impactPartName(packet) or packet.HitPartName
+        local part=clean(useGroups and (hitPartLabels[rawPart] or (type(rawPart)=="string" and string.lower(rawPart))) or rawPart,"body",18)
+        local suffix=""
+        if useEstimate then
+            local ok,damage=pcall(estimateImpact,actor,packet,model,position)
+            if ok and damage then suffix=" · DMG ~"..damage;hudState.DamageStatus="estimate from current weapon"
+            else suffix=" · DMG ?";hudState.DamageStatus="weapon / hit data unavailable" end
+        end
+        local showHealth=hudState.ObservedHitHealth and hudState.hits
+        if showHealth then
+            local hp=observedHealth(model)
+            suffix..=hp~=nil and (" · HP obs "..hp) or " · HP obs ?"
+        end
+        notifyText("HIT / "..name.." · "..part..suffix,useEstimate or showHealth)
+    end
+    state.noteGameKill=function(actor,packet)
+        if not allowLog(true) then return end
+        local name=actorName(actor,"player "..tostring(packet.Victim))
         local weapon=clean(packet.Weapon,"?",18)
-        notifyText("KILL / "..name.." · "..weapon..(packet.Headshot==true and " · HEAD" or ""))
+        local flags={}
+        for _,flag in ipairs({{"Headshot","HEAD"},{"NoScope","NO-SCOPE"},{"Wallbang","WALL"},{"Blind","BLIND"},{"Smoke","SMOKE"},{"Jump","JUMP"}}) do
+            if packet[flag[1]]==true then flags[#flags+1]=flag[2] end
+        end
+        notifyText("KILL / "..name.." · "..weapon..(#flags>0 and " · "..table.concat(flags,", ") or ""),hudState.ExpandedKillLog and hudState.hits)
     end
     -- Сопоставляем локальный луч и последующее уменьшение HP; автор урона не подтверждён сервером.
     state.noteLocalRay=function(result)
@@ -1998,7 +2315,7 @@ end
 
 -- Movement: прыжковая команда игры и камера от третьего лица.
 do
-    local movement = {bhop=false, autoStrafe=false, slowWalk=false, third=false, collision=true, distance=8, bhopReady=false, thirdReady=false}
+    local movement = {bhop=false, autoStrafe=false, slowWalk=false, third=false, collision=true, distance=8, bhopReady=false, thirdReady=false, sourceStyle=false}
     state.movement = movement
     local bhopButton = makeToggle("BHOP", 30)
     local thirdButton = makeToggle("THIRD PERSON", 31)
@@ -2016,6 +2333,16 @@ do
 
     -- MovementV2 input: сохраняем штатную логику Bhop и изменяем только нужные поля команды.
     local lastGroundPulse,lastStrafeYaw,strafeSide = false,nil,1
+    local sourceCharacter=nil
+    function movement.SetSourceStyle(value)
+        movement.sourceStyle=value==true;lastGroundPulse=false;lastStrafeYaw=nil;strafeSide=1;sourceCharacter=nil
+    end
+    function movement.GetSourceStatus()
+        if not movement.sourceStyle then return "Source movement: off" end
+        if not movement.bhopReady or not movement.hookActive then return "Source movement: waiting for input hook" end
+        if not movement.lastInputAt or os.clock()-movement.lastInputAt>2 then return "Source movement: waiting for sampled input" end
+        return "Source movement: input sampled (not game-validated)"
+    end
     local context={alive=false,character=nil,blocked=true};movement.context=context
     local lastMovementContext=0;local movementContextConnection
     movementContextConnection=RunService.Heartbeat:Connect(function()
@@ -2027,10 +2354,23 @@ do
         end)
         if not ok then context.blocked=true end
     end)
-    local function editCommand(character, command)
-        if type(character)~="table" or type(command)~="table" or not context.alive or context.blocked then lastGroundPulse=false;lastStrafeYaw=nil;return end
+    local function editCommand(character, command, snapshot)
+        if type(character)~="table" or type(command)~="table" or not context.alive or context.blocked then lastGroundPulse=false;lastStrafeYaw=nil;sourceCharacter=nil;return end
         if character.Player and character.Player~=localPlayer then return end
         if character.Character and context.character and character.Character~=context.character then return end
+        if movement.sourceStyle then
+            local current=type(snapshot)=="table" and snapshot.State or character.MovementState
+            local identity=character.Character or context.character or character
+            if identity~=sourceCharacter then sourceCharacter=identity;lastStrafeYaw=nil;strafeSide=1 end
+            if type(current)~="table" or (current.MovementMode~=nil and current.MovementMode~="Walking") then lastStrafeYaw=nil;return end
+            local grounded=current.OnGround
+            if movement.slowWalk and grounded==true and type(command.Buttons)=="number" then command.Buttons=bit32.bor(command.Buttons,4) end
+            if movement.bhop and character.JumpInputDown==true and type(grounded)=="boolean" and type(command.Buttons)=="number" then
+                command.Buttons=grounded and bit32.bor(command.Buttons,1) or bit32.band(command.Buttons,bit32.bnot(1))
+            end
+            if not movement.autoStrafe or grounded~=false then lastStrafeYaw=nil end
+            return
+        end
         local ms=type(character.MovementState)=="table" and character.MovementState or nil
         local grounded=ms and ms.OnGround
         if type(grounded)~="boolean" then grounded=character.OnGround end
@@ -2068,6 +2408,46 @@ do
         lastGroundPulse=pulse
         command.Buttons=pulse and bit32.bor(command.Buttons,1) or bit32.band(command.Buttons,bit32.bnot(1))
     end
+    -- Отдельный вариант движения по алгоритму исходника; не вмешивается в обычный режим.
+    local function applySourceStrafe(character,snapshot,command,predictionOverride)
+        if not movement.sourceStyle or not movement.autoStrafe or predictionOverride or not context.alive or context.blocked then return end
+        if type(character)~="table" or type(command)~="table" or typeof(command.Move)~="Vector2" then return end
+        if character.Player and character.Player~=localPlayer then return end
+        if character.Character and context.character and character.Character~=context.character then return end
+        local current=type(snapshot)=="table" and snapshot.State or character.MovementState
+        if type(current)~="table" or current.OnGround~=false or (current.MovementMode~=nil and current.MovementMode~="Walking") then return end
+        local velocity=current.Velocity or character.GlobalVelocity
+        local yaw=tonumber(command.LookYaw) or tonumber(current.LookYaw)
+        if typeof(velocity)~="Vector3" or not yaw or yaw~=yaw or yaw==math.huge or yaw==-math.huge then return end
+        local vx,vz=velocity.X,velocity.Z
+        if vx~=vx or vz~=vz or math.abs(vx)==math.huge or math.abs(vz)==math.huge then return end
+        local move=command.Move
+        if move.X~=move.X or move.Y~=move.Y or math.abs(move.X)==math.huge or math.abs(move.Y)==math.huge then return end
+        local speed=math.sqrt(vx*vx+vz*vz)
+        local previousYaw=lastStrafeYaw;lastStrafeYaw=yaw
+        if speed<=0.05 then
+            if move.Magnitude>0.001 then command.Move=move.Magnitude>1 and move.Unit or move
+            else command.Move=Vector2.new(strafeSide,0) end
+            return
+        end
+        local nx,nz=vz/speed,-vx/speed
+        local sy,cy=math.sin(yaw),math.cos(yaw)
+        local wishX,wishZ=cy*move.X+sy*move.Y,-sy*move.X+cy*move.Y
+        local sideValue=wishX*nx+wishZ*nz
+        local side
+        if math.abs(sideValue)>0.01 then side=sideValue>0 and 1 or -1
+        elseif previousYaw then
+            local delta=math.atan2(math.sin(yaw-previousYaw),math.cos(yaw-previousYaw))
+            if math.abs(delta)>0.0001 then side=delta>0 and 1 or -1 end
+        end
+        if not side then
+            local serverTick=type(snapshot)=="table" and tonumber(snapshot.ServerTick)
+            if serverTick and serverTick==serverTick and math.abs(serverTick)<math.huge then side=math.floor(serverTick)%2==0 and 1 or -1
+            else side=-strafeSide end
+        end
+        strafeSide=side
+        command.Move=Vector2.new((cy*nx-sy*nz)*side,(sy*nx+cy*nz)*side)
+    end
     local attemptedClass,attemptedFunction
     local function installBhop(class)
         if type(class)~="table" then return false end
@@ -2080,12 +2460,15 @@ do
             local results=table.pack(previous(character,...))
             if not movement.hookActive then return table.unpack(results,1,results.n) end
             movement.lastInputAt=os.clock()
-            pcall(editCommand,character,results[1])
-            local duckOverride=nil
+            local snapshot=select(1,...)
+            pcall(editCommand,character,results[1],snapshot)
+            local duckOverride,predictionOverride=nil,false
             if state.applyMovementPrediction then
-                local ok,duck=pcall(state.applyMovementPrediction,character,select(1,...),results[1])
+                local ok,duck,overrode=pcall(state.applyMovementPrediction,character,snapshot,results[1])
                 if ok and type(duck)=="boolean" then duckOverride=duck end
+                if ok and overrode==true then predictionOverride=true end
             end
+            pcall(applySourceStrafe,character,snapshot,results[1],predictionOverride)
             if state.applyAutoPeek then pcall(state.applyAutoPeek,character,results[1]) end
             if state.applyAntiAim then
                 local ok,err=pcall(state.applyAntiAim,character,results[1])
@@ -3165,6 +3548,11 @@ local function install(bullet, sendFunction)
                     if good and typeof(point)=="Vector3" then selectedPoint=point;aim+=point-target.Position end
                 end
                 local origin = oldView.Position
+                -- Selection может закончиться на другой модели; фильтр нужен именно для выбранной цели.
+                if config.silentVerifyTargets and config.visibilityCheck then
+                    local characters=Workspace:FindFirstChild("Characters")
+                    if characters and target.Parent:IsA("Model") then silentLOSFor(target.Parent,characters) end
+                end
                 local blocked = Workspace:Raycast(origin, selectedPoint-origin, losParams)
                 if not blocked then return previousRay(...) end
                 local shifted = findShiftedOrigin(origin, target, camera, selectedPoint)
@@ -4787,14 +5175,75 @@ do
         if passed+1e-6>=threshold then return picked,hitPart,hitWall,math.min(100,passed*100) end
         return nil,nil,nil,passed*100
     end
+    -- Реальные модели из Players.Character дополняют папку Characters. Все
+    -- модели остаются препятствиями луча, но неканонические копии не становятся целями.
+    local triggerRoster={at=-math.huge,folder=nil,models={},owners={}}
+    local shieldCache=setmetatable({},{__mode="k"})
+    local function triggerModels(now,folder)
+        if triggerRoster.folder==folder and now-triggerRoster.at>=0 and now-triggerRoster.at<0.1 then
+            return triggerRoster.models,triggerRoster.owners
+        end
+        local models,owners,seen={},{},{}
+        if folder then
+            for i,model in ipairs(folder:GetChildren()) do
+                if i>512 then break end
+                if model:IsA("Model") then seen[model]=true;models[#models+1]=model end
+            end
+        end
+        for i,player in ipairs(Players:GetPlayers()) do
+            if i>256 then break end
+            local model=player.Character
+            if model and model.Parent and model:IsA("Model") and model:IsDescendantOf(Workspace) then
+                owners[model]=player
+                if not seen[model] then seen[model]=true;models[#models+1]=model end
+            end
+        end
+        local bots=state.aaBots
+        if bots and type(bots.refresh)=="function" then pcall(bots.refresh,now) end
+        triggerRoster.at=now;triggerRoster.folder=folder;triggerRoster.models=models;triggerRoster.owners=owners
+        return models,owners
+    end
+    local function triggerShielded(model,now)
+        local cached=shieldCache[model]
+        if cached and now>=cached.at and now-cached.at<0.1 then return cached.blocked,cached.available end
+        local ok,shield=pcall(model.FindFirstChildWhichIsA,model,"ForceField",true)
+        local blocked=not ok or shield~=nil
+        shieldCache[model]={at=now,blocked=blocked,available=ok}
+        return blocked,ok
+    end
+    local function triggerCandidate(model,owner,own,ffa,mine,now)
+        if model==own or model.Name==localPlayer.Name or owner==localPlayer then return false,"self" end
+        if not model.Parent or not model:IsDescendantOf(Workspace) or model:GetAttribute("ClientCharacterPresentationVisible")==false then return false,"hidden" end
+        if tostring(model:GetAttribute("Dead"))=="true" or model:GetAttribute("Invincible")==true then return false,"dead" end
+        local health=tonumber(model:GetAttribute("Health"));if health and health<=0 then return false,"dead" end
+        if owner then
+            if owner:GetAttribute("Dead")==true or owner:GetAttribute("Invincible")==true or (tonumber(owner:GetAttribute("Health")) or 1)<=0 then return false,"dead" end
+            if owner:IsA("Player") then
+                local canonical=owner.Character
+                if canonical and canonical~=model and canonical.Parent and canonical:IsDescendantOf(Workspace) then return false,"duplicate" end
+            end
+        elseif model:GetAttribute("Health")==nil then return false,"unknown" end
+        if q.TriggerTeamCheck and not ffa then
+            local other=owner and owner:GetAttribute("Team") or teamOf(model)
+            if mine==nil or other==nil or mine==other then return false,"team" end
+        end
+        local blocked,available=triggerShielded(model,now)
+        if blocked then return false,available and "shield" or "shield unavailable" end
+        return true
+    end
     local function triggerStep(now)
         if not q.Triggerbot then clearTrigger();return end
+        q.TriggerFilterStatus="waiting for prerequisites"
         if q.TriggerScoped and localPlayer:GetAttribute("IsSniperScoped")~=true then clearTrigger();return end
         local cam=Workspace.CurrentCamera
         local characters=Workspace:FindFirstChild("Characters")
         local own=characters and characters:FindFirstChild(localPlayer.Name) or localPlayer.Character
         local controller=state.rapid and state.rapid.controller
-        if not (cam and characters and own and controller and type(controller.peekCurrentEquippedForMovement)=="function") then clearTrigger();return end
+        if not (cam and own and controller and type(controller.peekCurrentEquippedForMovement)=="function") then clearTrigger();return end
+        local ownHealth=tonumber(own:GetAttribute("Health"))
+        if not own.Parent or not own:IsDescendantOf(Workspace) or own:GetAttribute("Dead")==true or (ownHealth and ownHealth<=0) or localPlayer:GetAttribute("Dead")==true then
+            clearTrigger();q.TriggerStatus="waiting for alive character";return
+        end
         local ok,weapon=pcall(controller.peekCurrentEquippedForMovement)
         if not ok or type(weapon)~="table" or weapon.Player~=localPlayer or weapon.IsDestroyed or weapon.IsReloading or weapon.IsShooting or type(weapon.shoot)~="function" or (tonumber(weapon.Rounds) or 1)<=0 then clearTrigger();return end
         local props=type(weapon.Properties)=="table" and weapon.Properties or {}
@@ -4809,18 +5258,25 @@ do
         if visuals then baseIgnore[#baseIgnore+1]=visuals end
         local mine=localPlayer:GetAttribute("Team") or teamOf(own)
         local ffa=string.find(tostring(Workspace:GetAttribute("Gamemode")),"Deathmatch",1,true)~=nil
-        local targets={};local targetOf={};local characterModels={};local hitboxes={}
-        for _,model in ipairs(characters:GetChildren()) do
-            if model:IsA("Model") then characterModels[#characterModels+1]=model end
-            local health=tonumber(model:GetAttribute("Health"))
-            local owner=Players:FindFirstChild(model.Name)
-            if isEnemy(model,own,ffa,mine,q.TriggerTeamCheck) and (health==nil or health>0) and model:GetAttribute("Invincible")~=true and not (owner and owner:GetAttribute("Invincible")==true) then
+        local targets={};local targetOf={};local hitboxes={}
+        local characterModels,owners=triggerModels(now,characters)
+        local clones,shields,unavailable=0,0,0
+        for _,model in ipairs(characterModels) do
+            local bots=state.aaBots
+            local bot=model:GetAttribute("Bot")==true and bots and bots.byCombatant and bots.byCombatant[model:GetAttribute("CombatantId")] or nil
+            local owner=bot or owners[model] or Players:FindFirstChild(model.Name)
+            local eligible,reason=triggerCandidate(model,owner,own,ffa,mine,now)
+            if eligible then
                 targets[#targets+1]=model;targetOf[model]=true
                 if q.TriggerWall and state.wallReady then
                     for _,part in ipairs(model:GetChildren()) do if validTriggerPart(part) then hitboxes[#hitboxes+1]={model,part} end end
                 end
-            end
+            elseif reason=="duplicate" then clones+=1
+            elseif reason=="shield" then shields+=1
+            elseif reason=="shield unavailable" then unavailable+=1 end
         end
+        q.TriggerFilterStatus=string.format("%d eligible · %d duplicate · %d shielded",#targets,clones,shields)
+        if unavailable>0 then q.TriggerFilterStatus=q.TriggerFilterStatus.." · shield check unavailable" end
         local function characterOf(part)
             if not part then return nil end
             for _,model in ipairs(characterModels) do if part:IsDescendantOf(model) then return model end end
@@ -5007,7 +5463,7 @@ end
 do
     local q=state.gameExtras
     q.AutoBuy=false;q.BuyPrimary="none";q.BuySecondary="none";q.BuyGrenade="none";q.BuyGrenades={};q.BuyZeus=false
-    q.BuyRevision=0
+    q.BuyRevision=0;q.BuyStatus="off";q.BuyRetryErrors=false
     function q.ResetBuy()q.BuyRevision+=1 end
     local function buyArea()
         local node=ReplicatedStorage
@@ -5044,14 +5500,19 @@ do
         end
     end
     local function ownedItems(inventory)
-        local owned={}
+        local owned={};local known,hasAny,hasMeleeSlot,hasMelee=false,false,false,false
         if type(inventory.getCurrentInventory)=="function" then
             local ok,data=pcall(inventory.getCurrentInventory)
             if ok and type(data)=="table" then
+                known=true
                 for _,slot in pairs(data) do
                     if type(slot)=="table" and type(slot._items)=="table" then
+                        local melee=type(slot._settings)=="table" and slot._settings._strict_type=="Melee"
+                        if melee then hasMeleeSlot=true end
                         for _,item in pairs(slot._items) do
-                            if type(item)=="table" and item.IsDestroyed~=true and type(item.Name)=="string" then owned[item.Name]=true end
+                            if type(item)=="table" and item.IsDestroyed~=true and type(item.Name)=="string" then
+                                owned[item.Name]=true;hasAny=true;if melee then hasMelee=true end
+                            end
                         end
                     end
                 end
@@ -5062,7 +5523,7 @@ do
             local ok,item=pcall(getter)
             if ok and type(item)=="table" and type(item.Name)=="string" and item.IsDestroyed~=true then owned[item.Name]=true end
         end
-        return owned
+        return owned,known and ((hasMeleeSlot and hasMelee) or (not hasMeleeSlot and hasAny))
     end
     local function alreadyOwned(name,owned)
         if owned[name] then return true end
@@ -5073,48 +5534,101 @@ do
         end
         return false
     end
-    task.spawn(function()
-        local previousToken,queue,queued=nil,{},{}
-        local attempted,activeBuy={},false
-        local nextPurchase,lastWarning=0,0
-        while gui.Parent do
-            task.wait(0.25)
-            local phase=Workspace:GetAttribute("GameState")
-            local gameMode=Workspace:GetAttribute("Gamemode")
-            local team=localPlayer:GetAttribute("Team")
-            if not (phase=="Buy Period" or localPlayer:GetAttribute("BuyMenu")==true) or
-                not (gameMode=="Bomb Defusal" or gameMode=="Hostage Rescue") or
-                not (team=="Terrorists" or team=="Counter-Terrorists") then
-                previousToken=nil;activeBuy=false;table.clear(queue);table.clear(attempted);continue
-            end
-            if not activeBuy then activeBuy=true;table.clear(attempted) end
-            if not q.AutoBuy then previousToken=nil;table.clear(queue);continue end
-            local menu=getModule("Interface","Screens","Gameplay","Middle","BuyMenu")
-            local inventory=getModule("Controllers","InventoryController")
-            local zone=buyArea()
-            if not (menu and type(menu.purchase)=="function" and inventory and zone) then
-                if os.clock()-lastWarning>15 then lastWarning=os.clock();warn("[NOIR / Auto buy] Ждём BuyMenu, инвентарь и зону покупки") end
-                continue
-            end
-            local okInside,inside=pcall(zone,localPlayer)
-            if not okInside or inside~=true then continue end
-            local token=table.concat({tostring(phase),tostring(localPlayer:GetAttribute("CharacterGeneration")),tostring(team),tostring(q.BuyRevision)},"|")
-            if previousToken~=token then
-                previousToken=token;table.clear(queue);table.clear(queued)
-                local paths=loadout(inventory);local owned=ownedItems(inventory)
-                local requestedItems={q.BuyPrimary,q.BuySecondary,q.BuyGrenade,q.BuyZeus and "Zeus x27" or "none"}
-                for _,name in ipairs(q.BuyGrenades) do table.insert(requestedItems,name) end
-                for _,requested in ipairs(requestedItems) do
-                    local name,path=resolve(requested,paths)
-                    if name and path and not queued[name] and not attempted[name] and not alreadyOwned(name,owned) then queued[name]=true;table.insert(queue,{name,path}) end
+    local buyState={queue={},attempted={},dirty=true,team=nil,generation=nil,phase=nil,revision=nil,
+        wasOpen=false,wasInside=false,waitUntil=nil,inventoryReady=false,nextPurchase=0,lastWarning=0,character=nil,
+        unresolved=false,nextLoadoutRefresh=0}
+    local function clearQueue()table.clear(buyState.queue);buyState.dirty=true end
+    local function stepBuy(now)
+        local phase=Workspace:GetAttribute("GameState")
+        local gameMode=Workspace:GetAttribute("Gamemode")
+        local team=localPlayer:GetAttribute("Team")
+        local generation=localPlayer:GetAttribute("CharacterGeneration")
+        if team~=buyState.team or generation~=buyState.generation then
+            table.clear(buyState.attempted);buyState.waitUntil=nil;clearQueue()
+        end
+        if phase~=buyState.phase and phase=="Buy Period" then
+            table.clear(buyState.attempted);buyState.waitUntil=nil;clearQueue()
+        end
+        buyState.phase,buyState.team,buyState.generation=phase,team,generation
+        if buyState.revision~=q.BuyRevision then buyState.revision=q.BuyRevision;clearQueue() end
+        if not q.AutoBuy then
+            clearQueue();buyState.wasOpen=false;buyState.wasInside=false;buyState.waitUntil=nil;buyState.inventoryReady=false;q.BuyStatus="off";return
+        end
+        if not (gameMode=="Bomb Defusal" or gameMode=="Hostage Rescue") or not (team=="Terrorists" or team=="Counter-Terrorists") then
+            clearQueue();buyState.wasOpen=false;buyState.wasInside=false;q.BuyStatus="waiting for supported mode / team";return
+        end
+        local own=localPlayer.Character
+        if own~=buyState.character then
+            buyState.character=own;table.clear(buyState.attempted);buyState.waitUntil=nil;buyState.inventoryReady=false;clearQueue()
+        end
+        local hp=own and tonumber(own:GetAttribute("Health"))
+        if not own or not own.Parent or not own:IsDescendantOf(Workspace) or own:GetAttribute("Dead")==true or localPlayer:GetAttribute("Dead")==true or (hp and hp<=0) then
+            clearQueue();q.BuyStatus="waiting for live character";return
+        end
+        local open=phase=="Buy Period" or localPlayer:GetAttribute("BuyMenu")==true
+        if not open then clearQueue();buyState.wasOpen=false;buyState.wasInside=false;q.BuyStatus="waiting for buy window";return end
+        if not buyState.wasOpen then clearQueue() end;buyState.wasOpen=true
+        local menu=getModule("Interface","Screens","Gameplay","Middle","BuyMenu")
+        local inventory=getModule("Controllers","InventoryController")
+        local zone=buyArea()
+        if not (menu and type(menu.purchase)=="function" and inventory and zone) then
+            q.BuyStatus="waiting for buy modules"
+            if now-buyState.lastWarning>15 then buyState.lastWarning=now;warn("[NOIR / Auto buy] Ждём BuyMenu, инвентарь и зону покупки") end
+            return
+        end
+        local zoneOK,inside=pcall(zone,localPlayer)
+        if not zoneOK or inside~=true then
+            if buyState.wasInside then clearQueue() end;buyState.wasInside=false
+            q.BuyStatus=zoneOK and "outside buy zone" or "buy zone unavailable";return
+        end
+        if not buyState.wasInside then clearQueue() end;buyState.wasInside=true
+        local owned,ready=ownedItems(inventory)
+        if ready then
+            if not buyState.inventoryReady then clearQueue() end
+            buyState.waitUntil=nil;buyState.inventoryReady=true
+        else
+            buyState.inventoryReady=false
+            if not buyState.waitUntil then buyState.waitUntil=now+2 end
+            if now<buyState.waitUntil then q.BuyStatus="waiting for inventory";return end
+        end
+        if buyState.unresolved and now>=buyState.nextLoadoutRefresh then clearQueue() end
+        if buyState.dirty then
+            buyState.dirty=false;buyState.unresolved=false;buyState.nextLoadoutRefresh=now+2;table.clear(buyState.queue)
+            local paths=loadout(inventory);local queued={}
+            local requestedItems={q.BuyPrimary,q.BuySecondary,q.BuyZeus and "Zeus x27" or "none",q.BuyGrenade}
+            for _,name in ipairs(q.BuyGrenades) do table.insert(requestedItems,name) end
+            for _,requested in ipairs(requestedItems) do
+                local name,path=resolve(requested,paths)
+                if type(requested)=="string" and requested~="" and requested~="none" and not name then buyState.unresolved=true end
+                if name and path and not alreadyOwned(name,queued) and not alreadyOwned(name,buyState.attempted) and not alreadyOwned(name,owned) then
+                    queued[name]=true;table.insert(buyState.queue,{name=name,path=path,failures=0})
                 end
             end
-            if #queue>0 and os.clock()>=nextPurchase then
-                local item=table.remove(queue,1);nextPurchase=os.clock()+0.4
-                attempted[item[1]]=true
-                local ok,err=pcall(menu.purchase,item[1],item[2],false)
-                if not ok then warn("[NOIR / Auto buy] "..tostring(err)) end
-            end
+        end
+        while #buyState.queue>0 do
+            local item=buyState.queue[1]
+            if alreadyOwned(item.name,owned) or alreadyOwned(item.name,buyState.attempted) then table.remove(buyState.queue,1) else break end
+        end
+        local item=buyState.queue[1]
+        if not item then q.BuyStatus=ready and "queue complete / no equipped item" or "inventory incomplete; queue complete";return end
+        if now<buyState.nextPurchase then q.BuyStatus="purchase cooldown";return end
+        buyState.nextPurchase=now+0.4
+        local ok,result=pcall(menu.purchase,item.name,item.path,false)
+        if ok then
+            buyState.attempted[item.name]=true;table.remove(buyState.queue,1)
+            q.BuyStatus="requested "..item.name.." (unconfirmed)"
+        else
+            item.failures+=1
+            warn("[NOIR / Auto buy] "..tostring(result))
+            if not q.BuyRetryErrors or item.failures>=3 then buyState.attempted[item.name]=true;table.remove(buyState.queue,1) end
+            q.BuyStatus="purchase error; "..(q.BuyRetryErrors and item.failures<3 and "retry scheduled" or "not retried")
+        end
+    end
+    task.spawn(function()
+        while gui.Parent do
+            task.wait(0.25)
+            local ok,err=pcall(stepBuy,os.clock())
+            if not ok then q.BuyStatus="auto buy error";if os.clock()-buyState.lastWarning>5 then buyState.lastWarning=os.clock();warn("[NOIR / Auto buy] "..tostring(err)) end end
         end
     end)
 end
@@ -5123,10 +5637,10 @@ end
 do
     local q={HitMarker=false,KillMarker=false,HitFlash=false,KillFlash=false,
         HitColor=Color3.fromRGB(230,255,235),KillColor=Color3.fromRGB(255,100,100),
-        MarkerSize=14,MarkerFade=0.8,FlashPower=0.15,
+        MarkerSize=14,MarkerFade=0.8,FlashPower=0.15,WorldMarkers=false,MaskWorldMenu=false,WorldMarkerLimit=32,
         SeparateKillFeedback=false,KillMarkerSize=14,KillMarkerFade=0.8,KillFlashPower=0.15,
         SeparateFlashColors=false,HitFlashColor=Color3.fromRGB(230,255,235),KillFlashColor=Color3.fromRGB(255,100,100),
-        FlashStyle="Full screen",
+        FlashStyle="Full screen",SourceFlashTiming=false,
         Body=false,Hands=false,Weapon=false,BodyColor=Color3.fromRGB(130,255,170),HandsColor=Color3.fromRGB(130,255,170),WeaponColor=Color3.fromRGB(130,255,170),
         BodyMaterial="ForceField",HandsMaterial="ForceField",WeaponMaterial="Neon",
         GrenadePath=false,GrenadeColor=Color3.fromRGB(130,255,170),GrenadeWidth=2,GrenadeMode="Far",
@@ -5150,13 +5664,155 @@ do
         gradient.Rotation=({0,180,90,270})[i];gradient.Parent=edge;edgeFlashes[i]=edge
     end
     local startTime,showMark,showFlash,lastColor,lastKilled=0,false,false,q.HitColor,false
-    function state.showHitFeedback(_,before,after)
+    -- Тайминг source; форма краёв остаётся локальной gradient-аппроксимацией.
+    local sourceFlash={active=false,born=0,initial=0,peak=0,killed=false}
+    local function sourceFlashValue(now)
+        if not sourceFlash.active then return 0 end
+        local t=now-sourceFlash.born
+        if t<0 or t>=1.13 then return 0 end
+        local function smooth(x)x=math.clamp(x,0,1);return x*x*(3-2*x) end
+        if t<0.18 then return sourceFlash.initial+(sourceFlash.peak-sourceFlash.initial)*smooth(t/0.18) end
+        return sourceFlash.peak*(1-smooth((t-0.18)/0.95))
+    end
+    function q.SetSourceFlashTiming(value)
+        q.SourceFlashTiming=value==true
+        sourceFlash.active=false;showFlash=false
+    end
+    local worldMarks={};local worldLimit=32
+    -- При уменьшении сначала удаляем свободные слоты, затем самые старые активные.
+    function q.SetWorldMarkerLimit(value)
+        value=tonumber(value)
+        if not value or value~=value or math.abs(value)==math.huge then return end
+        worldLimit=math.clamp(math.floor(value+0.5),32,200);q.WorldMarkerLimit=worldLimit
+        while #worldMarks>worldLimit do
+            local pick,oldest=nil,math.huge
+            for i,mark in ipairs(worldMarks) do
+                if not mark.active then pick=i;break end
+                if mark.born<oldest then oldest=mark.born;pick=i end
+            end
+            if not pick then break end
+            local mark=table.remove(worldMarks,pick)
+            pcall(mark.frame.Destroy,mark.frame)
+        end
+    end
+    local function clearWorldMarks(destroy)
+        for _,mark in ipairs(worldMarks) do
+            mark.active=false;mark.frame.Visible=false
+            if destroy then mark.frame:Destroy() end
+        end
+        if destroy then table.clear(worldMarks) end
+    end
+    function q.SetWorldMarkers(value)
+        q.WorldMarkers=value==true;clearWorldMarks(false);showMark=false;cross.Visible=false
+    end
+    local function markerPosition(model,position)
+        local function valid(p)
+            return typeof(p)=="Vector3" and p.X==p.X and p.Y==p.Y and p.Z==p.Z
+                and math.abs(p.X)<math.huge and math.abs(p.Y)<math.huge and math.abs(p.Z)<math.huge
+        end
+        if valid(position) then return position end
+        if not model or not model.Parent then return nil end
+        local ok,part=pcall(function()return model:FindFirstChild("Head") or model:FindFirstChild("UpperTorso") or model.PrimaryPart end)
+        if not ok or not part then return nil end
+        local good,p=pcall(function()if part:IsA("BasePart") then return part.Position end end)
+        return good and valid(p) and p or nil
+    end
+    local function createWorldMark()
+        local frame=Instance.new("Frame");frame.Name="NoirWorldFeedbackMarker";frame.Size=UDim2.fromOffset(0,0)
+        frame.BackgroundTransparency=1;frame.Visible=false;frame.ZIndex=7;frame.Parent=overlay
+        local arms={}
+        for i=1,4 do
+            local line=Instance.new("Frame");line.BorderSizePixel=0;line.AnchorPoint=Vector2.new(0.5,0.5);line.ZIndex=8;line.Parent=frame
+            local corner=Instance.new("UICorner");corner.CornerRadius=UDim.new(1,0);corner.Parent=line
+            local stroke=Instance.new("UIStroke");stroke.Color=Color3.new(0,0,0);stroke.Thickness=1;stroke.Parent=line
+            arms[i]={line=line,stroke=stroke}
+        end
+        local mark={frame=frame,arms=arms,active=false};worldMarks[#worldMarks+1]=mark;return mark
+    end
+    local function addWorldMark(model,killed,position,now)
+        position=markerPosition(model,position);if not position then return end
+        if killed then
+            for _,mark in ipairs(worldMarks) do
+                if mark.active and not mark.killed and now-mark.born>=0 and now-mark.born<=2.5
+                    and (mark.position-position).Magnitude<=0.25 then mark.active=false;mark.frame.Visible=false end
+            end
+        end
+        local mark,oldest=nil,math.huge
+        for _,candidate in ipairs(worldMarks) do
+            if not candidate.active then mark=candidate;break end
+            if candidate.born<oldest then mark=candidate;oldest=candidate.born end
+        end
+        if #worldMarks<worldLimit and (not mark or mark.active) then mark=createWorldMark() end
+        if not mark then return end
+        local separate=killed and q.SeparateKillFeedback
+        mark.position=position;mark.killed=killed;mark.color=killed and q.KillColor or q.HitColor
+        mark.size=math.clamp(tonumber(separate and q.KillMarkerSize or q.MarkerSize) or 14,4,24)
+        mark.duration=math.clamp(tonumber(separate and q.KillMarkerFade or q.MarkerFade) or 1,0.1,5)
+        mark.born=now;mark.active=true;mark.frame.Visible=false
+    end
+    function state.showHitFeedback(model,before,after,position)
         local killed=after<=0
         showMark=killed and q.KillMarker or (not killed and q.HitMarker)
         showFlash=killed and q.KillFlash or (not killed and q.HitFlash)
         if not showMark and not showFlash then return end
         lastKilled=killed;lastColor=killed and q.KillColor or q.HitColor
-        startTime=os.clock();cross.Visible=showMark
+        startTime=os.clock()
+        if q.SourceFlashTiming and showFlash then
+            local current=sourceFlashValue(startTime)
+            local oldEnabled=sourceFlash.killed and q.KillFlash or (not sourceFlash.killed and q.HitFlash)
+            if not oldEnabled then current=0 end
+            local separate=killed and q.SeparateKillFeedback
+            local power=tonumber(separate and q.KillFlashPower or q.FlashPower) or 0
+            if power~=power or math.abs(power)==math.huge then power=0 end
+            sourceFlash.initial=current;sourceFlash.peak=math.max(current,math.clamp(power,0,0.4))
+            sourceFlash.born=startTime;sourceFlash.killed=killed;sourceFlash.active=true
+        end
+        if q.WorldMarkers and showMark then addWorldMark(model,killed,position,startTime) end
+        cross.Visible=showMark and not q.WorldMarkers
+    end
+    local function maskedByMenu(p)
+        if not q.MaskWorldMenu then return false end
+        local window=state.airflow
+        if not window or not window.Open or window.Minimized then return false end
+        local ok,masked=pcall(function()
+            local root=window.Root
+            if not root or not root.Parent or not root.Visible then return false end
+            local offset=overlay.AbsolutePosition
+            local x,y=p.X+offset.X,p.Y+offset.Y
+            local at,size=root.AbsolutePosition,root.AbsoluteSize
+            return x>=at.X and x<=at.X+size.X and y>=at.Y and y<=at.Y+size.Y
+        end)
+        return ok and masked==true
+    end
+    local function updateWorldMarks(now)
+        if not q.WorldMarkers then clearWorldMarks(false);return end
+        local cam=Workspace.CurrentCamera
+        for _,mark in ipairs(worldMarks) do
+            if mark.active then
+                local enabled=mark.killed and q.KillMarker or (not mark.killed and q.HitMarker)
+                local fraction=(now-mark.born)/mark.duration
+                if not enabled or fraction<0 or fraction>=1 then mark.active=false;mark.frame.Visible=false
+                else
+                    local ok,p,onScreen=pcall(function()if cam then return cam:WorldToViewportPoint(mark.position) end end)
+                    if not ok or not p or not onScreen or type(p.X)~="number" or type(p.Y)~="number" or type(p.Z)~="number"
+                        or p.X~=p.X or p.Y~=p.Y or p.Z~=p.Z or math.abs(p.X)==math.huge or math.abs(p.Y)==math.huge or math.abs(p.Z)==math.huge or p.Z<=0.05 or maskedByMenu(p) then mark.frame.Visible=false
+                    else
+                        local t=math.clamp(fraction,0,1);local alpha=1-t*t*(3-2*t)
+                        local length=mark.size*0.95;local width=math.max(2,mark.size*0.32)
+                        local offset=(math.max(2,mark.size*0.22)+length*0.5)*0.70710678
+                        mark.frame.Position=UDim2.fromOffset(p.X,p.Y);mark.frame.Visible=alpha>0.001
+                        for i,arm in ipairs(mark.arms) do
+                            local x=(i==1 or i==4) and offset or -offset
+                            local y=(i<=2) and -offset or offset
+                            arm.line.Position=UDim2.fromOffset(x,y);arm.line.Size=UDim2.fromOffset(length,width)
+                            arm.line.Rotation=({-45,45,-45,45})[i]
+                            arm.line.BackgroundColor3=mark.color;arm.line.BackgroundTransparency=1-alpha
+                            arm.stroke.Thickness=math.max(1,width*0.22);arm.stroke.Transparency=1-alpha
+                        end
+                    end
+                end
+            end
+        end
     end
     local function updateFeedback(now)
         local separate=lastKilled and q.SeparateKillFeedback
@@ -5166,9 +5822,17 @@ do
         local alpha=math.clamp(1-(now-startTime)/math.max(0.1,fade),0,1)
         local markEnabled=lastKilled and q.KillMarker or (not lastKilled and q.HitMarker)
         local flashEnabled=lastKilled and q.KillFlash or (not lastKilled and q.HitFlash)
-        cross.Visible=showMark and markEnabled and alpha>0
+        cross.Visible=not q.WorldMarkers and showMark and markEnabled and alpha>0
         local flashAlpha=showFlash and flashEnabled and alpha*power or 0
-        local flashColor=q.SeparateFlashColors and (lastKilled and q.KillFlashColor or q.HitFlashColor) or lastColor
+        local flashKilled=lastKilled
+        if q.SourceFlashTiming then
+            flashKilled=sourceFlash.killed
+            local sourceEnabled=flashKilled and q.KillFlash or (not flashKilled and q.HitFlash)
+            if not sourceEnabled or now-sourceFlash.born<0 or now-sourceFlash.born>=1.13 then sourceFlash.active=false end
+            flashAlpha=sourceFlash.active and sourceFlashValue(now) or 0
+        end
+        local markerColor=q.SourceFlashTiming and (flashKilled and q.KillColor or q.HitColor) or lastColor
+        local flashColor=q.SeparateFlashColors and (flashKilled and q.KillFlashColor or q.HitFlashColor) or markerColor
         flash.BackgroundTransparency=q.FlashStyle=="Full screen" and (1-flashAlpha) or 1;flash.BackgroundColor3=flashColor
         for _,edge in ipairs(edgeFlashes) do
             edge.BackgroundColor3=flashColor
@@ -5182,6 +5846,7 @@ do
                 ln.BackgroundColor3=lastColor;ln.BackgroundTransparency=1-alpha
             end
         end
+        updateWorldMarks(now)
     end
     local saved=setmetatable({},{__mode="k"})
     local mats={ForceField=Enum.Material.ForceField,Neon=Enum.Material.Neon,Metal=Enum.Material.Metal,Glass=Enum.Material.Glass}
@@ -5300,7 +5965,7 @@ do
     local lastModel,lastPath,lastWarn=0,0,0
     local heartbeat,renderConnection
     heartbeat=RunService.Heartbeat:Connect(function()
-        if not gui.Parent then heartbeat:Disconnect();if renderConnection then renderConnection:Disconnect() end;generation+=1;restoreUnseen({});cross:Destroy();flash:Destroy();for _,v in ipairs(edgeFlashes) do v:Destroy() end;for _,v in ipairs(linePool) do v:Destroy() end;for _,v in ipairs(radiusLines) do v:Destroy() end;return end
+        if not gui.Parent then heartbeat:Disconnect();if renderConnection then renderConnection:Disconnect() end;generation+=1;restoreUnseen({});clearWorldMarks(true);cross:Destroy();flash:Destroy();for _,v in ipairs(edgeFlashes) do v:Destroy() end;for _,v in ipairs(linePool) do v:Destroy() end;for _,v in ipairs(radiusLines) do v:Destroy() end;return end
         local now=os.clock()
         if now-lastModel>=0.25 then
             lastModel=now
@@ -6012,15 +6677,16 @@ end
 
 -- Knife/Zeus: только доступное локальное оружие, в пределах дистанции и при прямой видимости.
 do
-    local q={Knife=false,KnifeRange=3.5,KnifeHeavy=true,Zeus=false,ZeusRange=12}
+    local q={Knife=false,KnifeRange=3.5,KnifeHeavy=true,Zeus=false,ZeusRange=12,SourceMode=false,Status="off"}
     state.closeRange=q
     local ray=RaycastParams.new();ray.FilterType=Enum.RaycastFilterType.Exclude;ray.IgnoreWater=true
     pcall(function()ray.CollisionGroup="Bullet"end)
     local nextAttempt,lastWarn=0,0
-    local function shootAt(weapon,cam,point,heavy,isKnife)
+    local function shootAt(weapon,cam,point,heavy,isKnife,fireOrigin)
         local original=cam.CFrame
-        local aimed=CFrame.lookAt(original.Position,point)
-        if (point-original.Position).Magnitude<0.05 then return end
+        local origin=fireOrigin or original.Position
+        if (point-origin).Magnitude<0.05 then return end
+        local aimed=CFrame.lookAt(origin,point)
         local token={};state.closeRangeShot=token;cam.CFrame=aimed
         local function finish()
             if state.closeRangeShot~=token then return end
@@ -6034,33 +6700,126 @@ do
         finish()
         if not ok and os.clock()-lastWarn>5 then lastWarn=os.clock();warn("[NOIR / Close range] "..tostring(err)) end
     end
+    -- Режим, приближённый к исходнику: roster Players + Combatants, живые модели,
+    -- поиск ножом от головы и выбор Zeus по ближайшему корню. Не используем ghost-модели.
+    local function sourceSelect(own,cam,characters,knife,props,now)
+        local hp=own:GetAttribute("Health")
+        if not own:IsDescendantOf(Workspace) or own:GetAttribute("Dead")~=false or type(hp)~="number" or hp<=0 then return nil,nil,nil,"waiting for live local data" end
+        local ownRoot=own.PrimaryPart or own:FindFirstChild("HumanoidRootPart")
+        if not ownRoot or not ownRoot:IsA("BasePart") then return nil,nil,nil,"waiting for local root" end
+        local sourcePart
+        if knife then sourcePart=own:FindFirstChild("Head") or own.PrimaryPart
+        else sourcePart=own:FindFirstChild("CameraPart") or own:FindFirstChild("Head") end
+        local origin=sourcePart and sourcePart:IsA("BasePart") and sourcePart.Position or (not knife and ownRoot.Position+Vector3.new(0,1.6,0) or nil)
+        if not origin then return nil,nil,nil,"waiting for local origin" end
+        local localTeam=localPlayer:GetAttribute("Team")
+        local ffa=Workspace:GetAttribute("Gamemode")=="Deathmatch"
+        if not ffa and localTeam~="Counter-Terrorists" and localTeam~="Terrorists" then return nil,nil,nil,"unknown local team" end
+        local models,seen={},{}
+        local function add(model,owner)
+            if not model or not owner or seen[model] or model==own or not model:IsA("Model") or not model.Parent or not model:IsDescendantOf(Workspace) then return end
+            local health=model:GetAttribute("Health")
+            if model:GetAttribute("Dead")~=false or type(health)~="number" or health<=0 then return end
+            if model:GetAttribute("Invincible")==true or owner:GetAttribute("Invincible")==true or owner:GetAttribute("Dead")==true then return end
+            if not ffa then
+                local team=owner:GetAttribute("Team")
+                if (team~="Counter-Terrorists" and team~="Terrorists") or team==localTeam then return end
+            end
+            local ok,shield=pcall(model.FindFirstChildWhichIsA,model,"ForceField",true)
+            if not ok or shield then return end
+            seen[model]=true;models[#models+1]=model
+        end
+        for i,player in ipairs(Players:GetPlayers()) do
+            if i>256 then break end
+            if player~=localPlayer then add(player.Character,player) end
+        end
+        local bots=state.aaBots
+        if bots and type(bots.refresh)=="function" then pcall(bots.refresh,now) end
+        local botSeen={}
+        if bots and bots.byCombatant then
+            for i,model in ipairs(characters:GetChildren()) do
+                if i>512 then break end
+                if model:IsA("Model") and model:GetAttribute("Bot")==true then
+                    local id=model:GetAttribute("CombatantId");local owner=id~=nil and bots.byCombatant[id]
+                    if owner and not botSeen[id] and model:GetAttribute("Dead")==false and model:IsDescendantOf(Workspace) then
+                        botSeen[id]=true;add(model,owner)
+                    end
+                end
+            end
+        end
+        ray.FilterDescendantsInstances={own,cam}
+        local chosen,part,distance
+        if knife then
+            local search=math.clamp(tonumber(q.KnifeRange) or 3.5,2,5)
+            local reach=tonumber(props.Range) or 3
+            if reach<=0 or reach~=reach or reach==math.huge then return nil,nil,nil,"invalid weapon range" end
+            for _,model in ipairs(models) do
+                local target=model:FindFirstChild("Head") or model:FindFirstChild("UpperTorso") or model.PrimaryPart
+                if target and target:IsA("BasePart") then
+                    local delta=target.Position-origin;local length=delta.Magnitude
+                    if length>0.05 and length<=search and (not distance or length<distance) then
+                        local direction=delta.Unit*reach
+                        local ok,hit=pcall(Workspace.Raycast,Workspace,origin,direction,ray)
+                        if ok and not hit then ok,hit=pcall(Workspace.Spherecast,Workspace,origin,1.5,direction,ray) end
+                        local instance=ok and safeHitInstance(hit)
+                        if instance and instance:IsDescendantOf(model) then chosen,part,distance=model,target,length end
+                    end
+                end
+            end
+        else
+            local limit=math.clamp(tonumber(q.ZeusRange) or 12,5,13.5)
+            for _,model in ipairs(models) do
+                local root=model:FindFirstChild("HumanoidRootPart")
+                if root and root:IsA("BasePart") then
+                    local length=(root.Position-origin).Magnitude
+                    if length<=limit and (not distance or length<distance) then chosen,distance=model,length end
+                end
+            end
+            if chosen then
+                part=chosen:FindFirstChild("Head") or chosen:FindFirstChild("UpperTorso") or chosen.PrimaryPart
+                if not part or not part:IsA("BasePart") then return nil,nil,nil,"target part unavailable" end
+                local delta=part.Position-origin;local length=delta.Magnitude
+                if length<0.5 or length>limit then return nil,nil,nil,"target out of range" end
+                local ok,hit=pcall(Workspace.Raycast,Workspace,origin,delta,ray)
+                local instance=ok and safeHitInstance(hit)
+                if not ok or (hit and (not instance or not instance:IsDescendantOf(chosen))) then return nil,nil,nil,"nearest target blocked" end
+            end
+        end
+        if not chosen then return nil,nil,nil,"no qualifying live target" end
+        return chosen,part,origin,"target selected"
+    end
     local connection
     connection=RunService.Heartbeat:Connect(function()
         if not gui.Parent then connection:Disconnect();return end
         local now=os.clock()
-        if now<nextAttempt or state.closeRangeShot or state.redirected then return end
-        if not q.Knife and not q.Zeus then return end
-        if state.movement and state.movement.third then return end -- не меняем позицию камеры третьего лица
+        if not q.Knife and not q.Zeus then q.Status="off";return end
+        if now<nextAttempt or state.closeRangeShot or state.redirected then q.Status="cooldown / busy";return end
+        if state.movement and state.movement.third then q.Status="third person active";return end -- не меняем позицию камеры третьего лица
         local own=localPlayer.Character;local cam=Workspace.CurrentCamera;local characters=Workspace:FindFirstChild("Characters")
         local controller=state.rapid and state.rapid.controller
-        if not (own and own.Parent and cam and characters and controller and type(controller.peekCurrentEquippedForMovement)=="function") then return end
-        if own:GetAttribute("Dead")==true or localPlayer:GetAttribute("IsDefusingBomb")==true or localPlayer:GetAttribute("IsLocallyDefusingBomb")==true then return end
-        local health=tonumber(own:GetAttribute("Health"));if health and health<=0 then return end
+        if not (own and own.Parent and cam and characters and controller and type(controller.peekCurrentEquippedForMovement)=="function") then q.Status="waiting for character / controller";return end
+        if own:GetAttribute("Dead")==true or localPlayer:GetAttribute("IsDefusingBomb")==true or localPlayer:GetAttribute("IsLocallyDefusingBomb")==true then q.Status="character unavailable / defusing";return end
+        local health=tonumber(own:GetAttribute("Health"));if health and health<=0 then q.Status="character unavailable";return end
         local ok,weapon=pcall(controller.peekCurrentEquippedForMovement)
-        if not ok or type(weapon)~="table" or weapon.Player~=localPlayer or weapon.IsDestroyed or weapon.IsShooting or weapon.IsReloading or type(weapon.shoot)~="function" then return end
+        if not ok or type(weapon)~="table" or weapon.Player~=localPlayer or weapon.IsDestroyed or weapon.IsShooting or weapon.IsReloading or type(weapon.shoot)~="function" then q.Status="weapon not ready";return end
         local props=weapon.Properties
-        if type(props)~="table" then return end
+        if type(props)~="table" then q.Status="weapon data unavailable";return end
         local knife=q.Knife and props.Class=="Melee"
         local zeus=q.Zeus and weapon.Name=="Zeus x27"
-        if not knife and not zeus then return end
-        if zeus and type(weapon.Rounds)=="number" and weapon.Rounds<=0 then return end
+        if not knife and not zeus then q.Status="equip enabled weapon";return end
+        if zeus and type(weapon.Rounds)=="number" and weapon.Rounds<=0 then q.Status="no ammo";return end
         local equippedAt=tonumber(weapon.WeaponEquippedTick)
-        if equippedAt and tick()-equippedAt<=1 then return end
+        if equippedAt and tick()-equippedAt<=1 then q.Status="weapon equip delay";return end
         local origin=cam.CFrame.Position
         local mine=localPlayer:GetAttribute("Team") or teamOf(own)
         local ffa=string.find(tostring(Workspace:GetAttribute("Gamemode")),"Deathmatch",1,true)~=nil
         ray.FilterDescendantsInstances={own,cam}
-        local nearest,nearestPart,nearestDistance
+        local nearest,nearestPart,nearestDistance,sourceOrigin
+        if q.SourceMode then
+            local worked,a,b,c,status=pcall(sourceSelect,own,cam,characters,knife,props,now)
+            if not worked then q.Status="target check failed";return end
+            nearest,nearestPart,sourceOrigin=a,b,c;q.Status=status
+        else
         local limit=knife and q.KnifeRange or q.ZeusRange
         local weaponRange=tonumber(props.Range)
         if knife and weaponRange and weaponRange>0 then limit=math.min(limit,weaponRange) end
@@ -6077,6 +6836,8 @@ do
                     end
                 end
             end
+        end
+        q.Status=nearestPart and "target selected" or "no visible target"
         end
         if not nearestPart then return end
         local heavy=false
@@ -6095,7 +6856,7 @@ do
             if valid and type(value)=="number" and value>0 and value<math.huge then delay=math.max(delay,value) end
         end
         nextAttempt=now+math.clamp(delay,0.15,5)
-        task.spawn(shootAt,weapon,cam,nearestPart.Position,heavy,knife)
+        task.spawn(shootAt,weapon,cam,nearestPart.Position,heavy,knife,sourceOrigin)
     end)
 end
 
@@ -7101,13 +7862,51 @@ do
     local SoundService=game:GetService("SoundService")
     local Debris=game:GetService("Debris")
     local q={HitSound=false,KillSound=false,HitId="",KillId="",HitVolume=1,KillVolume=1,
-        HitParticles=false,KillParticles=false,HitColor=Color3.fromRGB(133,220,255),KillColor=Color3.fromRGB(255,120,100)}
+        HitParticles=false,KillParticles=false,HitColor=Color3.fromRGB(133,220,255),KillColor=Color3.fromRGB(255,120,100),
+        SourceParticles=false,ParticleStatus="off",SourceSoundChannels=false,SoundStatus="off"}
     state.feedbackExtras=q
     local oldEnabled,oldFeedback=state.feedbackEnabled,state.showHitFeedback
     state.feedbackEnabled=function()
         return (oldEnabled and oldEnabled()) or q.HitSound or q.KillSound or q.HitParticles or q.KillParticles
     end
     local lastSound=0
+    -- Только указанные пользователем Roblox asset ID; внешние загрузки не выполняются.
+    local liveSounds={};local channelAt={};local soundFailed=false
+    local function releaseSound(slot)
+        if not slot or slot.closed then return end
+        slot.closed=true
+        if slot.connection then pcall(slot.connection.Disconnect,slot.connection);slot.connection=nil end
+        if slot.sound then pcall(slot.sound.Destroy,slot.sound);slot.sound=nil end
+        for i=#liveSounds,1,-1 do if liveSounds[i]==slot then table.remove(liveSounds,i);break end end
+    end
+    local function clearManagedSounds()
+        while #liveSounds>0 do releaseSound(liveSounds[#liveSounds]) end
+    end
+    function q.SetSourceSoundChannels(value)
+        q.SourceSoundChannels=value==true;soundFailed=false;table.clear(channelAt);clearManagedSounds()
+        q.SoundStatus=q.SourceSoundChannels and "waiting for sound event" or "off"
+    end
+    local function managedSound(killed,id)
+        if soundFailed then return end
+        local channel=killed and "kill" or "hit";local now=os.clock();local last=channelAt[channel]
+        if last and now-last<0.05 and now>=last then return end
+        if #liveSounds>=24 then releaseSound(liveSounds[1]) end
+        local slot={closed=false};local ok,err=pcall(function()
+            local sound=Instance.new("Sound");slot.sound=sound
+            sound.Name=killed and "NoirKillSound" or "NoirHitSound";sound.SoundId=id
+            sound.Volume=math.clamp(killed and q.KillVolume or q.HitVolume,0,3);sound.Looped=false;sound.Parent=SoundService
+            liveSounds[#liveSounds+1]=slot
+            slot.connection=sound.Ended:Connect(function()releaseSound(slot)end)
+            task.delay(6,function()releaseSound(slot)end)
+            sound:Play()
+        end)
+        if not ok then
+            releaseSound(slot);soundFailed=true;q.SoundStatus="unavailable; toggle to retry"
+            warn("[NOIR / Feedback sound] "..tostring(err))
+            return
+        end
+        channelAt[channel]=now;q.SoundStatus="ready (asset playback unconfirmed)"
+    end
     local function asset(text)
         if type(text)~="string" then text=tostring(text or "") end
         local id=text:match("^%s*(%d+)%s*$") or text:match("^%s*rbxassetid://(%d+)%s*$")
@@ -7118,12 +7917,55 @@ do
         local input=killed and q.KillInput or q.HitInput
         local id=killed and q.KillId or q.HitId
         if input and type(input.Get)=="function" then local ok,value=pcall(input.Get,input);if ok then id=value end end
-        id=asset(id);if not id or os.clock()-lastSound<0.05 then return end
+        id=asset(id)
+        if not id then if q.SourceSoundChannels then q.SoundStatus="invalid asset ID" end;return end
+        if q.SourceSoundChannels then managedSound(killed,id);return end
+        if os.clock()-lastSound<0.05 then return end
         lastSound=os.clock()
         local s=Instance.new("Sound");s.Name="NoirHitSound";s.SoundId=id
         s.Volume=math.clamp(killed and q.KillVolume or q.HitVolume,0,3);s.Looped=false;s.Parent=SoundService
         Debris:AddItem(s,6);s:Play()
     end
+    local sourceEmitters={};local particleFailed=false
+    local function clearSourceParticles()
+        for key,slot in pairs(sourceEmitters) do pcall(slot.part.Destroy,slot.part);sourceEmitters[key]=nil end
+    end
+    function q.SetSourceParticles(value)
+        q.SourceParticles=value==true;particleFailed=false
+        if q.SourceParticles then q.ParticleStatus="waiting for particle event"
+        else clearSourceParticles();q.ParticleStatus="off" end
+    end
+    local function emitSourceParticles(killed,position)
+        if particleFailed then return end
+        local key=killed and "kill" or "hit";local slot=sourceEmitters[key];local created
+        local ok,err=pcall(function()
+            if not slot or not slot.part.Parent then
+                if slot then pcall(slot.part.Destroy,slot.part) end
+                local part=Instance.new("Part");created=part
+                part.Name="NoirFeedbackParticlePool";part.Anchored=true;part.CanCollide=false;part.CanTouch=false;part.CanQuery=false;part.Massless=true;part.CastShadow=false;part.Transparency=1
+                part.Size=Vector3.new(0.01,0.01,0.01);part.CFrame=CFrame.new(position);part.Parent=Workspace
+                local emitter=Instance.new("ParticleEmitter");emitter.Enabled=false;emitter.Rate=0
+                emitter.Orientation=Enum.ParticleOrientation.VelocityParallel;emitter.LockedToPart=false;emitter.Texture="rbxassetid://18540695516"
+                emitter.Lifetime=NumberRange.new(0.5,1);emitter.Speed=NumberRange.new(15,15);emitter.SpreadAngle=Vector2.new(50,50)
+                emitter.Acceleration=Vector3.new(0,-50,0);emitter.LightEmission=1
+                emitter.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,0.6),NumberSequenceKeypoint.new(0.5,0.6),NumberSequenceKeypoint.new(1,0)})
+                emitter.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,0),NumberSequenceKeypoint.new(0.5,0),NumberSequenceKeypoint.new(1,1)})
+                emitter.Parent=part;slot={part=part,emitter=emitter};sourceEmitters[key]=slot;created=nil
+            end
+            slot.part.CFrame=CFrame.new(position)
+            slot.emitter.Color=ColorSequence.new(killed and q.KillColor or q.HitColor)
+            slot.emitter:Emit(30)
+        end)
+        if not ok then
+            if created then pcall(created.Destroy,created) end
+            particleFailed=true;q.ParticleStatus="unavailable; toggle to retry";clearSourceParticles()
+            warn("[NOIR / Feedback particles] "..tostring(err))
+        else q.ParticleStatus="ready (local effect)" end
+    end
+    local particleCleanup
+    particleCleanup=RunService.Heartbeat:Connect(function()
+        if not gui.Parent then clearSourceParticles();clearManagedSounds();particleCleanup:Disconnect() end
+    end)
     local function particles(model,killed,position)
         if typeof(position)~="Vector3" then
             if not model or not model.Parent then return end
@@ -7131,6 +7973,7 @@ do
             if not target or not target:IsA("BasePart") then return end
             position=target.Position
         end
+        if q.SourceParticles then emitSourceParticles(killed,position);return end
         local part=Instance.new("Part");part.Name="NoirHitParticles";part.Anchored=true;part.CanCollide=false;part.CanTouch=false;part.CanQuery=false;part.CastShadow=false;part.Transparency=1
         part.Size=Vector3.new(0.05,0.05,0.05);part.CFrame=CFrame.new(position);part.Parent=Workspace
         local emitter=Instance.new("ParticleEmitter");emitter.Name="NoirHitEmitter";emitter.Enabled=false
@@ -7140,7 +7983,7 @@ do
         Debris:AddItem(part,2);emitter:Emit(24)
     end
     state.showHitFeedback=function(model,before,after,position)
-        if oldFeedback then pcall(oldFeedback,model,before,after) end
+        if oldFeedback then pcall(oldFeedback,model,before,after,position) end
         if not gui.Parent then return end
         local killed=after<=0
         if killed and q.KillSound or not killed and q.HitSound then pcall(sound,killed) end
@@ -7440,13 +8283,13 @@ do
             pending=false
             if q.JumpBug and current.OnGround==true then
                 command.Buttons=bit32.bor(bit32.band(command.Buttons,bit32.bnot(2)),1)
-                return false
+                return false,true
             end
         end
         if not q.Ready then return end
         if q.PixelSurf and current.OnGround==true then
             local ok,move=safeSimulation(pixelRide,snapshot,current,command)
-            if ok and typeof(move)=="Vector2" then command.Move=move;return end
+            if ok and typeof(move)=="Vector2" then command.Move=move;return nil,true end
         else pixelNormal=nil end
         if q.EdgeJump and current.OnGround==true then
             local buttons=bit32.band(command.Buttons,bit32.bnot(1))
@@ -7463,13 +8306,13 @@ do
                     command.Buttons=bit32.band(command.Buttons,bit32.bnot(bit32.bor(1,2)))
                     if duck then command.Buttons=bit32.bor(command.Buttons,2) end
                     found=true
-                    return duck==true
+                    return duck==true,true
                 end
             end
             if not found and q.JumpBug then
                 local buttons=bit32.bor(bit32.band(command.Buttons,bit32.bnot(1)),2)
                 local ok,nextState,events=safeSimulation(predict,snapshot,current,command,buttons)
-                if ok and nextState and events.Landed then command.Buttons=buttons;pending=true;return true end
+                if ok and nextState and events.Landed then command.Buttons=buttons;pending=true;return true,true end
             end
         end
     end
@@ -7860,29 +8703,77 @@ end
 
 -- Игровые события source: CreateImpact и UIPlayerKilled. При их отсутствии остаётся HP-эвристика.
 do
-    local q={HitReady=false,KillReady=false};state.feedbackEvents=q
+    local q={HitReady=false,KillReady=false,HitReceived=0,HitLocal=0,KillReceived=0,KillLocal=0};state.feedbackEvents=q
     local hitEndpoint,killEndpoint,hitStop,killStop
     local attempted=setmetatable({},{__mode="k"})
+    local recentHits={};local recentCount=0
+    function q.GetStatus()
+        return string.format("Impact %s · %d received / %d local; Kill %s · %d received / %d local",
+            q.HitReady and "listening" or "unavailable",q.HitReceived,q.HitLocal,
+            q.KillReady and "listening" or "unavailable",q.KillReceived,q.KillLocal)
+    end
+    function q.GetHitStatus()return string.format("Impact %s · %d received / %d local",q.HitReady and "listening" or "unavailable",q.HitReceived,q.HitLocal)end
+    function q.GetKillStatus()return string.format("Kill %s · %d received / %d local",q.KillReady and "listening" or "unavailable",q.KillReceived,q.KillLocal)end
+    local function validPosition(value)
+        return typeof(value)=="Vector3" and value.X==value.X and value.Y==value.Y and value.Z==value.Z
+            and math.abs(value.X)<math.huge and math.abs(value.Y)<math.huge and math.abs(value.Z)<math.huge
+    end
+    local function remember(id,position)
+        if not id or id~=id or math.abs(id)==math.huge or not validPosition(position) then return end
+        if not recentHits[id] then
+            if recentCount>=256 then
+                local key,oldest=nil,math.huge
+                for k,entry in pairs(recentHits) do if entry.at<oldest then key,oldest=k,entry.at end end
+                if key~=nil then recentHits[key]=nil;recentCount-=1 end
+            end
+            recentCount+=1
+        end
+        recentHits[id]={position=position,at=os.clock()}
+    end
+    local function takePosition(id,fallback)
+        local entry=id and id==id and math.abs(id)<math.huge and recentHits[id] or nil
+        if entry then recentHits[id]=nil;recentCount-=1 end
+        local age=entry and os.clock()-entry.at
+        if age and age>=0 and age<=2.5 then return entry.position end
+        return validPosition(fallback) and fallback or nil
+    end
     local function isConnection(value)
         return typeof(value)=="RBXScriptConnection" or (type(value)=="table" and type(value.Disconnect)=="function")
     end
     local function stop(fn)
-        if type(fn)=="function" then pcall(fn)
-        elseif isConnection(fn) then pcall(fn.Disconnect,fn) end
+        if type(fn)=="function" then local ok,value=pcall(fn);return ok and value~=false
+        elseif isConnection(fn) then local ok,value=pcall(fn.Disconnect,fn);return ok and value~=false end
+        return fn==nil
     end
-    local function playerFor(id)
-        id=tonumber(id);if not id or type(Players.GetPlayerByUserId)~="function" then return nil end
-        local ok,result=pcall(Players.GetPlayerByUserId,Players,id)
-        return ok and result or nil
+    local function actorFor(id)
+        id=tonumber(id);if not id or id~=id or math.abs(id)==math.huge then return nil end
+        if type(Players.GetPlayerByUserId)=="function" then
+            local ok,result=pcall(Players.GetPlayerByUserId,Players,id)
+            if ok and result then return result end
+        end
+        local bots=state.aaBots
+        if bots and type(bots.refresh)=="function" then pcall(bots.refresh,os.clock()) end
+        return bots and bots.byUser and (bots.byUser[id] or bots.byUser[tostring(id)]) or nil
     end
-    local function victimModel(packet,id)
-        local player=playerFor(id)
-        if player==localPlayer then return nil end
-        if player and player.Character then return player.Character end
+    local function victimModel(packet,id,actor)
+        actor=actor or actorFor(id)
+        if actor==localPlayer then return nil end
         local characters=Workspace:FindFirstChild("Characters")
-        if player and characters then
-            local model=characters:FindFirstChild(player.Name)
-            if model then return model end
+        if actor and actor:IsA("Player") then
+            if actor.Character then return actor.Character end
+            if characters then local model=characters:FindFirstChild(actor.Name);if model then return model end end
+        elseif actor and characters then
+            local combatant=actor:GetAttribute("CombatantId");local best,bestScore=nil,-1
+            if combatant~=nil then
+                for i,model in ipairs(characters:GetChildren()) do
+                    if i>512 then break end
+                    if model:IsA("Model") and model:GetAttribute("Bot")==true and model:GetAttribute("CombatantId")==combatant then
+                        local score=(model:GetAttribute("Dead")~=true and 2 or 0)+(model:IsDescendantOf(Workspace) and 1 or 0)
+                        if score>bestScore then best,bestScore=model,score end
+                    end
+                end
+            end
+            if best then return best end
         end
         local part=packet and packet.Instance
         if typeof(part)=="Instance" then
@@ -7891,31 +8782,61 @@ do
         end
         return nil
     end
+    local function actorFromModel(model)
+        if not model then return nil end
+        if type(Players.GetPlayerFromCharacter)=="function" then
+            local ok,player=pcall(Players.GetPlayerFromCharacter,Players,model);if ok and player then return player end
+        end
+        if model:GetAttribute("Bot")==true then
+            local bots=state.aaBots
+            if bots and type(bots.refresh)=="function" then pcall(bots.refresh,os.clock()) end
+            local id=model:GetAttribute("CombatantId")
+            return id~=nil and bots and bots.byCombatant and bots.byCombatant[id] or nil
+        end
+        return Players:FindFirstChild(model.Name)
+    end
     local function hit(packet)
-        if not gui.Parent or not q.HitReady or type(packet)~="table" or packet.Exit==true then return end
+        if not gui.Parent or not q.HitReady or type(packet)~="table" then return end
+        q.HitReceived+=1
+        if packet.Exit==true then return end
         local attacker=tonumber(packet.AttackerUserId);local mine=tonumber(localPlayer.UserId)
         if not mine or not attacker or attacker~=mine then return end
         local victimId=tonumber(packet.VictimUserId)
         if victimId and victimId==mine then return end
-        local model=victimModel(packet,victimId)
-        local player=playerFor(victimId)
-        if not player and model then player=Players:FindFirstChild(model.Name) end
-        if not player or player==localPlayer then return end
-        local myTeam=localPlayer:GetAttribute("Team");local targetTeam=player:GetAttribute("Team")
+        local actor=actorFor(victimId)
+        local model=victimModel(packet,victimId,actor)
+        if not actor and model then actor=actorFromModel(model) end
+        if not actor or actor==localPlayer then return end
+        local myTeam=localPlayer:GetAttribute("Team");local targetTeam=actor:GetAttribute("Team")
         if Workspace:GetAttribute("Gamemode")~="Deathmatch" and Workspace:GetAttribute("VIPFriendlyFireEnabled")~=true and myTeam~=nil and targetTeam~=nil and myTeam==targetTeam then return end
-        if state.noteGameHit then pcall(state.noteGameHit,player,packet) end
+        q.HitLocal+=1
+        if not victimId then
+            if actor:IsA("Player") then victimId=tonumber(actor.UserId) else victimId=tonumber(actor:GetAttribute("UserId")) end
+        end
+        local position=validPosition(packet.Position) and packet.Position or nil
+        local hitPart=packet.Instance
+        if not position and typeof(hitPart)=="Instance" then
+            local ok,value=pcall(function()if hitPart:IsA("BasePart") then return hitPart.Position end end)
+            if ok and validPosition(value) then position=value end
+        end
+        remember(victimId,position)
+        if state.noteGameHit then pcall(state.noteGameHit,actor,packet,model,position) end
         if state.feedbackEnabled and state.feedbackEnabled() and state.showHitFeedback then
-            pcall(state.showHitFeedback,model,1,1,packet.Position)
+            pcall(state.showHitFeedback,model,1,1,position)
         end
     end
     local function kill(packet)
         if not gui.Parent or not q.KillReady or type(packet)~="table" then return end
+        q.KillReceived+=1
         local killer=tonumber(packet.Killer);local mine=tonumber(localPlayer.UserId);local victim=tonumber(packet.Victim)
         if victim and state.aaOnKilled then pcall(state.aaOnKilled,victim) end
-        if not mine or not killer or not victim or killer~=mine or victim==mine then return end
-        if state.noteGameKill then pcall(state.noteGameKill,playerFor(victim),packet) end
+        if not mine or not killer or not victim or victim~=victim or math.abs(victim)==math.huge or killer~=mine or victim==mine then return end
+        q.KillLocal+=1
+        local actor=actorFor(victim)
+        local position=takePosition(victim,packet.DeathPosition)
+        if state.noteGameKill then pcall(state.noteGameKill,actor,packet) end
         if state.feedbackEnabled and state.feedbackEnabled() and state.showHitFeedback then
-            pcall(state.showHitFeedback,victimModel(packet,victim),1,0,packet.DeathPosition)
+            pcall(state.showHitFeedback,victimModel(packet,victim,actor),1,0,position)
         end
     end
     local function attach(endpoint,handler)
@@ -7925,11 +8846,11 @@ do
             if active then state.enqueueGameEvent(handler,packet,function()return active end) end
         end
         local ok,disconnect=pcall(endpoint.Listen,guarded)
-        if not ok then return nil end
+        if not ok then attempted[endpoint]=true;return nil end
         -- Неподконтрольный callback остаётся неактивным даже после смены endpoint.
         if type(disconnect)=="function" or isConnection(disconnect) then
             active=true
-            return function() active=false;stop(disconnect) end
+            return function() active=false;if not stop(disconnect) then attempted[endpoint]=true end end
         end
         attempted[endpoint]=true
         return nil
@@ -7937,7 +8858,7 @@ do
     local last=0;local con
     con=RunService.Heartbeat:Connect(function()
         if not gui.Parent then
-            con:Disconnect();q.HitReady=false;q.KillReady=false;stop(hitStop);stop(killStop);return
+            con:Disconnect();q.HitReady=false;q.KillReady=false;stop(hitStop);stop(killStop);table.clear(recentHits);recentCount=0;return
         end
         local now=os.clock();if now-last<2 then return end;last=now
         local remotes=getModule("Database","Security","Remotes")
@@ -29851,6 +30772,8 @@ local function buildAirflow()
     bridge(sa,"TEAM CHECK","Team check")
     bridge(sa,"AUTO SHOOT","Auto shoot")
     bridge(sa,"AUTO SCOPE","Auto scope")
+    sa:CreateToggle({Name="Wait for scope before auto shoot",Desc="Opt-in: block Auto Shoot until scoped weapon reports IsAiming; requires Auto scope",CurrentValue=false,Callback=function(v)scopeGuard.RequireAim=v;clearScopeWait()end})
+    sa:CreateLabel({Text="Scope wait: off",Update=function()return "Scope wait: "..scopeGuard.Status end,UpdateRate=0.5})
     local silentTargets=left(silent,"Silent targeting","target")
     local targetPriority=silentTargets:CreateDropdown({Name="Priority players",Desc="Selected enemies get priority; others remain fallback",Options={},Multi=true,CurrentOption={},Callback=function(values)
         local selected={}
@@ -29880,6 +30803,8 @@ local function buildAirflow()
         if not gui.Parent then priorityConnection:Disconnect();return end
         local now=os.clock();if now-lastPriorityRefresh<3 then return end;lastPriorityRefresh=now;pcall(refreshPriorityPlayers)
     end)
+    silentTargets:CreateToggle({Name="Silent verify targets",Desc="Opt-in: player roster, duplicate and ForceField checks; off keeps the previous Silent Aim",CurrentValue=false,Callback=function(v)config.silentVerifyTargets=v;state.target=nil;state.ragePoint=nil end})
+    silentTargets:CreateLabel({Text="Silent target checks: off",Update=function()return "Silent target checks: "..silentSafety.GetStatus()end,UpdateRate=0.5})
     silentTargets:CreateToggle({Name="Silent hitbox selection",Desc="Use selected body groups; off preserves the original head-first logic",CurrentValue=false,Callback=function(v)config.silentHitboxSelection=v end})
     silentTargets:CreateDropdown({Name="Silent selected hitboxes",Options={"Head","Chest","Stomach","Arms","Legs"},Multi=true,CurrentOption={"Head","Chest","Stomach","Arms"},Callback=function(values)
         local parts={};if type(values)=="table" then for _,name in ipairs(values) do parts[name]=true end end;config.silentParts=parts
@@ -29958,6 +30883,10 @@ local function buildAirflow()
     mods:CreateToggle({Name="No spread",Desc="Bullet spread methods from stage 7",CurrentValue=false,Callback=function(v)state.gunMods.NoSpread=v end})
     local reload=right(weapons,"Reload","sliders")
     bridge(reload,"AUTO RELOAD","Auto reload")
+    slider(reload,"Auto reload at or below",0,30,1,autoReload.Threshold," rounds",function(v)autoReload.Threshold=math.clamp(math.floor(tonumber(v) or 0),0,30)end)
+    reload:CreateToggle({Name="Mobile partial reload guard",Desc="Opt-in: waits for a mobile fire event; blocks partial reload if the state is unknown",CurrentValue=false,Callback=function(v)mobileReloadGuard.SetEnabled(v)end})
+    reload:CreateLabel({Text="Mobile fire guard: off",Update=function()return "Mobile fire guard: "..mobileReloadGuard.Status end,UpdateRate=0.5})
+    reload:CreateLabel({Text="Auto reload: off",Update=function()return "Auto reload: "..autoReload.Status end,UpdateRate=0.5})
     bridge(reload,"INSTA RELOAD","Insta reload")
 
     local sh=state.gameExtras
@@ -29993,6 +30922,7 @@ local function buildAirflow()
     tg:CreateToggle({Name="Trigger hitchance",Desc="Spread / hitbox size estimate, not a server guarantee",CurrentValue=false,Callback=function(v)sh.TriggerChanceEnabled=v end})
     slider(tg,"Trigger hitchance minimum",1,100,1,sh.TriggerMinChance," %",function(v)sh.TriggerMinChance=v end)
     tg:CreateLabel({Text="Trigger: off",Update=function()return "Trigger: "..(sh.Triggerbot and sh.TriggerStatus or "off")end,UpdateRate=0.5})
+    tg:CreateLabel({Text="Trigger targets: off",Update=function()return "Trigger targets: "..(sh.Triggerbot and (sh.TriggerFilterStatus or "waiting") or "off")end,UpdateRate=0.5})
 
     local close=state.closeRange
     local closeCombat=right(triggerPage,"Close range","target")
@@ -30001,6 +30931,8 @@ local function buildAirflow()
     closeCombat:CreateToggle({Name="Knife heavy from behind",CurrentValue=close.KnifeHeavy,Callback=function(v)close.KnifeHeavy=v end})
     closeCombat:CreateToggle({Name="Zeus bot",Desc="Nearest visible enemy; third person must be off",CurrentValue=false,Callback=function(v)close.Zeus=v end})
     slider(closeCombat,"Zeus range",5,13,0.1,close.ZeusRange," st",function(v)close.ZeusRange=v end)
+    closeCombat:CreateToggle({Name="Source-style close targeting",Desc="Opt-in: live roster, head-origin knife ray/sphere and nearest-root Zeus",CurrentValue=false,Callback=function(v)close.SourceMode=v end})
+    closeCombat:CreateLabel({Text="Close range: off",Update=function()return "Close range: "..close.Status end,UpdateRate=0.5})
 
     local visuals=tab("Visuals","eye")
     local radarPage=sub(visuals,"Radar / logs")
@@ -30135,10 +31067,24 @@ local function buildAirflow()
     local more=state.feedbackAndModel
     local feedbackPage=sub(visuals,"Hit feedback")
     local feedback=left(feedbackPage,"Hit / kill feedback","target")
+    feedback:CreateLabel({Text="Impact unavailable",Update=function()return state.feedbackEvents.GetHitStatus()end,UpdateRate=0.5})
+    feedback:CreateLabel({Text="Kill unavailable",Update=function()return state.feedbackEvents.GetKillStatus()end,UpdateRate=0.5})
     feedback:CreateToggle({Name="Hit marker",Desc="Game impact event when available; otherwise local ray + observed HP drop",CurrentValue=false,Callback=function(v)more.HitMarker=v end})
     feedback:CreateToggle({Name="Kill marker",Desc="Game kill event when available; otherwise observed HP reaches zero",CurrentValue=false,Callback=function(v)more.KillMarker=v end})
+    feedback:CreateToggle({Name="World hit markers",Desc="Opt-in: markers at impact positions; capacity 32 to 200; needs Hit or Kill marker",CurrentValue=false,Callback=more.SetWorldMarkers})
+    feedback:CreateToggle({Name="Mask world markers under menu",Desc="Hides projected world markers behind the open Noir window",CurrentValue=false,Callback=function(v)more.MaskWorldMenu=v end})
+    slider(feedback,"World marker capacity",32,200,1,more.WorldMarkerLimit,"",more.SetWorldMarkerLimit)
+    feedback:CreateToggle({Name="Estimated hit damage",Desc="Opt-in: Hit / health log uses current weapon data; not server damage",CurrentValue=false,Callback=function(v)state.hud.EstimateDamage=v;state.hud.DamageStatus=v and "waiting for Hit / health log" or "off" end})
+    feedback:CreateLabel({Text="Damage estimate: off",Update=function()return "Damage estimate: "..state.hud.DamageStatus end,UpdateRate=0.5})
+    feedback:CreateToggle({Name="Observed hit HP",Desc="Shows client-observed HP at event time; may be stale or before damage",CurrentValue=false,Callback=function(v)state.hud.ObservedHitHealth=v end})
+    feedback:CreateToggle({Name="Readable hit zones",Desc="Opt-in: grouped source-style hit part names",CurrentValue=false,Callback=function(v)state.hud.GroupHitParts=v end})
+    feedback:CreateToggle({Name="Expanded kill log",Desc="Wider scaled cards for weapon and kill flags",CurrentValue=false,Callback=function(v)state.hud.ExpandedKillLog=v end})
+    feedback:CreateToggle({Name="Separate event logs",Desc="Allow independent hit and kill log filters; Hit / health log is still required",CurrentValue=false,Callback=function(v)state.hud.SeparateEventLogs=v end})
+    feedback:CreateToggle({Name="Log impact events",Desc="Used only with Separate event logs",CurrentValue=true,Callback=function(v)state.hud.LogImpact=v end})
+    feedback:CreateToggle({Name="Log kill events",Desc="Used only with Separate event logs",CurrentValue=true,Callback=function(v)state.hud.LogKill=v end})
     feedback:CreateToggle({Name="Hit flash",CurrentValue=false,Callback=function(v)more.HitFlash=v end})
     feedback:CreateToggle({Name="Kill flash",CurrentValue=false,Callback=function(v)more.KillFlash=v end})
+    feedback:CreateToggle({Name="Source-style flash timing",Desc="Opt-in: smooth 0.18 s rise and 0.95 s fade; independent of marker fade",CurrentValue=false,Callback=more.SetSourceFlashTiming})
     feedback:CreateColorPicker({Name="Hit feedback color",Color=more.HitColor,Callback=function(v)more.HitColor=v end})
     feedback:CreateColorPicker({Name="Kill feedback color",Color=more.KillColor,Callback=function(v)more.KillColor=v end})
     slider(feedback,"Marker size",4,24,1,more.MarkerSize," px",function(v)more.MarkerSize=v end)
@@ -30160,6 +31106,10 @@ local function buildAirflow()
     sounds:CreateToggle({Name="Kill sound",Desc="Uses an accessible Roblox audio asset ID",CurrentValue=false,Callback=function(v)feedbackExtra.KillSound=v end})
     feedbackExtra.KillInput=sounds:CreateInput({Name="Kill sound asset ID",CurrentValue="",PlaceholderText="rbxassetid or number",Callback=function(v)feedbackExtra.KillId=tostring(v) end})
     slider(sounds,"Kill sound volume",0,3,0.1,feedbackExtra.KillVolume,"",function(v)feedbackExtra.KillVolume=v end)
+    sounds:CreateToggle({Name="Source-style sound channels",Desc="Opt-in: independent hit/kill cooldown and managed sound cleanup; Roblox asset IDs only",CurrentValue=false,Callback=feedbackExtra.SetSourceSoundChannels})
+    sounds:CreateLabel({Text="Sound channels: off",Update=function()return "Sound channels: "..feedbackExtra.SoundStatus end,UpdateRate=0.5})
+    sounds:CreateToggle({Name="Source-style particles",Desc="Opt-in: reusable hit/kill emitters with source-like particle shape",CurrentValue=false,Callback=feedbackExtra.SetSourceParticles})
+    sounds:CreateLabel({Text="Particles: off",Update=function()return "Particles: "..feedbackExtra.ParticleStatus end,UpdateRate=0.5})
     sounds:CreateToggle({Name="Hit particles",CurrentValue=false,Callback=function(v)feedbackExtra.HitParticles=v end})
     sounds:CreateColorPicker({Name="Hit particle color",Color=feedbackExtra.HitColor,Callback=function(v)feedbackExtra.HitColor=v end})
     sounds:CreateToggle({Name="Kill particles",CurrentValue=false,Callback=function(v)feedbackExtra.KillParticles=v end})
@@ -30392,6 +31342,8 @@ local function buildAirflow()
     bridge(move,"BHOP","Bhop")
     move:CreateToggle({Name="Auto strafe",Desc="Airborne movement input; uses MovementV2",CurrentValue=false,Callback=function(v)state.movement.autoStrafe=v end})
     move:CreateToggle({Name="Slow walk",Desc="Uses the game's Walk input on ground",CurrentValue=false,Callback=function(v)state.movement.slowWalk=v end})
+    move:CreateToggle({Name="Source-style movement",Desc="Opt-in: grounded Bhop and airborne strafe based on the source input state",CurrentValue=false,Callback=state.movement.SetSourceStyle})
+    move:CreateLabel({Text="Source movement: off",Update=function()return state.movement.GetSourceStatus()end,UpdateRate=0.5})
     local prediction=state.movementPrediction
     move:CreateLabel({Text="Prediction: off",Update=function()return prediction.GetStatus()end,UpdateRate=0.5})
     move:CreateToggle({Name="Edge jump",Desc="One-tick MovementV2 prediction; requires compatible MovementV2 modules",CurrentValue=false,Callback=function(v)prediction.EdgeJump=v end})
@@ -30442,6 +31394,8 @@ local function buildAirflow()
     dropdown(buy,"Grenade",{"none","HE Grenade","Flashbang","Smoke Grenade","Decoy Grenade","Incendiary Grenade","Molotov"},sh.BuyGrenade,function(v)sh.BuyGrenade=v;sh.ResetBuy() end)
     buy:CreateDropdown({Name="Additional grenades",Options={"HE Grenade","Flashbang","Smoke Grenade","Decoy Grenade","Incendiary Grenade","Molotov"},MultipleOptions=true,CurrentOption={},Callback=function(v)sh.BuyGrenades=type(v)=="table" and table.clone(v) or {};sh.ResetBuy() end})
     buy:CreateToggle({Name="Buy Zeus",CurrentValue=false,Callback=function(v)sh.BuyZeus=v;sh.ResetBuy() end})
+    buy:CreateToggle({Name="Retry failed buy calls",Desc="Opt-in: up to three calls after errors; an error may follow a submitted request",CurrentValue=false,Callback=function(v)sh.BuyRetryErrors=v end})
+    buy:CreateLabel({Text="Auto buy: off",Update=function()return "Auto buy: "..(sh.BuyStatus or "off") end,UpdateRate=0.5})
 
     local settingsTab=tab("Settings","settings")
     local interface=left(settingsTab,"Interface","settings")
