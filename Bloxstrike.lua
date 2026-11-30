@@ -452,29 +452,34 @@ local function makeToggle(name, index)
 end
 local function showToggle(item,name,enabled,waiting)
     local data=indicators[item]
-    data.name.Text=name
-    data.status.Text=waiting and "WAIT" or ""
-    data.status.TextColor3=Color3.fromRGB(235,185,100)
-    local trackColor=enabled and Color3.fromRGB(53,158,92) or Color3.fromRGB(53,73,58)
-    local knobPosition=UDim2.fromOffset(enabled and 16 or 2,2)
-    local knobColor=enabled and Color3.fromRGB(226,249,231) or Color3.fromRGB(188,204,191)
-    if data.lastEnabled~=nil and data.lastEnabled~=enabled then
-        local ok=pcall(function()
-            local tweenService=game:GetService("TweenService")
-            local info=TweenInfo.new(0.16,Enum.EasingStyle.Quad,Enum.EasingDirection.Out)
-            tweenService:Create(data.switch,info,{BackgroundColor3=trackColor}):Play()
-            tweenService:Create(data.knob,info,{Position=knobPosition,BackgroundColor3=knobColor}):Play()
-        end)
-        if not ok then data.switch.BackgroundColor3=trackColor;data.knob.Position=knobPosition;data.knob.BackgroundColor3=knobColor end
-    elseif data.lastEnabled==nil then
-        data.switch.BackgroundColor3=trackColor;data.knob.Position=knobPosition;data.knob.BackgroundColor3=knobColor
-    end
+    if not data then return end
+    local previous=data.lastEnabled
     data.lastEnabled=enabled
     local linked=frontWidgets[item]
     if linked and desiredBridge[item]==nil and type(linked.Set)=="function" then pcall(linked.Set,linked,enabled,true) end
-    data.edge.Color=enabled and Color3.fromRGB(111,173,125) or Color3.fromRGB(100,128,106)
-    data.edge.Transparency=enabled and 0.42 or 0.7
-    data.dot.BackgroundColor3=waiting and Color3.fromRGB(239,187,101) or (enabled and Color3.fromRGB(116,223,151) or Color3.fromRGB(61,87,67))
+    local ok=pcall(function()
+        data.name.Text=name
+        data.status.Text=waiting and "WAIT" or ""
+        data.status.TextColor3=Color3.fromRGB(235,185,100)
+        local trackColor=enabled and Color3.fromRGB(53,158,92) or Color3.fromRGB(53,73,58)
+        local knobPosition=UDim2.fromOffset(enabled and 16 or 2,2)
+        local knobColor=enabled and Color3.fromRGB(226,249,231) or Color3.fromRGB(188,204,191)
+        if previous~=nil and previous~=enabled then
+            local tweened=pcall(function()
+                local tweenService=game:GetService("TweenService")
+                local info=TweenInfo.new(0.16,Enum.EasingStyle.Quad,Enum.EasingDirection.Out)
+                tweenService:Create(data.switch,info,{BackgroundColor3=trackColor}):Play()
+                tweenService:Create(data.knob,info,{Position=knobPosition,BackgroundColor3=knobColor}):Play()
+            end)
+            if not tweened then data.switch.BackgroundColor3=trackColor;data.knob.Position=knobPosition;data.knob.BackgroundColor3=knobColor end
+        elseif previous==nil then
+            data.switch.BackgroundColor3=trackColor;data.knob.Position=knobPosition;data.knob.BackgroundColor3=knobColor
+        end
+        data.edge.Color=enabled and Color3.fromRGB(111,173,125) or Color3.fromRGB(100,128,106)
+        data.edge.Transparency=enabled and 0.42 or 0.7
+        data.dot.BackgroundColor3=waiting and Color3.fromRGB(239,187,101) or (enabled and Color3.fromRGB(116,223,151) or Color3.fromRGB(61,87,67))
+    end)
+    data.visualBlocked=not ok
 end
 local footer = label(menu, "NOIR CREATOR   /   PRIVATE CONTROL", UDim2.fromOffset(280,16), UDim2.fromOffset(15,416), 9)
 footer.TextColor3, footer.ZIndex = Color3.fromRGB(117,144,123), 12
@@ -564,10 +569,8 @@ do
         if ok and type(weapon)=="table" and weapon.Player==localPlayer and not weapon.IsDestroyed then return weapon end
     end
     local function held()
-        if mobileOnly then
-            local guard=state.mobileReloadGuard
-            return guard~=nil and guard.Known==true and guard.Held==true
-        end
+        local guard=state.mobileReloadGuard
+        if guard and guard.Known==true and guard.Held==true then return true end
         local ok,value=pcall(UserInputService.IsMouseButtonPressed,UserInputService,Enum.UserInputType.MouseButton1)
         return ok and value==true
     end
@@ -682,11 +685,11 @@ do
     end
     local function detectMobile()
         local platform=moduleAt("Components","Common","GetUserPlatform")
+        mobileOnly=UserInputService.TouchEnabled==true
         if type(platform)=="function" then
             local ok,types=pcall(platform)
-            if ok and type(types)=="table" then mobileOnly=table.find(types,"Mobile")~=nil and #types<=1
-            else mobileOnly=UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled end
-        else mobileOnly=UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled end
+            if ok and type(types)=="table" and table.find(types,"Mobile")~=nil then mobileOnly=true end
+        end
         rapid.NeedsMobile=mobileOnly
     end
     local function detach()
@@ -1916,7 +1919,13 @@ do
         if not module then return end
         local current=rawget(module,"SetManualFireHeld")
         if current==wrapper then
+            local readonly=false
+            if type(isreadonly)=="function" and type(setreadonly)=="function" then
+                local okRead,isRead=pcall(isreadonly,module)
+                if okRead and isRead then readonly=pcall(setreadonly,module,false) end
+            end
             local ok=pcall(function()module.SetManualFireHeld=original end)
+            if readonly then pcall(setreadonly,module,true) end
             if not ok or rawget(module,"SetManualFireHeld")~=original then uncertain=true end
         else
              
@@ -1948,7 +1957,13 @@ do
             end
             return fn(held,...)
         end
+        local readonly=false
+        if type(isreadonly)=="function" and type(setreadonly)=="function" then
+            local okRead,isRead=pcall(isreadonly,value)
+            if okRead and isRead then readonly=pcall(setreadonly,value,false) end
+        end
         local wrote=pcall(function()value.SetManualFireHeld=candidate end)
+        if readonly then pcall(setreadonly,value,true) end
         local actual=rawget(value,"SetManualFireHeld")
         if actual==candidate then
             module,original,wrapper=value,fn,candidate;generation=myGeneration;active=true
@@ -1957,7 +1972,7 @@ do
              
             if actual~=fn then uncertain=true end
             mobileReloadGuard.Status=uncertain and "hook state uncertain; rejoin" or "mobile method is readonly"
-            if not wrote then uncertain=true end
+            if not wrote then mobileReloadGuard.Status="mobile method is readonly" end
         end
     end
     local conn
