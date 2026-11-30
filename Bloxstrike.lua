@@ -3904,6 +3904,7 @@ function xDTaraZ.Esp.Row(ghost, model, owner, mine, focus)
     if not live then label = label .. " ?" end
     return {
         Model = ghost.Model,
+        RenderKey = owner or ghost.Model,
         Root = live or ghost.Root,
         Adornee = model or false,
         Name = label .. xDTaraZ.Esp.Flags(owner),
@@ -3932,7 +3933,8 @@ function xDTaraZ.Esp.Targets()
         local hrp = model:FindFirstChild("HumanoidRootPart")
         if not hrp then continue end
         local ghost = esp.Ghost(model.Name)
-        ghost.Root.CFrame, ghost.Seen = hrp.CFrame, now
+        if ghost.Root.CFrame~=hrp.CFrame then ghost.Root.CFrame=hrp.CFrame end
+        ghost.Seen=now
         ghost.Friendly = not ffa and mine ~= nil and xDTaraZ.Target.TeamOf(model) == mine
         live[model.Name] = true
         list[#list + 1] = esp.Row(ghost, model, xDTaraZ.Target.Owner(model), mine, focus)
@@ -3952,7 +3954,7 @@ function xDTaraZ.Esp.Targets()
                     if ghost.Root.Position~=record.position then ghost.Root.CFrame=CFrame.new(record.position) end
                     ghost.Friendly=not ffa and mine~=nil and owner:GetAttribute("Team")==mine
                     live[name]=true;live[ghost.Model.Name]=true
-                    list[#list+1]={Model=ghost.Model,Root=ghost.Root,Adornee=false,SnapshotUserId=key,
+                    list[#list+1]={Model=ghost.Model,RenderKey=owner,Root=ghost.Root,Adornee=false,SnapshotUserId=key,
                         Name=tostring(owner.DisplayName or name)..string.format(" [snapshot %.1fs]",age),
                         Friendly=ghost.Friendly,Health=0,MaxHealth=100}
                 end
@@ -3969,7 +3971,7 @@ function xDTaraZ.Esp.Targets()
                 if name and not live[name] and model and model.Parent then
                     live[name]=true
                     local display=(owner:IsA("Player") and owner.DisplayName) or name
-                    list[#list+1]={Model=model,Root=item.root,Adornee=false,EstimatedGhost=true,EstimatedOwner=owner,
+                    list[#list+1]={Model=model,RenderKey=owner,Root=item.root,Adornee=false,EstimatedGhost=true,EstimatedOwner=owner,
                         EstimatedHead=item.head,Name=tostring(display).." [estimate]",Friendly=false,
                         Health=tonumber(owner:GetAttribute("Health")) or 100,
                         MaxHealth=tonumber(owner:GetAttribute("MaxHealth")) or 100}
@@ -4201,8 +4203,8 @@ function xDTaraZ.Visuals.EnsureGui()
     return screen
 end
 
-function xDTaraZ.Visuals.Label(parent, alignY)
-    return xDTaraZ.Visuals.New("TextLabel", {
+function xDTaraZ.Visuals.Label(parent, alignY, checkpoint)
+    local label = xDTaraZ.Visuals.New("TextLabel", {
         BackgroundTransparency = 1,
         AnchorPoint = Vector2.new(0.5, alignY),
         Size = UDim2.fromOffset(200, 16),
@@ -4212,32 +4214,83 @@ function xDTaraZ.Visuals.Label(parent, alignY)
         Visible = false,
         Parent = parent,
     })
+    if checkpoint then checkpoint(label) end
+    return label
 end
 
  
-function xDTaraZ.Visuals.BuildEntry(parent)
-    local new = xDTaraZ.Visuals.New
+function xDTaraZ.Visuals.BuildEntry(parent, checkpoint)
+    local function new(class,props)
+        local object=xDTaraZ.Visuals.New(class,props)
+        if checkpoint then checkpoint(object) end
+        return object
+    end
     local entry = {}
     entry.Box = new("Frame", { BackgroundTransparency = 1, Visible = false, Parent = parent })
     entry.BoxStroke = new("UIStroke", { Thickness = 1.5, Parent = entry.Box })
     entry.BoxOutline = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(-1, -1), Size = UDim2.new(1, 2, 1, 2), Parent = entry.Box })
     new("UIStroke", { Thickness = 1, Color = Color3.new(0, 0, 0), Transparency = 0.3, Parent = entry.BoxOutline })
     entry.Corners = {}
-    for index = 1, 8 do
-        entry.Corners[index] = new("Frame", { BorderSizePixel = 0, Visible = false, Parent = parent })
-    end
     entry.HealthBack = new("Frame", { BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.35, BorderSizePixel = 0, Visible = false, Parent = parent })
     entry.HealthFill = new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), BorderSizePixel = 0, Parent = entry.HealthBack })
-    entry.HealthText = xDTaraZ.Visuals.Label(parent, 0.5)
-    entry.Name = xDTaraZ.Visuals.Label(parent, 1)
-    entry.Distance = xDTaraZ.Visuals.Label(parent, 0)
+    entry.HealthText = xDTaraZ.Visuals.Label(parent, 0.5, checkpoint)
+    entry.Name = xDTaraZ.Visuals.Label(parent, 1, checkpoint)
+    entry.Distance = xDTaraZ.Visuals.Label(parent, 0, checkpoint)
     entry.Tracer = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, BackgroundColor3 = Color3.new(1, 1, 1), Visible = false, Parent = parent })
     entry.Dot = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(6, 6), BorderSizePixel = 0, Visible = false, Parent = parent })
     new("UICorner", { CornerRadius = UDim.new(1, 0), Parent = entry.Dot })
-    entry.Arrow = xDTaraZ.Visuals.Label(parent, 0.5)
+    entry.Arrow = xDTaraZ.Visuals.Label(parent, 0.5, checkpoint)
     entry.Arrow.Text = "▲"
     entry.Arrow.Size = UDim2.fromOffset(20, 20)
     return entry
+end
+
+function xDTaraZ.Visuals.Prewarm()
+    local visuals=xDTaraZ.Visuals
+    if not visuals.Settings.Enabled then return end
+    local gui=visuals.EnsureGui()
+    visuals.Pool=visuals.Pool or {}
+    local work=visuals.PoolWork
+    if work and work.Gui~=gui then
+        for i=#work.Created,1,-1 do pcall(work.Created[i].Destroy,work.Created[i]) end
+        visuals.PoolWork=nil;work=nil
+    end
+    if visuals.PoolGui and visuals.PoolGui~=gui then
+        for _,entry in ipairs(visuals.Pool) do visuals.DestroyEntry(entry) end
+        table.clear(visuals.Pool)
+    end
+    visuals.PoolGui=gui
+    if not work and #visuals.Pool<4 then
+        work={Gui=gui,Created={}}
+        work.Thread=coroutine.create(function()
+            local count=0
+            local function checkpoint(object)
+                work.Created[#work.Created+1]=object
+                count+=1
+                if count>=3 then count=0;coroutine.yield() end
+            end
+            return visuals.BuildEntry(gui,checkpoint)
+        end)
+        visuals.PoolWork=work
+    end
+    if work then
+        local ok,result=coroutine.resume(work.Thread)
+        if not ok then
+            for i=#work.Created,1,-1 do pcall(work.Created[i].Destroy,work.Created[i]) end
+            visuals.PoolWork=nil
+            error(result)
+        end
+        if coroutine.status(work.Thread)=="dead" then
+            visuals.PoolWork=nil
+            visuals.Pool[#visuals.Pool+1]=result
+        end
+    end
+end
+
+function xDTaraZ.Visuals.TakeEntry()
+    local pool=xDTaraZ.Visuals.Pool
+    if not pool or #pool==0 then return nil end
+    return table.remove(pool)
 end
 
 function xDTaraZ.Visuals.HideEntry(entry)
@@ -4279,17 +4332,24 @@ function xDTaraZ.Visuals.Layout(entry, x, y, w, h, info, color, origin)
     end
 
     local corner = settings.Box and settings.BoxStyle == "Corner"
-    local cw, ch = math.max(w / 4, 3), math.max(h / 5, 3)
-    local spots = {
-        { x, y, cw, 2 }, { x, y, 2, ch }, { x + w - cw, y, cw, 2 }, { x + w - 2, y, 2, ch },
-        { x, y + h - 2, cw, 2 }, { x, y + h - ch, 2, ch }, { x + w - cw, y + h - 2, cw, 2 }, { x + w - 2, y + h - ch, 2, ch },
-    }
-    for index, piece in ipairs(entry.Corners) do
-        piece.Visible = corner
-        if corner then
-            local spot = spots[index]
-            piece.Position, piece.Size, piece.BackgroundColor3 = UDim2.fromOffset(spot[1], spot[2]), UDim2.fromOffset(spot[3], spot[4]), color
+    if corner then
+        local budget=xDTaraZ.Visuals.CornerBudget or 0
+        while #entry.Corners<8 and budget>0 do
+            entry.Corners[#entry.Corners+1]=xDTaraZ.Visuals.New("Frame",{BorderSizePixel=0,Visible=false,Parent=entry.Box.Parent})
+            budget-=1
         end
+        xDTaraZ.Visuals.CornerBudget=budget
+        local cw,ch=math.max(w/4,3),math.max(h/5,3)
+        local spots={
+            {x,y,cw,2},{x,y,2,ch},{x+w-cw,y,cw,2},{x+w-2,y,2,ch},
+            {x,y+h-2,cw,2},{x,y+h-ch,2,ch},{x+w-cw,y+h-2,cw,2},{x+w-2,y+h-ch,2,ch},
+        }
+        for index,piece in ipairs(entry.Corners) do
+            local spot=spots[index];piece.Visible=true
+            piece.Position,piece.Size,piece.BackgroundColor3=UDim2.fromOffset(spot[1],spot[2]),UDim2.fromOffset(spot[3],spot[4]),color
+        end
+    else
+        for _,piece in ipairs(entry.Corners) do if piece.Visible then piece.Visible=false end end
     end
 
     local ratio = math.clamp((info.Health or 0) / math.max(info.MaxHealth or 100, 1), 0, 1)
@@ -4357,11 +4417,15 @@ function xDTaraZ.Visuals.Chams(entry, model, color, on)
         return
     end
     if not entry.Highlight then
+        local budget=xDTaraZ.Visuals.HighlightBudget or 0
+        if budget<=0 then return end
+        xDTaraZ.Visuals.HighlightBudget=budget-1
         entry.Highlight = xDTaraZ.Visuals.New("Highlight", { DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, FillTransparency = 0.55, OutlineTransparency = 0, Parent = xDTaraZ.Visuals.EnsureGui() })
     end
-    entry.Highlight.Adornee = model
-    entry.Highlight.FillColor, entry.Highlight.OutlineColor = color, color
-    entry.Highlight.Enabled = true
+    if entry.Highlight.Adornee~=model then entry.Highlight.Adornee=model end
+    if entry.Highlight.FillColor~=color then entry.Highlight.FillColor=color end
+    if entry.Highlight.OutlineColor~=color then entry.Highlight.OutlineColor=color end
+    if not entry.Highlight.Enabled then entry.Highlight.Enabled=true end
 end
 
 function xDTaraZ.Visuals.Arrow(entry, screen, viewport, color)
@@ -4456,6 +4520,14 @@ function xDTaraZ.Visuals.ClearAll()
         visuals.DestroyEntry(entry)
         visuals.Entries[model] = nil
     end
+    local work=visuals.PoolWork
+    visuals.PoolWork=nil
+    if work then for i=#work.Created,1,-1 do pcall(work.Created[i].Destroy,work.Created[i]) end end
+    if visuals.Pool then
+        for _,entry in ipairs(visuals.Pool) do visuals.DestroyEntry(entry) end
+        table.clear(visuals.Pool)
+    end
+    visuals.PoolGui=nil
 end
 
 local VS=xDTaraZ.Visuals.Settings
@@ -4532,6 +4604,8 @@ xDTaraZ.Visuals.Render = function()
     local camPos   = cam.CFrame.Position
     local camCF    = cam.CFrame
     local seen     = {}
+    visuals.CornerBudget=4
+    visuals.HighlightBudget=1
 
     for _, info in ipairs(visuals.Targets) do
         local model = info.Model
@@ -4560,11 +4634,14 @@ xDTaraZ.Visuals.Render = function()
         local distance = (root.Position - camPos).Magnitude
         if distance > settings.MaxDistance then continue end
 
-        seen[model] = true
-        local entry = visuals.Entries[model]
+        local renderKey=info.RenderKey or model
+        if not renderKey.Parent then continue end
+        seen[renderKey] = true
+        local entry = visuals.Entries[renderKey]
         if not entry then
-            entry = visuals.BuildEntry(gui)
-            visuals.Entries[model] = entry
+            entry = visuals.TakeEntry()
+            if not entry then continue end
+            visuals.Entries[renderKey] = entry
         end
         local color = info.Color or (info.Friendly and settings.FriendColor or settings.EnemyColor)
         visuals.Chams(entry, info.Adornee or model, color, settings.Chams and (info.Adornee ~= false))
@@ -5027,6 +5104,10 @@ end)
             if savedLight then Lighting.Brightness,Lighting.ClockTime,Lighting.FogEnd,Lighting.GlobalShadows,Lighting.Ambient=table.unpack(savedLight);savedLight=nil end
             if savedCamera and savedFov then pcall(function() savedCamera.FieldOfView=savedFov end);savedCamera,savedFov=nil,nil end
             return
+        end
+        if xDTaraZ.Visuals.Settings.Enabled then
+            local ok,err=pcall(xDTaraZ.Visuals.Prewarm)
+            if not ok and now-lastWarn>5 then lastWarn=now;warn("[NOIR / Stage ESP pool] "..tostring(err)) end
         end
         if xDTaraZ.Visuals.Settings.Enabled and now-lastVisual>=1/35 then
             lastVisual=now
