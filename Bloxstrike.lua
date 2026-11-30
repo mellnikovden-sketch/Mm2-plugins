@@ -518,221 +518,148 @@ refreshButton()
 
  
 do
-    local rapid={enabled=false,ready=false,shotsPerSecond=12,message="Поиск оружия...",controller=nil,
-        currentWeapon=nil,lastShotAt=nil,lastSequence=nil,previousShooting=false,Status="waiting for modules"}
-    state.rapid=rapid
-    local rapidButton=makeToggle("RAPID",1)
-    local function refreshRapid() showToggle(rapidButton,"RAPID",rapid.enabled,not rapid.ready) end
-    local alive=true
-    local manual=setmetatable({},{__mode="k"})
-    local forcing=setmetatable({},{__mode="k"})
-    local last=setmetatable({},{__mode="k"})
-    local globalLast=0
-    local generation=0
-    local class,original,wrapper=nil,nil,nil
-    local mobileOnly=false
-    local timings=nil
-    local function writeField(value,key,new)
-        local wasReadonly=false
-        if type(isreadonly)=="function" and type(setreadonly)=="function" then
-            local ok,readonly=pcall(isreadonly,value)
-            if ok and readonly then wasReadonly=pcall(setreadonly,value,false) end
-        end
-        local ok=pcall(function()value[key]=new end)
-        if wasReadonly then pcall(setreadonly,value,true) end
-        return ok and rawget(value,key)==new
+    local rapid = {
+        enabled = false,
+        ready = false,
+        shotsPerSecond = 12,
+        message = "Поиск оружия...",
+        controller = nil,
+        currentWeapon = nil,
+        lastSequence = nil,
+        lastShotAt = nil,
+        previousShooting = false,
+        Status = "waiting for controller",
+    }
+    state.rapid = rapid
+
+    local rapidButton = makeToggle("RAPID", 1)
+
+    local function refreshRapid()
+        showToggle(rapidButton, "RAPID", rapid.enabled, not rapid.ready)
     end
-    local function moduleAt(...)
-        local node=ReplicatedStorage
-        for _,name in ipairs({...}) do node=node and node:FindFirstChild(name) end
-        if not node or not node:IsA("ModuleScript") then return nil end
-        local ok,value=pcall(require,node)
-        if ok then return value end
-    end
-    local function validController(value)
-        return type(value)=="table" and type(rawget(value,"peekCurrentEquippedForMovement"))=="function"
-    end
-    local function findController()
-        local value=moduleAt("Controllers","InventoryController")
-        if validController(value) then return value end
-        if type(getgc)=="function" then
-            local ok,objects=pcall(getgc,true)
-            if ok and type(objects)=="table" then
-                for _,item in ipairs(objects) do if validController(item) then return item end end
-            end
-        end
-    end
-    local function current()
-        local getter=rapid.controller and rapid.controller.peekCurrentEquippedForMovement
-        if type(getter)~="function" then return nil end
-        local ok,weapon=pcall(getter)
-        if ok and type(weapon)=="table" and weapon.Player==localPlayer and not weapon.IsDestroyed then return weapon end
-    end
-    local function held()
-        local guard=state.mobileReloadGuard
-        if guard and guard.Known==true and guard.Held==true then return true end
-        local ok,value=pcall(UserInputService.IsMouseButtonPressed,UserInputService,Enum.UserInputType.MouseButton1)
-        return ok and value==true
-    end
-    function rapid.ManualHeld() return held() end
-    local function canForce(weapon)
-        if type(weapon)~="table" or weapon.Player~=localPlayer or weapon.IsDestroyed or not weapon.IsEquipped then return false end
-        if weapon.IsReloading or weapon.IsAdjustingSuppressor or weapon.IsChargeFiring or weapon.IsBurstShooting then return false end
-        if type(weapon.Rounds)~="number" or weapon.Rounds~=weapon.Rounds or weapon.Rounds<=0 then return false end
-        local props=weapon.Properties
-        return type(props)=="table" and props.Class=="Weapon" and props.ShootingOptions~="Revolver" and type(weapon.shoot)=="function"
-    end
-    local function minInterval(props)
-        local delay=0.05
-        if type(props)~="table" then return delay end
-        if type(timings)=="table" and type(timings.MinShotInterval)=="function" then
-            local ok,result=pcall(timings.MinShotInterval,props)
-            if ok and type(result)=="number" and result==result and result>delay and result<math.huge then delay=result end
-        end
-        local base=tonumber(props.FireRate)
-        if base and base==base and base>delay and base<math.huge then delay=base end
-        local modes=props.FireModes
-        if type(modes)=="table" then
-            for _,name in ipairs({"Primary","Secondary"}) do
-                local mode=modes[name];local value=type(mode)=="table" and tonumber(mode.FireRate)
-                if value and value==value and value>0 and value<delay then delay=value end
-            end
-        end
-        return math.max(0.05,delay)
-    end
-    function rapid.Wait(weapon,now)
-        local rate=tonumber(rapid.shotsPerSecond) or 12
-        if rate~=rate or math.abs(rate)==math.huge then rate=12 end
-        local interval=math.max(minInterval(weapon and weapon.Properties),1/math.clamp(rate,1,19))
-        return math.max(0,math.max(globalLast,last[weapon] or 0)+interval-(now or os.clock()))
-    end
-    local function mark(weapon)
-        local now=os.clock();last[weapon]=now;globalLast=now;rapid.lastShotAt=now
-    end
-    local function fired(weapon,seq,rounds)
-        local nextSeq,nextRounds=tonumber(weapon.ShotSeq),tonumber(weapon.Rounds)
-        return (seq and nextSeq and nextSeq>seq) or (rounds and nextRounds and nextRounds<rounds) or false
-    end
-    local function openGate(weapon)
-        local thread=rawget(weapon,"ShootDelayThread")
-        if thread then pcall(task.cancel,thread) end
-        weapon.ShootDelayThread=nil;weapon.IsShooting=false;weapon.NextShotDue=nil
-    end
-    function rapid.Cancel()
-        generation+=1
-        for weapon,entry in pairs(manual) do
-            manual[weapon]=nil
-            if entry.thread then pcall(task.cancel,entry.thread);entry.thread=nil end
-        end
-    end
-    function rapid.Force(weapon,...)
-        if not alive or not rapid.enabled or not rapid.ready or current()~=weapon or not canForce(weapon) then return false end
-        if rapid.Wait(weapon)>0 then return false end
-        local seq,rounds=tonumber(weapon.ShotSeq),tonumber(weapon.Rounds)
-        openGate(weapon)
-        forcing[weapon]=(forcing[weapon] or 0)+1
-        local result=table.pack(pcall(weapon.shoot,weapon,...))
-        forcing[weapon]=forcing[weapon]-1
-        if forcing[weapon]<=0 then forcing[weapon]=nil end
-        openGate(weapon)
-        if result[1] and fired(weapon,seq,rounds) then mark(weapon);return true end
-        return false
-    end
-    local runManual
-    runManual=function(weapon,entry)
-        if manual[weapon]~=entry then return end
-        entry.thread=nil
-        if not alive or not rapid.enabled or not rapid.ready or entry.generation~=generation or current()~=weapon or not held() or not canForce(weapon) then
-            manual[weapon]=nil;rapid.Status="waiting for manual shot";return
-        end
-        local waitTime=rapid.Wait(weapon)
-        if waitTime>0 then entry.thread=task.delay(waitTime+0.001,runManual,weapon,entry);return end
-        local ok,result=pcall(rapid.Force,weapon,table.unpack(entry.args,1,entry.args.n))
-        if manual[weapon]~=entry or entry.generation~=generation then return end
-        if not ok or not result then manual[weapon]=nil;rapid.Status="shot not confirmed locally";return end
-        rapid.Status="local shot observed; server unconfirmed"
-        entry.thread=task.defer(runManual,weapon,entry)
-    end
-    local function beginManual(weapon,args)
-        if manual[weapon] or not alive or not rapid.enabled or not rapid.ready or current()~=weapon or not held() or not canForce(weapon) then return end
-        rapid.Cancel()
-        local entry={args=args,generation=generation};manual[weapon]=entry
-        openGate(weapon)
-        entry.thread=task.defer(runManual,weapon,entry)
-    end
-    local function installWeapon(value)
-        if type(value)~="table" then return false end
-        local fn=rawget(value,"shoot")
-        if type(fn)~="function" then return false end
-        local candidate=function(weapon,...)
-            if not alive or type(weapon)~="table" or weapon.Player~=localPlayer or forcing[weapon] then return fn(weapon,...) end
-            local entry=manual[weapon]
-            if entry and rapid.enabled and rapid.ready and current()==weapon and held() and canForce(weapon) then
-                openGate(weapon);return nil
-            elseif entry then rapid.Cancel() end
-            local seq,rounds=tonumber(weapon.ShotSeq),tonumber(weapon.Rounds)
-            local args=table.pack(...)
-            local result=table.pack(fn(weapon,...))
-            if fired(weapon,seq,rounds) then
-                mark(weapon)
-                if not rapid.AutoIntent and rapid.enabled and held() then beginManual(weapon,args) end
-            end
-            return table.unpack(result,1,result.n)
-        end
-        if not writeField(value,"shoot",candidate) then return false end
-        class,original,wrapper=value,fn,candidate
-        return true
-    end
-    local function detectMobile()
-        local platform=moduleAt("Components","Common","GetUserPlatform")
-        mobileOnly=UserInputService.TouchEnabled==true
-        if type(platform)=="function" then
-            local ok,types=pcall(platform)
-            if ok and type(types)=="table" and table.find(types,"Mobile")~=nil then mobileOnly=true end
-        end
-        rapid.NeedsMobile=mobileOnly
-    end
-    local function detach()
-        alive=false;rapid.enabled=false;rapid.ready=false;rapid.NeedsMobile=false;rapid.Cancel()
-        if class and rawget(class,"shoot")==wrapper then writeField(class,"shoot",original) end
-    end
+
     bindClick(rapidButton,function()
-        if not rapid.ready then warn("[Rapid Fire] "..rapid.message);return end
-        rapid.enabled=not rapid.enabled;rapid.Cancel()
-        rapid.currentWeapon=nil;rapid.lastShotAt=nil;rapid.lastSequence=nil;rapid.previousShooting=false
-        rapid.Status=rapid.enabled and "waiting for manual shot" or "off"
+        if not rapid.ready then
+            warn("[Rapid Fire] " .. rapid.message)
+            return
+        end
+        rapid.enabled = not rapid.enabled
+        rapid.Status = rapid.enabled and "waiting for a shot" or "off"
+        rapid.currentWeapon = nil
+        rapid.lastSequence = nil
+        rapid.lastShotAt = nil
+        rapid.previousShooting = false
         refreshRapid()
     end)
     refreshRapid()
-    local conn
-    conn=RunService.Heartbeat:Connect(function()
-        if not gui.Parent then detach();conn:Disconnect();return end
-        if not rapid.enabled and next(manual) then rapid.Cancel() end
-        if rapid.enabled and rapid.NeedsMobile then
-            local guard=state.mobileReloadGuard
-            if not guard or not guard.Known then
-                rapid.Status=guard and ("mobile: "..guard.Status) or "waiting for mobile fire input"
-            elseif rapid.Status:find("mobile:",1,true) or rapid.Status=="waiting for mobile fire input" then
-                rapid.Status="waiting for manual shot"
+
+    local function validController(value)
+        return type(value) == "table" and type(rawget(value, "peekCurrentEquippedForMovement")) == "function"
+    end
+
+    local function findController()
+        local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+        local module = controllers and controllers:FindFirstChild("InventoryController")
+        if module and module:IsA("ModuleScript") then
+            local ok, value = pcall(require, module)
+            if ok and validController(value) then return value end
+        end
+        if type(getgc) == "function" then
+            local ok, objects = pcall(getgc, true)
+            if ok and type(objects) == "table" then
+                for _, value in ipairs(objects) do
+                    if validController(value) then return value end
+                end
             end
         end
-        if class and rawget(class,"shoot")~=wrapper then
-            rapid.Cancel();rapid.ready=false;rapid.enabled=false;rapid.Status="weapon hook changed; rejoin";rapid.message=rapid.Status;refreshRapid()
+        return nil
+    end
+
+    local function resetTracking()
+        rapid.currentWeapon = nil
+        rapid.lastSequence = nil
+        rapid.lastShotAt = nil
+        rapid.previousShooting = false
+    end
+
+    local function processWeapon()
+        if not rapid.enabled or not rapid.ready then return end
+        local getter = rapid.controller and rapid.controller.peekCurrentEquippedForMovement
+        if type(getter) ~= "function" then return end
+        local ok, weapon = pcall(getter)
+        if not ok or type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed then
+            resetTracking()
+            return
+        end
+        if weapon ~= rapid.currentWeapon then
+            rapid.currentWeapon = weapon
+            rapid.lastSequence = weapon.ShotSeq
+            rapid.lastShotAt = nil
+            rapid.previousShooting = false
+        end
+        if weapon.IsReloading then
+            rapid.lastSequence = weapon.ShotSeq
+            rapid.lastShotAt = nil
+            rapid.previousShooting = false
+            rapid.Status = "reloading"
+            return
+        end
+
+        local now = os.clock()
+        local sequence = weapon.ShotSeq
+        local firing = weapon.IsShooting == true
+        if sequence ~= nil and rapid.lastSequence ~= nil and sequence ~= rapid.lastSequence then
+            rapid.lastShotAt = now
+        elseif firing and not rapid.previousShooting then
+            rapid.lastShotAt = now
+        end
+        rapid.lastSequence = sequence
+        rapid.previousShooting = firing
+
+        if not rapid.lastShotAt or now - rapid.lastShotAt < 1 / rapid.shotsPerSecond then return end
+        if firing or (type(weapon.NextShotDue) == "number" and weapon.NextShotDue > 0) then
+            if weapon.ShootDelayThread then
+                pcall(task.cancel, weapon.ShootDelayThread)
+                weapon.ShootDelayThread = nil
+            end
+            weapon.IsShooting = false
+            weapon.NextShotDue = 0
+            rapid.previousShooting = false
+            rapid.lastShotAt = nil
+            rapid.Status = "local cooldown reset; server unconfirmed"
+        end
+    end
+
+    local lastWarning = 0
+    local rapidConnection
+    rapidConnection=RunService.Heartbeat:Connect(function()
+        if not gui.Parent then rapid.enabled=false;rapid.ready=false;rapidConnection:Disconnect();return end
+        local ok, err = pcall(processWeapon)
+        if not ok and os.clock() - lastWarning > 5 then
+            lastWarning = os.clock()
+            rapid.enabled = false
+            rapid.Status = "weapon access failed"
+            refreshRapid()
+            warn("[Rapid Fire] Отключено из-за ошибки: " .. tostring(err))
         end
     end)
+
     task.spawn(function()
-        while gui.Parent and not rapid.ready do
-            rapid.controller=rapid.controller or findController()
-            timings=timings or moduleAt("Components","Common","WeaponTimings")
-            if rapid.controller and not class then installWeapon(moduleAt("Components","Weapon")) end
-            if rapid.controller and class then
-                detectMobile()
-                rapid.ready=true;rapid.message="Готово";rapid.Status="off";refreshRapid();return
-            else
-                rapid.Status="weapon hook or controller unavailable";rapid.message=rapid.Status
+        while gui.Parent do
+            local ok, controller = pcall(findController)
+            if ok and controller then
+                rapid.controller = controller
+                rapid.ready = true
+                rapid.message = "Готово"
+                rapid.Status = rapid.enabled and "waiting for a shot" or "off"
+                refreshRapid()
+                return
             end
-            refreshRapid();task.wait(2)
+            task.wait(0.5)
         end
+        rapid.message = "Контроллер не найден"
+        refreshRapid()
+        warn("[Rapid Fire] InventoryController не найден или недоступен в этом executor")
     end)
 end
 
@@ -1834,15 +1761,7 @@ RunService.Heartbeat:Connect(function()
     local primary = type(modes) == "table" and modes.Primary
     local delay = tonumber(type(primary) == "table" and primary.FireRate)
         or tonumber(type(properties) == "table" and properties.FireRate) or 0.12
-    if state.rapid.enabled then
-        if not state.rapid.ready or state.rapid.ManualHeld() then return end
-        local waitTime=state.rapid.Wait(weapon,now)
-        if waitTime>0 then nextAutoAttempt=now+waitTime;return end
-        nextAutoAttempt=now+0.033
-        local ok,confirmed=pcall(state.rapid.Force,weapon,"Primary")
-        state.rapid.Status=ok and (confirmed and "local shot observed; server unconfirmed" or "shot not confirmed locally") or "weapon call failed"
-        return
-    end
+    if state.rapid.enabled then delay = 1 / state.rapid.shotsPerSecond end
     nextAutoAttempt = now + math.clamp(delay, 1 / 19, 2)
     local fired, err = pcall(weapon.shoot, weapon, "Primary")
     if not fired and now - lastAutoWarning > 3 then
