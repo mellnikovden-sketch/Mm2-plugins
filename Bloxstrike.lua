@@ -3948,7 +3948,8 @@ function xDTaraZ.Esp.Targets()
                 local name=owner and owner.Name
                 if name and not live[name] then
                     local ghost=esp.Ghost("@snapshot_"..tostring(key));ghost.SnapshotOnly=true
-                    ghost.Root.CFrame=CFrame.new(record.position)
+                    ghost.SnapshotLastAt=now;ghost.SnapshotOwner=owner
+                    if ghost.Root.Position~=record.position then ghost.Root.CFrame=CFrame.new(record.position) end
                     ghost.Friendly=not ffa and mine~=nil and owner:GetAttribute("Team")==mine
                     live[name]=true;live[ghost.Model.Name]=true
                     list[#list+1]={Model=ghost.Model,Root=ghost.Root,Adornee=false,SnapshotUserId=key,
@@ -3980,7 +3981,11 @@ function xDTaraZ.Esp.Targets()
     for name, ghost in pairs(esp.Ghosts) do
         if live[name] then continue end
         if ghost.SnapshotOnly then
-            pcall(ghost.Model.Destroy,ghost.Model);esp.Ghosts[name]=nil;continue
+            local owner=ghost.SnapshotOwner
+            if not ghost.Model.Parent or not owner or owner.Parent~=Players or now-(ghost.SnapshotLastAt or 0)>2 then
+                pcall(ghost.Model.Destroy,ghost.Model);esp.Ghosts[name]=nil
+            end
+            continue
         end
         local owner = Players:FindFirstChild(name)
         if owner and xDTaraZ.Esp.IsDead(nil, owner) then
@@ -4015,11 +4020,19 @@ function xDTaraZ.Esp.Forget(name)
 end
 
  
+function xDTaraZ.Esp.ClearSnapshotGhosts()
+    for name,ghost in pairs(xDTaraZ.Esp.Ghosts) do
+        if ghost.SnapshotOnly then
+            pcall(ghost.Model.Destroy,ghost.Model);xDTaraZ.Esp.Ghosts[name]=nil
+        end
+    end
+end
+
 function xDTaraZ.Esp.Hear(pos, weapon)
     local esp, now = xDTaraZ.Esp, osClock()
     local best, bestDist = nil, xDTaraZ.Config.GhostSnap
     for name, ghost in pairs(esp.Ghosts) do
-        if ghost.Friendly or now - ghost.Seen < 0.3 then continue end
+        if ghost.SnapshotOnly or ghost.Friendly or now - ghost.Seen < 0.3 then continue end
         local owner = Players:FindFirstChild(name)
         local equipped = owner and xDTaraZ.Esp.Attr(owner, "CurrentEquipped")
         if weapon and equipped and equipped.Name and equipped.Name ~= weapon then continue end
@@ -4162,7 +4175,7 @@ xDTaraZ.Visuals = {
     Entries = {},
     Targets = {},
     LastScan = 0,
-    ScanInterval = 0.2,
+    ScanInterval = 0.12, SnapshotRevision = -1,
     Radar = { Dots = {} },
 }
 
@@ -4370,8 +4383,11 @@ end
 function xDTaraZ.Visuals.Scan()
     local visuals = xDTaraZ.Visuals
     local now = osClock()
-    if now - visuals.LastScan < visuals.ScanInterval then return end
-    visuals.LastScan = now
+    local elapsed=now-visuals.LastScan
+    local snapshots=state.aaSnapshots
+    local revision=snapshots and snapshots.RosterRevision or 0
+    if elapsed<0.05 or (elapsed<visuals.ScanInterval and revision==visuals.SnapshotRevision) then return end
+    visuals.LastScan=now;visuals.SnapshotRevision=revision
     local ok, list = pcall(xDTaraZ.Esp.Targets)
     visuals.Targets = ok and type(list) == "table" and list or {}
 end
@@ -4525,8 +4541,13 @@ xDTaraZ.Visuals.Render = function()
             local record,age
             if snapshots and snapshots.GetFreshPlayer then record,age=snapshots.GetFreshPlayer(info.SnapshotUserId,osClock()) end
             if not record or not xDTaraZ.Visuals.Settings.Enabled then continue end
-            info.Root.CFrame=CFrame.new(record.position)
-            info.Name=tostring(record.owner.DisplayName or record.owner.Name)..string.format(" [snapshot %.1fs]",age)
+            if info.Root.Position~=record.position then info.Root.CFrame=CFrame.new(record.position) end
+            local ageStep=math.floor(age*10+0.5)
+            local display=tostring(record.owner.DisplayName or record.owner.Name)
+            if info.SnapshotAgeStep~=ageStep or info.SnapshotDisplay~=display then
+                info.SnapshotAgeStep=ageStep;info.SnapshotDisplay=display
+                info.Name=display..string.format(" [snapshot %.1fs]",ageStep/10)
+            end
         end
         if info.EstimatedGhost then
             local aa=state.antiAim
@@ -5007,7 +5028,7 @@ end)
             if savedCamera and savedFov then pcall(function() savedCamera.FieldOfView=savedFov end);savedCamera,savedFov=nil,nil end
             return
         end
-        if now-lastVisual>=0.05 then
+        if xDTaraZ.Visuals.Settings.Enabled and now-lastVisual>=1/35 then
             lastVisual=now
             local ok,err=pcall(xDTaraZ.Visuals.Render)
             if not ok and now-lastWarn>5 then lastWarn=now;warn("[NOIR / Stage ESP] "..tostring(err)) end
@@ -7260,15 +7281,17 @@ end
 
  
 do
-    local q={records={},Ready=false,DecodedPackets=0,ActorUpdates=0};state.aaSnapshots=q
+    local q={records={},Ready=false,DecodedPackets=0,ActorUpdates=0,RosterRevision=0,RecordVersion=0};state.aaSnapshots=q
+    local ownerCache=setmetatable({},{__mode="v"})
     local endpoint,connection,codec,rootFrame=nil,nil,nil,nil
-    local active=false;local generation=0;local lastFind=0;local lastWarning=0
+    local active=false;local generation=0;local lastFind=0;local lastWarning=0;local nextPrune=0
     local baseline,baselineSeq={},nil
     local pending,pendingSeq,chunks,chunkCount={},nil,{},0
     local expectedChunks,pendingActors=nil,0
     local lastTick=-math.huge;local pendingAt=0
     local function clear()
-        table.clear(q.records);table.clear(baseline);table.clear(pending);table.clear(chunks)
+        table.clear(q.records);table.clear(ownerCache);table.clear(baseline);table.clear(pending);table.clear(chunks)
+        q.RosterRevision+=1
         baselineSeq=nil;pendingSeq=nil;chunkCount=0;expectedChunks=nil;pendingActors=0;lastTick=-math.huge;pendingAt=0
         q.DecodedPackets=0;q.ActorUpdates=0;q.LastDecodedAt=nil;q.LastActorAt=nil
     end
@@ -7289,13 +7312,19 @@ do
     end
     local function ingest(actors,now)
         if type(actors)~="table" then return end
+        local bots=state.aaBots;bots.refresh(now)
         for index,actor in ipairs(actors) do
             if index>256 then break end
             if type(actor)=="table" then
                 local id=tonumber(actor.UserId);local pos=visualPosition(actor)
                 if pos then
-                    local owner=id and id>0 and id==math.floor(id) and Players:GetPlayerByUserId(id) or nil
-                    local bots=state.aaBots;bots.refresh(now)
+                    local owner
+                    if id and id>0 and id==math.floor(id) then
+                        owner=ownerCache[id]
+                        if not owner or owner.Parent~=Players then
+                            owner=Players:GetPlayerByUserId(id);ownerCache[id]=owner
+                        end
+                    end
                     if not owner then owner=bots.byActor[actor.ActorId] or bots.byUser[actor.UserId] end
                     if owner and owner~=localPlayer then
                         local key=owner:IsA("Player") and owner.UserId or owner
@@ -7303,8 +7332,18 @@ do
                         local velocity=actor.Velocity
                         if not vector(velocity) or velocity.Magnitude>200 then velocity=Vector3.zero end
                         local generation=owner:GetAttribute("CharacterGeneration") or owner:GetAttribute("Generation")
-                        q.records[key]={owner=owner,actorId=actor.ActorId,character=owner:IsA("Player") and owner.Character or nil,
-                            position=pos,velocity=Vector3.new(velocity.X,0,velocity.Z),at=now,error=0.3,generation=generation,duck=actor.DuckAmount,yaw=actor.LookYaw}
+                        local character=owner:IsA("Player") and owner.Character or nil
+                        local record=q.records[key]
+                        if not record or record.owner~=owner or record.actorId~=actor.ActorId or record.generation~=generation
+                            or record.character~=character or now-record.at>0.5 then
+                            q.RosterRevision+=1
+                        end
+                        if not record then record={};q.records[key]=record end
+                        q.RecordVersion+=1
+                        record.owner=owner;record.actorId=actor.ActorId;record.character=character
+                        record.position=pos;record.velocity=Vector3.new(velocity.X,0,velocity.Z);record.at=now
+                        record.error=0.3;record.generation=generation;record.duck=actor.DuckAmount;record.yaw=actor.LookYaw
+                        record.version=q.RecordVersion
                         q.ActorUpdates+=1;q.LastActorAt=now
                     end
                 end
@@ -7313,8 +7352,8 @@ do
     end
     function q.GetFreshPlayer(id,now)
         local record=q.records[id];local owner=record and record.owner
-        if not q.Ready or not owner or owner==localPlayer or not owner:IsA("Player") or not owner.Parent
-            or Players:GetPlayerByUserId(id)~=owner then return nil end
+        if not q.Ready or not owner or owner==localPlayer or not owner:IsA("Player") or owner.Parent~=Players
+            or owner.UserId~=id then return nil end
         local age=(now or os.clock())-record.at
         if age<0 or age>0.5 or not vector(record.position) then return nil end
         if owner:GetAttribute("Dead")==true or (tonumber(owner:GetAttribute("Health")) or 1)<=0 then return nil end
@@ -7357,17 +7396,20 @@ do
             end
         elseif data.Kind=="Delta" and tick>lastTick then
             lastTick=tick;q.DecodedPackets+=1;q.LastDecodedAt=now
-            local actors={};local removed={}
+            local actors={};local removed
             if data.BaselineSequence==baselineSeq and baselineSeq~=nil then
-                if type(data.RemovedActorIds)=="table" then for i,id in ipairs(data.RemovedActorIds) do if i>256 then break end;removed[id]=true end end
-                for key,record in pairs(q.records) do
-                    if record.actorId~=nil and removed[record.actorId] then q.records[key]=nil end
+                if type(data.RemovedActorIds)=="table" and #data.RemovedActorIds>0 then
+                    removed={}
+                    for i,id in ipairs(data.RemovedActorIds) do if i>256 then break end;removed[id]=true end
+                    for key,record in pairs(q.records) do
+                        if record.actorId~=nil and removed[record.actorId] then q.records[key]=nil;q.RosterRevision+=1 end
+                    end
                 end
                 local fn=codec.applyDeltaToCanonicalBaseline
                 if type(fn)=="function" and type(data.Deltas)=="table" then
                     for i,delta in ipairs(data.Deltas) do
                         if i>256 or #actors>=256 then break end
-                        if type(delta)=="table" and type(delta.ActorId)=="number" and baseline[delta.ActorId] and not removed[delta.ActorId] then
+                        if type(delta)=="table" and type(delta.ActorId)=="number" and baseline[delta.ActorId] and (not removed or not removed[delta.ActorId]) then
                             local ok,actor=pcall(fn,baseline[delta.ActorId],delta)
                             if ok and type(actor)=="table" then actors[#actors+1]=actor end
                         end
@@ -7386,7 +7428,12 @@ do
         local stageActive=stage and stage.Visuals and stage.Visuals.Settings.Enabled==true
         if not stageActive and not (tracker and tracker.IsTracking and tracker.IsTracking()) then if active or endpoint then detach() end;return end
         local now=os.clock();state.aaBots.refresh(now)
-        for id,record in pairs(q.records) do if now-record.at>2 then q.records[id]=nil end end
+        if now>=nextPrune then
+            nextPrune=now+0.25
+            for id,record in pairs(q.records) do
+                if now-record.at>2 then q.records[id]=nil;q.RosterRevision+=1 end
+            end
+        end
         if now-lastFind<2 then return end;lastFind=now
         codec=codec or getModule("MovementV2","RemoteSnapshotCodec")
         rootFrame=rootFrame or getModule("MovementV2","RootFrame")
@@ -7395,10 +7442,11 @@ do
         if candidate~=endpoint then detach();endpoint=candidate end
         if not active and candidate and codec and type(codec.decode)=="function" then
             local serial=generation
+            local function valid()return active and generation==serial end
             local ok,result=pcall(function()
                 return candidate.OnClientEvent:Connect(function(packet)
                     if active and generation==serial then
-                        state.enqueueGameEvent(accept,{packet=packet,at=os.clock()},function()return active and generation==serial end)
+                        state.enqueueGameEvent(accept,{packet=packet,at=os.clock()},valid)
                     end
                 end)
             end)
@@ -7704,16 +7752,16 @@ do
         if changed then
             slot.generation=generation;slot.mode="none";slot.live=nil;slot.void=false;slot.seen=nil
             slot.position=nil;slot.velocity=nil;slot.yaw=nil;slot.at=0;slot.hit=0;slot.error=0.5;slot.cur=nil
-            slot.lastSnapshot=nil;slot.snapAt=nil;slot.snapPosition=nil;slot.snapVelocity=nil;slot.snapYaw=nil;slot.snapDuck=nil
+            slot.lastSnapshot=nil;slot.lastSnapshotVersion=nil;slot.snapAt=nil;slot.snapPosition=nil;slot.snapVelocity=nil;slot.snapYaw=nil;slot.snapDuck=nil
         end
         if dead then
             slot.mode="none";slot.live=nil;slot.cur=nil;slot.position=nil;slot.velocity=nil
             slot.snapAt=nil;slot.snapPosition=nil;slot.snapVelocity=nil;slot.snapYaw=nil;slot.snapDuck=nil
-            slot.lastSnapshot=snapshot;slot.void=false;slot.seen=nil
+            slot.lastSnapshot=snapshot;slot.lastSnapshotVersion=snapshot and snapshot.version or nil;slot.void=false;slot.seen=nil
             return changed
         end
-        if snapshot and snapshot.generation==generation and snapshot~=slot.lastSnapshot then
-            slot.lastSnapshot=snapshot;slot.snapAt=snapshot.at;slot.snapPosition=snapshot.position
+        if snapshot and snapshot.generation==generation and (snapshot~=slot.lastSnapshot or snapshot.version~=slot.lastSnapshotVersion) then
+            slot.lastSnapshot=snapshot;slot.lastSnapshotVersion=snapshot.version;slot.snapAt=snapshot.at;slot.snapPosition=snapshot.position
             slot.snapVelocity=snapshot.velocity;slot.snapYaw=type(snapshot.yaw)=="number" and snapshot.yaw or slot.snapYaw or 0
             slot.snapDuck=type(snapshot.duck)=="number" and snapshot.duck or 0
             if slot.mode~="live" then
@@ -31280,7 +31328,7 @@ local function buildAirflow()
     local general=left(ep,"Stage 7 ESP","eye")
     general:CreateToggle({Name="Enable Stage ESP",Desc="Stage 7 player overlay",CurrentValue=false,Callback=function(v)
         vs.Enabled=v
-        if not v then stage.Visuals.ClearAll() end
+        if not v then stage.Visuals.ClearAll();stage.Esp.ClearSnapshotGhosts() end
     end})
     general:CreateToggle({Name="Predicted ghost ESP",Desc="Approximate estimates; requires Stage ESP, not Anti Aim. No ghost chams",CurrentValue=false,Callback=function(v)stage.Options.PredictedGhosts=v end})
     general:CreateLabel({Text="Predicted ghosts: off",Update=function()return state.antiAim.GetGhostStatus()end,UpdateRate=0.5})
