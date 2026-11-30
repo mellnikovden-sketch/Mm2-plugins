@@ -513,134 +513,223 @@ refreshButton()
 
  
 do
-    local rapid = {
-        enabled = false,
-        ready = false,
-        shotsPerSecond = 12,  
-        message = "Поиск оружия...",
-        controller = nil,
-        currentWeapon = nil,
-        lastSequence = nil,
-        lastShotAt = nil,
-        previousShooting = false,
-    }
-    state.rapid = rapid
-
-    local rapidButton = makeToggle("RAPID", 1)
-
-    local function refreshRapid()
-        showToggle(rapidButton, "RAPID", rapid.enabled, not rapid.ready)
-    end
-
-    bindClick(rapidButton,function()
-        if not rapid.ready then
-            warn("[Rapid Fire] " .. rapid.message)
-            return
+    local rapid={enabled=false,ready=false,shotsPerSecond=12,message="Поиск оружия...",controller=nil,
+        currentWeapon=nil,lastShotAt=nil,lastSequence=nil,previousShooting=false,Status="waiting for modules"}
+    state.rapid=rapid
+    local rapidButton=makeToggle("RAPID",1)
+    local function refreshRapid() showToggle(rapidButton,"RAPID",rapid.enabled,not rapid.ready) end
+    local alive=true
+    local manual=setmetatable({},{__mode="k"})
+    local forcing=setmetatable({},{__mode="k"})
+    local last=setmetatable({},{__mode="k"})
+    local globalLast=0
+    local generation=0
+    local class,original,wrapper=nil,nil,nil
+    local mobileOnly=false
+    local timings=nil
+    local function writeField(value,key,new)
+        local wasReadonly=false
+        if type(isreadonly)=="function" and type(setreadonly)=="function" then
+            local ok,readonly=pcall(isreadonly,value)
+            if ok and readonly then wasReadonly=pcall(setreadonly,value,false) end
         end
-        rapid.enabled = not rapid.enabled
-        rapid.currentWeapon = nil
-        rapid.lastSequence = nil
-        rapid.lastShotAt = nil
-        rapid.previousShooting = false
+        local ok=pcall(function()value[key]=new end)
+        if wasReadonly then pcall(setreadonly,value,true) end
+        return ok and rawget(value,key)==new
+    end
+    local function moduleAt(...)
+        local node=ReplicatedStorage
+        for _,name in ipairs({...}) do node=node and node:FindFirstChild(name) end
+        if not node or not node:IsA("ModuleScript") then return nil end
+        local ok,value=pcall(require,node)
+        if ok then return value end
+    end
+    local function validController(value)
+        return type(value)=="table" and type(rawget(value,"peekCurrentEquippedForMovement"))=="function"
+    end
+    local function findController()
+        local value=moduleAt("Controllers","InventoryController")
+        if validController(value) then return value end
+        if type(getgc)=="function" then
+            local ok,objects=pcall(getgc,true)
+            if ok and type(objects)=="table" then
+                for _,item in ipairs(objects) do if validController(item) then return item end end
+            end
+        end
+    end
+    local function current()
+        local getter=rapid.controller and rapid.controller.peekCurrentEquippedForMovement
+        if type(getter)~="function" then return nil end
+        local ok,weapon=pcall(getter)
+        if ok and type(weapon)=="table" and weapon.Player==localPlayer and not weapon.IsDestroyed then return weapon end
+    end
+    local function held()
+        if mobileOnly then
+            local guard=state.mobileReloadGuard
+            return guard~=nil and guard.Known==true and guard.Held==true
+        end
+        local ok,value=pcall(UserInputService.IsMouseButtonPressed,UserInputService,Enum.UserInputType.MouseButton1)
+        return ok and value==true
+    end
+    function rapid.ManualHeld() return held() end
+    local function canForce(weapon)
+        if type(weapon)~="table" or weapon.Player~=localPlayer or weapon.IsDestroyed or not weapon.IsEquipped then return false end
+        if weapon.IsReloading or weapon.IsAdjustingSuppressor or weapon.IsChargeFiring or weapon.IsBurstShooting then return false end
+        if type(weapon.Rounds)~="number" or weapon.Rounds~=weapon.Rounds or weapon.Rounds<=0 then return false end
+        local props=weapon.Properties
+        return type(props)=="table" and props.Class=="Weapon" and props.ShootingOptions~="Revolver" and type(weapon.shoot)=="function"
+    end
+    local function minInterval(props)
+        local delay=0.05
+        if type(props)~="table" then return delay end
+        if type(timings)=="table" and type(timings.MinShotInterval)=="function" then
+            local ok,result=pcall(timings.MinShotInterval,props)
+            if ok and type(result)=="number" and result==result and result>delay and result<math.huge then delay=result end
+        end
+        local base=tonumber(props.FireRate)
+        if base and base==base and base>delay and base<math.huge then delay=base end
+        local modes=props.FireModes
+        if type(modes)=="table" then
+            for _,name in ipairs({"Primary","Secondary"}) do
+                local mode=modes[name];local value=type(mode)=="table" and tonumber(mode.FireRate)
+                if value and value==value and value>0 and value<delay then delay=value end
+            end
+        end
+        return math.max(0.05,delay)
+    end
+    function rapid.Wait(weapon,now)
+        local rate=tonumber(rapid.shotsPerSecond) or 12
+        if rate~=rate or math.abs(rate)==math.huge then rate=12 end
+        local interval=math.max(minInterval(weapon and weapon.Properties),1/math.clamp(rate,1,19))
+        return math.max(0,math.max(globalLast,last[weapon] or 0)+interval-(now or os.clock()))
+    end
+    local function mark(weapon)
+        local now=os.clock();last[weapon]=now;globalLast=now;rapid.lastShotAt=now
+    end
+    local function fired(weapon,seq,rounds)
+        local nextSeq,nextRounds=tonumber(weapon.ShotSeq),tonumber(weapon.Rounds)
+        return (seq and nextSeq and nextSeq>seq) or (rounds and nextRounds and nextRounds<rounds) or false
+    end
+    local function openGate(weapon)
+        local thread=rawget(weapon,"ShootDelayThread")
+        if thread then pcall(task.cancel,thread) end
+        weapon.ShootDelayThread=nil;weapon.IsShooting=false;weapon.NextShotDue=nil
+    end
+    function rapid.Cancel()
+        generation+=1
+        for weapon,entry in pairs(manual) do
+            manual[weapon]=nil
+            if entry.thread then pcall(task.cancel,entry.thread);entry.thread=nil end
+        end
+    end
+    function rapid.Force(weapon,...)
+        if not alive or not rapid.enabled or not rapid.ready or current()~=weapon or not canForce(weapon) then return false end
+        if rapid.Wait(weapon)>0 then return false end
+        local seq,rounds=tonumber(weapon.ShotSeq),tonumber(weapon.Rounds)
+        openGate(weapon)
+        forcing[weapon]=(forcing[weapon] or 0)+1
+        local result=table.pack(pcall(weapon.shoot,weapon,...))
+        forcing[weapon]=forcing[weapon]-1
+        if forcing[weapon]<=0 then forcing[weapon]=nil end
+        openGate(weapon)
+        if result[1] and fired(weapon,seq,rounds) then mark(weapon);return true end
+        return false
+    end
+    local runManual
+    runManual=function(weapon,entry)
+        if manual[weapon]~=entry then return end
+        entry.thread=nil
+        if not alive or not rapid.enabled or not rapid.ready or entry.generation~=generation or current()~=weapon or not held() or not canForce(weapon) then
+            manual[weapon]=nil;rapid.Status="waiting for manual shot";return
+        end
+        local waitTime=rapid.Wait(weapon)
+        if waitTime>0 then entry.thread=task.delay(waitTime+0.001,runManual,weapon,entry);return end
+        local ok,result=pcall(rapid.Force,weapon,table.unpack(entry.args,1,entry.args.n))
+        if manual[weapon]~=entry or entry.generation~=generation then return end
+        if not ok or not result then manual[weapon]=nil;rapid.Status="shot not confirmed locally";return end
+        rapid.Status="local shot observed; server unconfirmed"
+        entry.thread=task.defer(runManual,weapon,entry)
+    end
+    local function beginManual(weapon,args)
+        if manual[weapon] or not alive or not rapid.enabled or not rapid.ready or current()~=weapon or not held() or not canForce(weapon) then return end
+        rapid.Cancel()
+        local entry={args=args,generation=generation};manual[weapon]=entry
+        openGate(weapon)
+        entry.thread=task.defer(runManual,weapon,entry)
+    end
+    local function installWeapon(value)
+        if type(value)~="table" then return false end
+        local fn=rawget(value,"shoot")
+        if type(fn)~="function" then return false end
+        local candidate=function(weapon,...)
+            if not alive or type(weapon)~="table" or weapon.Player~=localPlayer or forcing[weapon] then return fn(weapon,...) end
+            local entry=manual[weapon]
+            if entry and rapid.enabled and rapid.ready and current()==weapon and held() and canForce(weapon) then
+                openGate(weapon);return nil
+            elseif entry then rapid.Cancel() end
+            local seq,rounds=tonumber(weapon.ShotSeq),tonumber(weapon.Rounds)
+            local args=table.pack(...)
+            local result=table.pack(fn(weapon,...))
+            if fired(weapon,seq,rounds) then
+                mark(weapon)
+                if not rapid.AutoIntent and rapid.enabled and held() then beginManual(weapon,args) end
+            end
+            return table.unpack(result,1,result.n)
+        end
+        if not writeField(value,"shoot",candidate) then return false end
+        class,original,wrapper=value,fn,candidate
+        return true
+    end
+    local function detectMobile()
+        local platform=moduleAt("Components","Common","GetUserPlatform")
+        if type(platform)=="function" then
+            local ok,types=pcall(platform)
+            if ok and type(types)=="table" then mobileOnly=table.find(types,"Mobile")~=nil and #types<=1
+            else mobileOnly=UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled end
+        else mobileOnly=UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled end
+        rapid.NeedsMobile=mobileOnly
+    end
+    local function detach()
+        alive=false;rapid.enabled=false;rapid.ready=false;rapid.NeedsMobile=false;rapid.Cancel()
+        if class and rawget(class,"shoot")==wrapper then writeField(class,"shoot",original) end
+    end
+    bindClick(rapidButton,function()
+        if not rapid.ready then warn("[Rapid Fire] "..rapid.message);return end
+        rapid.enabled=not rapid.enabled;rapid.Cancel()
+        rapid.currentWeapon=nil;rapid.lastShotAt=nil;rapid.lastSequence=nil;rapid.previousShooting=false
+        rapid.Status=rapid.enabled and "waiting for manual shot" or "off"
         refreshRapid()
     end)
     refreshRapid()
-
-    local function validController(value)
-        return type(value) == "table" and type(rawget(value, "peekCurrentEquippedForMovement")) == "function"
-    end
-
-    local function findController()
-        local controllers = ReplicatedStorage:FindFirstChild("Controllers")
-        local module = controllers and controllers:FindFirstChild("InventoryController")
-        if module and module:IsA("ModuleScript") then
-            local ok, value = pcall(require, module)
-            if ok and validController(value) then return value end
-        end
-        if type(getgc) == "function" then
-            local ok, objects = pcall(getgc, true)
-            if ok and type(objects) == "table" then
-                for _, value in ipairs(objects) do
-                    if validController(value) then return value end
-                end
+    local conn
+    conn=RunService.Heartbeat:Connect(function()
+        if not gui.Parent then detach();conn:Disconnect();return end
+        if not rapid.enabled and next(manual) then rapid.Cancel() end
+        if rapid.enabled and rapid.NeedsMobile then
+            local guard=state.mobileReloadGuard
+            if not guard or not guard.Known then
+                rapid.Status=guard and ("mobile: "..guard.Status) or "waiting for mobile fire input"
+            elseif rapid.Status:find("mobile:",1,true) or rapid.Status=="waiting for mobile fire input" then
+                rapid.Status="waiting for manual shot"
             end
         end
-        return nil
-    end
-
-    local function resetTracking()
-        rapid.currentWeapon = nil
-        rapid.lastSequence = nil
-        rapid.lastShotAt = nil
-        rapid.previousShooting = false
-    end
-
-    local function processWeapon()
-        if not rapid.enabled or not rapid.ready then return end
-        local getter = rapid.controller and rapid.controller.peekCurrentEquippedForMovement
-        if type(getter) ~= "function" then return end
-        local ok, weapon = pcall(getter)
-        if not ok or type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed then
-            resetTracking()
-            return
-        end
-        if weapon ~= rapid.currentWeapon then
-            rapid.currentWeapon = weapon
-            rapid.lastSequence = weapon.ShotSeq
-            rapid.lastShotAt = nil
-            rapid.previousShooting = false
-        end
-
-        local now = os.clock()
-        local sequence = weapon.ShotSeq
-        local firing = weapon.IsShooting == true
-        if sequence ~= nil and rapid.lastSequence ~= nil and sequence ~= rapid.lastSequence then
-            rapid.lastShotAt = now
-        elseif firing and not rapid.previousShooting then
-            rapid.lastShotAt = now
-        end
-        rapid.lastSequence = sequence
-        rapid.previousShooting = firing
-
-        if not rapid.lastShotAt or now - rapid.lastShotAt < 1 / rapid.shotsPerSecond then return end
-        if firing or (type(weapon.NextShotDue) == "number" and weapon.NextShotDue > 0) then
-            if weapon.ShootDelayThread then
-                pcall(task.cancel, weapon.ShootDelayThread)
-                weapon.ShootDelayThread = nil
-            end
-            weapon.IsShooting = false
-            weapon.NextShotDue = 0
-            rapid.previousShooting = false
-            rapid.lastShotAt = nil
-        end
-    end
-
-    local lastWarning = 0
-    RunService.Heartbeat:Connect(function()
-        local ok, err = pcall(processWeapon)
-        if not ok and os.clock() - lastWarning > 5 then
-            lastWarning = os.clock()
-            rapid.enabled = false
-            refreshRapid()
-            warn("[Rapid Fire] Отключено из-за ошибки: " .. tostring(err))
+        if class and rawget(class,"shoot")~=wrapper then
+            rapid.Cancel();rapid.ready=false;rapid.enabled=false;rapid.Status="weapon hook changed; rejoin";rapid.message=rapid.Status;refreshRapid()
         end
     end)
-
     task.spawn(function()
-        while gui.Parent do
-            local ok, controller = pcall(findController)
-            if ok and controller then
-                rapid.controller = controller
-                rapid.ready = true
-                rapid.message = "Готово"
-                refreshRapid()
-                return
+        while gui.Parent and not rapid.ready do
+            rapid.controller=rapid.controller or findController()
+            timings=timings or moduleAt("Components","Common","WeaponTimings")
+            if rapid.controller and not class then installWeapon(moduleAt("Components","Weapon")) end
+            if rapid.controller and class then
+                detectMobile()
+                rapid.ready=true;rapid.message="Готово";rapid.Status="off";refreshRapid();return
+            else
+                rapid.Status="weapon hook or controller unavailable";rapid.message=rapid.Status
             end
-            task.wait(0.5)
+            refreshRapid();task.wait(2)
         end
-        rapid.message = "Контроллер не найден"
-        refreshRapid()
-        warn("[Rapid Fire] InventoryController не найден или недоступен в этом executor")
     end)
 end
 
@@ -1711,7 +1800,7 @@ RunService.Heartbeat:Connect(function()
     if now < nextAutoAttempt then return end
     local ok, weapon = pcall(controller.peekCurrentEquippedForMovement)
     if not ok or type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed
-        or weapon.IsReloading or weapon.IsShooting or type(weapon.shoot) ~= "function"
+        or weapon.IsReloading or (weapon.IsShooting and not state.rapid.enabled) or type(weapon.shoot) ~= "function"
         or (tonumber(weapon.Rounds) or 1) <= 0 then
         clearScopeWait();scopeGuard.Status=scopeGuard.RequireAim and "weapon not ready" or "off";return
     end
@@ -1742,7 +1831,15 @@ RunService.Heartbeat:Connect(function()
     local primary = type(modes) == "table" and modes.Primary
     local delay = tonumber(type(primary) == "table" and primary.FireRate)
         or tonumber(type(properties) == "table" and properties.FireRate) or 0.12
-    if state.rapid.enabled then delay = 1 / state.rapid.shotsPerSecond end
+    if state.rapid.enabled then
+        if not state.rapid.ready or state.rapid.ManualHeld() then return end
+        local waitTime=state.rapid.Wait(weapon,now)
+        if waitTime>0 then nextAutoAttempt=now+waitTime;return end
+        nextAutoAttempt=now+0.033
+        local ok,confirmed=pcall(state.rapid.Force,weapon,"Primary")
+        state.rapid.Status=ok and (confirmed and "local shot observed; server unconfirmed" or "shot not confirmed locally") or "weapon call failed"
+        return
+    end
     nextAutoAttempt = now + math.clamp(delay, 1 / 19, 2)
     local fired, err = pcall(weapon.shoot, weapon, "Primary")
     if not fired and now - lastAutoWarning > 3 then
@@ -1829,8 +1926,10 @@ do
     end
     function mobileReloadGuard.SetEnabled(value)
         mobileReloadGuard.Enabled=value==true
-        if not mobileReloadGuard.Enabled then detach();mobileReloadGuard.Status="off"
-        else mobileReloadGuard.Known=false;mobileReloadGuard.Held=false;mobileReloadGuard.Status="waiting for auto reload";nextProbe=0 end
+        if not mobileReloadGuard.Enabled then
+            if not (state.rapid and state.rapid.NeedsMobile) then detach() end
+            mobileReloadGuard.Status="off"
+        else mobileReloadGuard.Status="waiting for auto reload";nextProbe=0 end
     end
     local function install()
         if uncertain then mobileReloadGuard.Status="hook state uncertain; rejoin";return end
@@ -1864,7 +1963,9 @@ do
     local conn
     conn=RunService.Heartbeat:Connect(function()
         if not gui.Parent then detach();conn:Disconnect();return end
-        if not mobileReloadGuard.Enabled or not extras.autoReload or (tonumber(autoReload.Threshold) or 0)<=0 then
+        local guardNeeded=mobileReloadGuard.Enabled and extras.autoReload and (tonumber(autoReload.Threshold) or 0)>0
+        local rapidNeeded=state.rapid and state.rapid.NeedsMobile
+        if not guardNeeded and not rapidNeeded then
             if module then detach() end
             if mobileReloadGuard.Enabled then mobileReloadGuard.Status="enable Auto reload and set threshold above zero" end
             return
@@ -3691,10 +3792,30 @@ do
         return (chars and chars:FindFirstChild(LocalPlayer.Name)) or LocalPlayer.Character
     end
     function xDTaraZ.Target.Candidates()
-        local folder=Workspace:FindFirstChild("Characters");local result={}
-        if folder then for _,m in ipairs(folder:GetChildren()) do
-            if m:IsA("Model") and m.Name~=LocalPlayer.Name then table.insert(result,m) end
-        end end
+        local folder=Workspace:FindFirstChild("Characters");local result,used={},{}
+        local function live(m)
+            return typeof(m)=="Instance" and m:IsA("Model") and m.Parent~=nil
+                and m:IsDescendantOf(Workspace) and m:GetAttribute("ClientCharacterPresentationVisible")~=false
+        end
+        local ok,players=pcall(Players.GetPlayers,Players)
+        if ok and type(players)=="table" then
+            for _,player in ipairs(players) do
+                if player~=LocalPlayer then
+                    local got,model=pcall(function()return player.Character end)
+                    if not got or not live(model) then model=folder and folder:FindFirstChild(player.Name) or nil end
+                    if live(model) and not used[player.Name] then
+                        result[#result+1]=model;used[player.Name]=true
+                    end
+                end
+            end
+        end
+        if folder then
+            for _,model in ipairs(folder:GetChildren()) do
+                if model.Name~=LocalPlayer.Name and not used[model.Name] and live(model) then
+                    result[#result+1]=model;used[model.Name]=true
+                end
+            end
+        end
         return result
     end
     function xDTaraZ.Target.Owner(model) return Players:FindFirstChild(model.Name) end
@@ -3818,6 +3939,25 @@ function xDTaraZ.Esp.Targets()
     end
      
      
+    local snapshots=state.aaSnapshots
+    if snapshots and type(snapshots.GetFreshPlayer)=="function" then
+        for key in pairs(snapshots.records) do
+            if type(key)=="number" then
+                local record,age=snapshots.GetFreshPlayer(key,now)
+                local owner=record and record.owner
+                local name=owner and owner.Name
+                if name and not live[name] then
+                    local ghost=esp.Ghost("@snapshot_"..tostring(key));ghost.SnapshotOnly=true
+                    ghost.Root.CFrame=CFrame.new(record.position)
+                    ghost.Friendly=not ffa and mine~=nil and owner:GetAttribute("Team")==mine
+                    live[name]=true;live[ghost.Model.Name]=true
+                    list[#list+1]={Model=ghost.Model,Root=ghost.Root,Adornee=false,SnapshotUserId=key,
+                        Name=tostring(owner.DisplayName or name)..string.format(" [snapshot %.1fs]",age),
+                        Friendly=ghost.Friendly,Health=0,MaxHealth=100}
+                end
+            end
+        end
+    end
     local aa=state.antiAim
     if xDTaraZ.Options.PredictedGhosts and aa and type(aa.GetEstimatedGhosts)=="function" then
         local ok,estimates=pcall(aa.GetEstimatedGhosts)
@@ -3839,6 +3979,9 @@ function xDTaraZ.Esp.Targets()
     local memory = xDTaraZ.Options.EspMemory
     for name, ghost in pairs(esp.Ghosts) do
         if live[name] then continue end
+        if ghost.SnapshotOnly then
+            pcall(ghost.Model.Destroy,ghost.Model);esp.Ghosts[name]=nil;continue
+        end
         local owner = Players:FindFirstChild(name)
         if owner and xDTaraZ.Esp.IsDead(nil, owner) then
             xDTaraZ.Esp.Forget(name)
@@ -4137,14 +4280,14 @@ function xDTaraZ.Visuals.Layout(entry, x, y, w, h, info, color, origin)
     end
 
     local ratio = math.clamp((info.Health or 0) / math.max(info.MaxHealth or 100, 1), 0, 1)
-    entry.HealthBack.Visible = settings.Health
-    if settings.Health then
+    entry.HealthBack.Visible = settings.Health and not info.SnapshotUserId
+    if entry.HealthBack.Visible then
         entry.HealthBack.Position, entry.HealthBack.Size = UDim2.fromOffset(x - 6, y), UDim2.fromOffset(3, h)
         entry.HealthFill.Size = UDim2.fromScale(1, ratio)
         entry.HealthFill.BackgroundColor3 = Color3.fromRGB(232, 88, 76):Lerp(Color3.fromRGB(96, 214, 110), ratio)
     end
-    entry.HealthText.Visible = settings.HealthText
-    if settings.HealthText then
+    entry.HealthText.Visible = settings.HealthText and not info.SnapshotUserId
+    if entry.HealthText.Visible then
         local hp = math.floor(info.Health or 0)
         if entry.LastHp ~= hp then
             entry.LastHp = hp
@@ -4154,8 +4297,8 @@ function xDTaraZ.Visuals.Layout(entry, x, y, w, h, info, color, origin)
         entry.HealthText.Position = UDim2.fromOffset(x - 20, y + h * (1 - ratio))
     end
 
-    entry.Name.Visible = settings.Name
-    if settings.Name then
+    entry.Name.Visible = settings.Name or info.SnapshotUserId~=nil
+    if entry.Name.Visible then
         local name = info.Name or ""
         if entry.LastName ~= name then
             entry.LastName = name
@@ -4377,6 +4520,14 @@ xDTaraZ.Visuals.Render = function()
     for _, info in ipairs(visuals.Targets) do
         local model = info.Model
         if typeof(model) ~= "Instance" or not model.Parent then continue end
+        if info.SnapshotUserId then
+            local snapshots=state.aaSnapshots
+            local record,age
+            if snapshots and snapshots.GetFreshPlayer then record,age=snapshots.GetFreshPlayer(info.SnapshotUserId,osClock()) end
+            if not record or not xDTaraZ.Visuals.Settings.Enabled then continue end
+            info.Root.CFrame=CFrame.new(record.position)
+            info.Name=tostring(record.owner.DisplayName or record.owner.Name)..string.format(" [snapshot %.1fs]",age)
+        end
         if info.EstimatedGhost then
             local aa=state.antiAim
             if not xDTaraZ.Options.PredictedGhosts or not aa or not aa.IsEstimatedGhost
@@ -4406,10 +4557,10 @@ xDTaraZ.Visuals.Render = function()
             if settings.Chams and entry.Highlight and info.Adornee ~= false then
                 entry.Highlight.Enabled = true
             end
-            if settings.Arrows then
+            if settings.Arrows and not info.SnapshotUserId then
                 visuals.Arrow(entry, cam:WorldToViewportPoint(root.Position), viewport, color)
             end
-            if settings.HeadDot360 then
+            if settings.HeadDot360 and not info.SnapshotUserId then
                 xDTaraZ.Visuals.Draw360Arrow(entry, root.Position, camCF, center)
             elseif entry.Arrow360 then
                 entry.Arrow360.Visible = false
@@ -4455,7 +4606,7 @@ xDTaraZ.Visuals.Render = function()
         end
 
          
-        if settings.HeadDot360 then
+        if settings.HeadDot360 and not info.SnapshotUserId then
             xDTaraZ.Visuals.Draw360Arrow(entry, root.Position, camCF, center)
         elseif entry.Arrow360 then
             entry.Arrow360.Visible = false
@@ -7152,19 +7303,38 @@ do
                         local velocity=actor.Velocity
                         if not vector(velocity) or velocity.Magnitude>200 then velocity=Vector3.zero end
                         local generation=owner:GetAttribute("CharacterGeneration") or owner:GetAttribute("Generation")
-                        q.records[key]={owner=owner,position=pos,velocity=Vector3.new(velocity.X,0,velocity.Z),at=now,error=0.3,generation=generation,duck=actor.DuckAmount,yaw=actor.LookYaw}
+                        q.records[key]={owner=owner,actorId=actor.ActorId,character=owner:IsA("Player") and owner.Character or nil,
+                            position=pos,velocity=Vector3.new(velocity.X,0,velocity.Z),at=now,error=0.3,generation=generation,duck=actor.DuckAmount,yaw=actor.LookYaw}
                         q.ActorUpdates+=1;q.LastActorAt=now
                     end
                 end
             end
         end
     end
-    local function accept(packet)
-        if not active or type(codec)~="table" or type(codec.decode)~="function" then return end
-        local decodedOk,data=pcall(codec.decode,packet)
+    function q.GetFreshPlayer(id,now)
+        local record=q.records[id];local owner=record and record.owner
+        if not q.Ready or not owner or owner==localPlayer or not owner:IsA("Player") or not owner.Parent
+            or Players:GetPlayerByUserId(id)~=owner then return nil end
+        local age=(now or os.clock())-record.at
+        if age<0 or age>0.5 or not vector(record.position) then return nil end
+        if owner:GetAttribute("Dead")==true or (tonumber(owner:GetAttribute("Health")) or 1)<=0 then return nil end
+        local generation=owner:GetAttribute("CharacterGeneration") or owner:GetAttribute("Generation")
+        if generation~=record.generation then return nil end
+        local current=owner.Character
+        if current and record.character and current~=record.character then return nil end
+        if current and current:GetAttribute("Dead")==true then return nil end
+        if current and current.Parent and current:IsDescendantOf(Workspace)
+            and current:GetAttribute("ClientCharacterPresentationVisible")~=false
+            and current:FindFirstChild("HumanoidRootPart") then return nil end
+        return record,age
+    end
+    local function accept(event)
+        if not active or type(event)~="table" or type(codec)~="table" or type(codec.decode)~="function" then return end
+        local now=event.at
+        if type(now)~="number" or now>os.clock() or os.clock()-now>0.5 then return end
+        local decodedOk,data=pcall(codec.decode,event.packet)
         if not decodedOk or type(data)~="table" then return end
         local tick=tonumber(data.ServerTick);if not tick or tick~=tick or math.abs(tick)>1e12 or tick<lastTick then return end
-        local now=os.clock()
         if data.Kind=="Baseline" then
             local seq=data.Sequence;local count=tonumber(data.ChunkCount) or 1;local index=tonumber(data.ChunkIndex) or 0
             if type(seq)~="number" or count<1 or count>64 or index<0 or index>=count or count%1~=0 or index%1~=0 or seq==baselineSeq then return end
@@ -7190,19 +7360,18 @@ do
             local actors={};local removed={}
             if data.BaselineSequence==baselineSeq and baselineSeq~=nil then
                 if type(data.RemovedActorIds)=="table" then for i,id in ipairs(data.RemovedActorIds) do if i>256 then break end;removed[id]=true end end
-                local changes={};local fn=codec.applyDeltaToCanonicalBaseline
+                for key,record in pairs(q.records) do
+                    if record.actorId~=nil and removed[record.actorId] then q.records[key]=nil end
+                end
+                local fn=codec.applyDeltaToCanonicalBaseline
                 if type(fn)=="function" and type(data.Deltas)=="table" then
                     for i,delta in ipairs(data.Deltas) do
-                        if i>256 then break end
+                        if i>256 or #actors>=256 then break end
                         if type(delta)=="table" and type(delta.ActorId)=="number" and baseline[delta.ActorId] and not removed[delta.ActorId] then
                             local ok,actor=pcall(fn,baseline[delta.ActorId],delta)
-                            if ok and type(actor)=="table" then changes[delta.ActorId]=actor end
+                            if ok and type(actor)=="table" then actors[#actors+1]=actor end
                         end
                     end
-                end
-                for id,actor in pairs(baseline) do
-                    if #actors>=256 then break end
-                    if not removed[id] then actors[#actors+1]=changes[id] or actor end
                 end
             end
             if type(data.Actors)=="table" then for i,actor in ipairs(data.Actors) do if i>256 or #actors>=256 then break end;actors[#actors+1]=actor end end
@@ -7213,7 +7382,9 @@ do
     heartbeat=RunService.Heartbeat:Connect(function()
         if not gui.Parent then detach();heartbeat:Disconnect();return end
         local tracker=state.antiAim
-        if not (tracker and tracker.IsTracking and tracker.IsTracking()) then if active or endpoint then detach() end;return end
+        local stage=state.stageVisuals
+        local stageActive=stage and stage.Visuals and stage.Visuals.Settings.Enabled==true
+        if not stageActive and not (tracker and tracker.IsTracking and tracker.IsTracking()) then if active or endpoint then detach() end;return end
         local now=os.clock();state.aaBots.refresh(now)
         for id,record in pairs(q.records) do if now-record.at>2 then q.records[id]=nil end end
         if now-lastFind<2 then return end;lastFind=now
@@ -7226,7 +7397,9 @@ do
             local serial=generation
             local ok,result=pcall(function()
                 return candidate.OnClientEvent:Connect(function(packet)
-                    if active and generation==serial then state.enqueueGameEvent(accept,packet,function()return active and generation==serial end) end
+                    if active and generation==serial then
+                        state.enqueueGameEvent(accept,{packet=packet,at=os.clock()},function()return active and generation==serial end)
+                    end
                 end)
             end)
             if ok and result then connection=result;active=true;q.Ready=true
@@ -7502,7 +7675,8 @@ do
         clearGhosts(false);table.clear(observed);table.clear(rigs)
         q.TrackingUpdatedAt=nil;q.TrackingError=nil;q.TrackedEnemies=0;q.ReferenceAt=nil;q.ReferenceKind=nil
         local snapshots=state.aaSnapshots
-        if snapshots and snapshots.Stop then snapshots.Stop() end
+        local stage=state.stageVisuals
+        if snapshots and snapshots.Stop and not (stage and stage.Visuals and stage.Visuals.Settings.Enabled) then snapshots.Stop() end
     end
     function state.aaIsRecentlyDead(owner,key,now)
         local death=deaths[key];if not death then return false end
@@ -31026,6 +31200,7 @@ local function buildAirflow()
     local gun=left(weapons,"Weapon control","zap")
     bridge(gun,"RAPID","Rapid Fire")
     slider(gun,"Rate",1,19,1,state.rapid.shotsPerSecond," /s",function(v)state.rapid.shotsPerSecond=v end)
+    gun:CreateLabel({Text="Rapid Fire: waiting",Update=function()return "Rapid Fire: "..state.rapid.Status end,UpdateRate=0.5})
 
     local mods=left(weapons,"Weapon modifiers","target")
     mods:CreateToggle({Name="No recoil",Desc="Camera recoil methods from stage 7",CurrentValue=false,Callback=function(v)state.gunMods.NoRecoil=v end})
