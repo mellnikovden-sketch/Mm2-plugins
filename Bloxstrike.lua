@@ -3547,6 +3547,161 @@ local function ensureSpread(bullet)
     return count>0
 end
 
+local function sourceDirectRay(bulletObject)
+    if not config.enabled or state.closeRangeShot or type(bulletObject)~="table" then return nil end
+    local weapon=bulletObject.Weapon
+    if type(weapon)~="table" or weapon.Player~=localPlayer or weapon.IsDestroyed then return nil end
+    local properties=bulletObject.Properties
+    if type(properties)~="table" then return nil end
+    local target,camera=state.target,Workspace.CurrentCamera
+    if typeof(target)~="Instance" or not target:IsA("BasePart") or not target.Parent or not camera then return nil end
+    local character=target:FindFirstAncestorOfClass("Model")
+    if not character or not character:IsDescendantOf(Workspace) or character:GetAttribute("ClientCharacterPresentationVisible")==false then return nil end
+    local characters=Workspace:FindFirstChild("Characters")
+    local own=(characters and characters:FindFirstChild(localPlayer.Name)) or localPlayer.Character
+    if not own or not own.Parent then return nil end
+    local ffa=string.find(tostring(Workspace:GetAttribute("Gamemode")),"Deathmatch",1,true)~=nil
+    local mine=localPlayer:GetAttribute("Team") or teamOf(own)
+    if not silentCandidate(character,own,ffa,mine,os.clock(),nil,nil) then return nil end
+    local owner=Players:FindFirstChild(character.Name)
+    if owner and (owner:GetAttribute("Dead")==true or (tonumber(owner:GetAttribute("Health")) or 1)<=0) then return nil end
+    local health=tonumber(character:GetAttribute("Health"))
+    if character:GetAttribute("Dead")==true or (health and health<=0) then return nil end
+    local size=camera.ViewportSize
+    local center=camera:ViewportPointToRay(size.X*0.5,size.Y*0.5).Origin
+    local eye=own:FindFirstChild("CameraPart") or own:FindFirstChild("Head")
+    local origin=eye and eye:IsA("BasePart") and eye.Position or nil
+    if not origin then
+        local root=own:FindFirstChild("HumanoidRootPart")
+        if root and root:IsA("BasePart") then origin=root.Position+Vector3.new(0,1.6,0) end
+    end
+    origin=origin or center
+    if typeof(origin)~="Vector3" then return nil end
+    local point=target.Position
+    local chosen=state.ragePoint
+    if chosen and chosen.part==target and typeof(chosen.offset)=="Vector3" then
+        point=target.CFrame:PointToWorldSpace(chosen.offset)
+    end
+    local delta=point-origin
+    local distance=delta.Magnitude
+    local range=tonumber(properties.Range) or tonumber(weapon.Properties and weapon.Properties.Range) or 500
+    if distance~=distance or distance<=0.01 or range~=range or range<=0 or distance>range or distance>5000 then return nil end
+    local ignoreFn=state.wallIgnore
+    if type(ignoreFn)~="function" then ignoreFn=getModule("Components","Common","GetRayIgnore") end
+    if type(ignoreFn)~="function" then return nil end
+    local ignore=ignoreFn()
+    if type(ignore)~="table" then return nil end
+    local exclusions={}
+    for i,item in ipairs(ignore) do
+        if i>256 then return nil end
+        if typeof(item)=="Instance" then exclusions[#exclusions+1]=item end
+    end
+    exclusions[#exclusions+1]=own
+    exclusions[#exclusions+1]=camera
+    local params=RaycastParams.new()
+    params.FilterType=Enum.RaycastFilterType.Exclude
+    params.IgnoreWater=false
+    params.CollisionGroup="Bullet"
+    params.FilterDescendantsInstances=exclusions
+    local direction=delta/distance
+    local function wallPath()
+        if not extras.autoWall then return nil end
+        local penetration=tonumber(properties.Penetration) or tonumber(weapon.Properties and weapon.Properties.Penetration) or 0
+        if penetration~=penetration or penetration<=0 or penetration>1000 then return nil end
+        local limits={Cardboard=10,Fabric=25,Glass=25,Plastic=10,SmoothPlastic=10,Wood=10,WoodPlanks=10}
+        local variants={["Sandy Brick"]=0,IndoorWall=0}
+        local mapBonus=Workspace:GetAttribute("Map")=="Reactor" and -1 or 0
+        local accumulated={}
+        local through=RaycastParams.new()
+        through.FilterType=Enum.RaycastFilterType.Exclude
+        through.IgnoreWater=false;through.CollisionGroup="Bullet";through.FilterDescendantsInstances=table.clone(exclusions)
+        local reverse=RaycastParams.new()
+        reverse.FilterType=Enum.RaycastFilterType.Include
+        reverse.IgnoreWater=false;reverse.CollisionGroup="Bullet"
+        local debris=Workspace:FindFirstChild("Debris")
+        local visualizers=debris and debris:FindFirstChild("RaycastVisualizers")
+        local at=origin
+        local results={}
+        local lastDistance=0
+        local function entryFor(hit,part,exit)
+            local position,normal=hit.Position,hit.Normal
+            if typeof(position)~="Vector3" or typeof(normal)~="Vector3" then return nil end
+            local vec=position-origin
+            local projected=vec:Dot(direction)
+            if projected~=projected or projected<lastDistance-0.02 or projected>range or projected>distance+2 then return nil end
+            if (vec-direction*projected).Magnitude>0.05 then return nil end
+            lastDistance=math.max(lastDistance,projected)
+            local material=hit.Material
+            if part.Parent and part.Parent:HasTag("BreakableDoor") then material=Enum.Material.Metal end
+            local materialName=typeof(material)=="EnumItem" and material.Name or nil
+            if not materialName then return nil end
+            return {Position=position,Instance=part,Material=materialName,Normal=normal,Exit=exit}
+        end
+        for _=1,24 do
+            local travelled=(at-origin):Dot(direction)
+            local remaining=math.min(range,distance+2)-travelled
+            if remaining<=0 then return nil end
+            local hit=Workspace:Raycast(at,direction*remaining,through)
+            if not hit or not hit.Instance then return nil end
+            local part=hit.Instance
+            through:AddToFilter(part)
+            if part.Name=="CollisionCapsule" or part.Name=="HumanoidRootPart" or part:HasTag("CharacterAccessory")
+                or part:FindFirstAncestorWhichIsA("Accessory") or (visualizers and part:IsDescendantOf(visualizers)) then
+                continue
+            end
+            if not part:IsA("BasePart") then return nil end
+            local entry=entryFor(hit,part,false)
+            if not entry then return nil end
+            if part:IsDescendantOf(character) then
+                if #results==0 or #results%2~=0 then return nil end
+                results[#results+1]=entry
+                local finalDelta=entry.Position-origin
+                local finalDistance=finalDelta.Magnitude
+                if finalDistance<=0.0001 or finalDistance>range then return nil end
+                return {Distance=finalDistance,Origin=origin,Direction=finalDelta/finalDistance,Hits=results}
+            end
+            if #results>=16 then return nil end
+            reverse.FilterDescendantsInstances={part}
+            local far=entry.Position+direction*1000
+            local exitHit=Workspace:Raycast(far,entry.Position-far,reverse)
+            if not exitHit or exitHit.Instance~=part then return nil end
+            local exit=entryFor(exitHit,part,true)
+            if not exit then return nil end
+            local thickness=(exit.Position-entry.Position).Magnitude
+            local variant=part.MaterialVariant
+            local materialKey=variant~="" and variants[variant]~=nil and ("v:"..variant) or ("m:"..entry.Material)
+            local allowance=variant~="" and variants[variant]~=nil and variants[variant] or (limits[entry.Material] or 0)
+            local total=(accumulated[materialKey] or 0)+thickness
+            accumulated[materialKey]=total
+            if total>allowance+penetration+mapBonus then return nil end
+            results[#results+1]=entry;results[#results+1]=exit
+            at=exit.Position
+        end
+        return nil
+    end
+    for _=1,8 do
+        local hit=Workspace:Raycast(origin,direction*math.min(range,distance+2),params)
+        if not hit or not hit.Instance then return nil end
+        local part=hit.Instance
+        if part.Name=="CollisionCapsule" or part.Name=="HumanoidRootPart" or part:HasTag("CharacterAccessory") or part:FindFirstAncestorWhichIsA("Accessory") then
+            params:AddToFilter(part)
+        else
+            if not part:IsA("BasePart") then return nil end
+            if not part:IsDescendantOf(character) then return wallPath() end
+            local position,normal=hit.Position,hit.Normal
+            if typeof(position)~="Vector3" or typeof(normal)~="Vector3" then return nil end
+            local hitDelta=position-origin
+            local hitDistance=hitDelta.Magnitude
+            if hitDistance~=hitDistance or hitDistance<=0.0001 or hitDistance>range or hitDistance>5000 then return nil end
+            local hitDirection=hitDelta/hitDistance
+            if hitDirection:Dot(direction)<0.999 then return nil end
+            local material=typeof(hit.Material)=="EnumItem" and hit.Material.Name or (typeof(part.Material)=="EnumItem" and part.Material.Name or "Plastic")
+            return {Distance=hitDistance,Origin=origin,Direction=hitDirection,Hits={{Position=position,Instance=part,Material=material,Normal=normal,Exit=false}}}
+        end
+    end
+    return nil
+end
+
 local function install(bullet, sendFunction)
      
     local previousSend
@@ -3582,6 +3737,24 @@ local function install(bullet, sendFunction)
         local good, old = pcall(function()
             return hook(bullet._performRaycast, function(...)
                 local function calculate(...)
+                local directOk,direct=pcall(sourceDirectRay,select(1,...))
+                if directOk and direct then
+                    local throughWall=type(direct.Hits)=="table" and #direct.Hits>1
+                    if throughWall then
+                        state.sourceWallCount=(state.sourceWallCount or 0)+1
+                        if not state.sourceWallNotified then
+                            state.sourceWallNotified=true
+                            pcall(print,"[NOIR / Silent] source-style wall ray used locally; server hit unconfirmed")
+                        end
+                    else
+                        state.sourceDirectCount=(state.sourceDirectCount or 0)+1
+                        if not state.sourceDirectNotified then
+                            state.sourceDirectNotified=true
+                            pcall(print,"[NOIR / Silent] source-style direct ray used locally; server hit unconfirmed")
+                        end
+                    end
+                    return direct
+                end
                 local camera, target = Workspace.CurrentCamera, state.target
                 if not (extras.forceOrigin and config.enabled and state.redirected and camera and target and target.Parent) then
                     return previousRay(...)
