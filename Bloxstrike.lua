@@ -1137,12 +1137,13 @@ end
 
 RunService.Heartbeat:Connect(function()
     if not config.enabled or not state.ready then
-        state.target = nil;state.ragePoint=nil
+        state.target = nil;state.ragePoint=nil;state.targetAt=nil
         return
     end
     local ok, result, offset = pcall(selectTarget)
     if not ok and config.silentVerifyTargets then silentSafety.error=tostring(result) end
     state.target = ok and result or nil
+    state.targetAt = state.target and os.clock() or nil
     state.ragePoint = ok and result and offset and {part=result,offset=offset} or nil
 end)
 
@@ -3505,6 +3506,8 @@ local function redirectCamera()
     if state.restoreThirdEye then pcall(state.restoreThirdEye) end
     local target, camera = state.target, Workspace.CurrentCamera
     if not config.enabled or not target or not target.Parent or not camera then return end
+    local stamp=state.targetAt
+    if type(stamp)~="number" or os.clock()-stamp<0 or os.clock()-stamp>0.15 then return end
     local ok, position = pcall(predictedPoint, target)
     if not ok then return end
     local selected=state.ragePoint
@@ -3554,6 +3557,8 @@ local function sourceDirectRay(bulletObject)
     local properties=bulletObject.Properties
     if type(properties)~="table" then return nil end
     local target,camera=state.target,Workspace.CurrentCamera
+    local stamp=state.targetAt
+    if type(stamp)~="number" or os.clock()-stamp<0 or os.clock()-stamp>0.15 then return nil end
     if typeof(target)~="Instance" or not target:IsA("BasePart") or not target.Parent or not camera then return nil end
     local character=target:FindFirstAncestorOfClass("Model")
     if not character or not character:IsDescendantOf(Workspace) or character:GetAttribute("ClientCharacterPresentationVisible")==false then return nil end
@@ -3702,6 +3707,54 @@ local function sourceDirectRay(bulletObject)
     return nil
 end
 
+local function sourceShotRay(bulletObject)
+    if not config.enabled or state.closeRangeShot or type(bulletObject)~="table" then state.sourceRayCache=nil;return nil end
+    local weapon=bulletObject.Weapon
+    local target=state.target
+    local now=os.clock()
+    local seq=type(weapon)=="table" and tonumber(weapon.ShotSeq) or nil
+    local stamp=state.targetAt
+    local cache=state.sourceRayCache
+    if cache and seq and seq==seq and type(stamp)=="number" and now-stamp>=0 and now-stamp<=0.15
+        and now-cache.at>=0 and now-cache.at<=0.02 and cache.seq==seq and cache.weapon==weapon
+        and cache.identifier==weapon.Identifier and cache.properties==bulletObject.Properties and cache.target==target
+        and (not cache.wall or extras.autoWall) then
+        local ok,valid=pcall(function()
+            local model=cache.model
+            if weapon.Player~=localPlayer or weapon.IsDestroyed or not target or not target.Parent or not model or not model.Parent
+                or not target:IsDescendantOf(model) or not model:IsDescendantOf(Workspace)
+                or model:GetAttribute("Dead")==true or model:GetAttribute("ClientCharacterPresentationVisible")==false
+                or (tonumber(model:GetAttribute("Health")) or 1)<=0 then return false end
+            local owner=Players:FindFirstChild(model.Name)
+            if owner and (owner:GetAttribute("Dead")==true or (tonumber(owner:GetAttribute("Health")) or 1)<=0) then return false end
+            local characters=Workspace:FindFirstChild("Characters")
+            local own=characters and characters:FindFirstChild(localPlayer.Name) or localPlayer.Character
+            local ffa=string.find(tostring(Workspace:GetAttribute("Gamemode")),"Deathmatch",1,true)~=nil
+            local mine=localPlayer:GetAttribute("Team") or teamOf(own)
+            return own~=nil and silentCandidate(model,own,ffa,mine,now,nil,nil)
+        end)
+        if ok and valid then
+            local result=cache.result
+            local hits={}
+            for i,hit in ipairs(result.Hits) do hits[i]=table.clone(hit) end
+            return {Distance=result.Distance,Origin=result.Origin,Direction=result.Direction,Hits=hits}
+        end
+    end
+    state.sourceRayCache=nil
+    local result=sourceDirectRay(bulletObject)
+    if result and seq and seq==seq and math.abs(seq)<1e12 then
+        local model=target and target:FindFirstAncestorOfClass("Model")
+        if model then
+            local hits={}
+            for i,hit in ipairs(result.Hits) do hits[i]=table.clone(hit) end
+            state.sourceRayCache={at=now,seq=seq,weapon=weapon,identifier=weapon.Identifier,properties=bulletObject.Properties,
+                target=target,model=model,wall=#hits>1,
+                result={Distance=result.Distance,Origin=result.Origin,Direction=result.Direction,Hits=hits}}
+        end
+    end
+    return result
+end
+
 local function install(bullet, sendFunction)
      
     local previousSend
@@ -3737,7 +3790,7 @@ local function install(bullet, sendFunction)
         local good, old = pcall(function()
             return hook(bullet._performRaycast, function(...)
                 local function calculate(...)
-                local directOk,direct=pcall(sourceDirectRay,select(1,...))
+                local directOk,direct=pcall(sourceShotRay,select(1,...))
                 if directOk and direct then
                     local throughWall=type(direct.Hits)=="table" and #direct.Hits>1
                     if throughWall then
