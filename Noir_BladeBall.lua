@@ -18464,18 +18464,69 @@ if not _tokenFound then
     warn("[Noir Blade] Parry token not found; other features remain available.")
     Notify("Noir", "Parry token not found; combat features may not work.", 6)
 end
-function _tokenize(_remote_uid)  
-    local time = tostring(math.floor(workspace:GetServerTimeNow() * 100))  
-    local key = _token(_remote_uid, 'TIME')  
-    local characters = table.create(#time)  
-    for index = 1, #time do  
-        characters[index] = string.char(bit32.bxor(  
-            (string.byte(time, index ) + index) % 256,  
-            string.byte(key, (index - 1) % #key + 1)  
-        ))  
-    end  
-    return table.concat(characters)  
-end  
+-- FIX (console error 18474): после апдейта Blade Ball _token(...) может вернуть
+-- НЕ строку, а таблицу (массив байт / вложенную структуру). string.byte() на ней
+-- падает с "invalid argument #1 to 'byte' (string expected, got table)".
+-- Нормализуем ключ в строку и оборачиваем всё в pcall: ошибка больше не спамит.
+local function _key_to_string(v)
+    local t = type(v)
+    if t == "string" then return v end
+    if t == "number" then return tostring(v) end
+    if t == "table" then
+        local parts, okArr = {}, true
+        for i = 1, #v do
+            local x = v[i]
+            if type(x) == "number" then
+                parts[i] = string.char(math.floor(x) % 256)
+            elseif type(x) == "string" then
+                parts[i] = x
+            else
+                okArr = false
+                break
+            end
+        end
+        if okArr and #v > 0 then return table.concat(parts) end
+        for _, x in pairs(v) do
+            if type(x) == "string" and #x > 0 then return x end
+        end
+        for _, x in pairs(v) do
+            if type(x) == "table" then
+                local nested = _key_to_string(x)
+                if nested then return nested end
+            end
+        end
+    end
+    return nil
+end
+
+local _tokenWarned = false
+function _tokenize(_remote_uid)
+    local ok, result = pcall(function()
+        local time = tostring(math.floor(workspace:GetServerTimeNow() * 100))
+        local key = _key_to_string(_token(_remote_uid, 'TIME'))
+        if not key or #key == 0 then
+            key = _key_to_string(_token(_remote_uid))
+        end
+        if not key or #key == 0 then return nil end
+        local characters = table.create(#time)
+        for index = 1, #time do
+            characters[index] = string.char(bit32.bxor(
+                (string.byte(time, index) + index) % 256,
+                string.byte(key, (index - 1) % #key + 1)
+            ))
+        end
+        return table.concat(characters)
+    end)
+    if not ok or not result then
+        if not _tokenWarned then
+            _tokenWarned = true
+            warn("[Noir Blade] Parry token: не удалось построить ключ (апдейт игры?). Макро парри на паузе, спама в консоли не будет.")
+        end
+        return nil
+    end
+    return result
+end
+
 local _reverted = {}  
 local _original = {}  
 local _captured = nil  
@@ -18559,10 +18610,12 @@ local function fireParryRemote(curveCF)
             end  
         end  
     end  
+    local token = _tokenize(_capturedArgs[2])
+    if not token then return false end
     local packet = {  
         _capturedArgs[1],  
         _capturedArgs[2],  
-        _tokenize(_capturedArgs[2]),  
+        token,  
         0.5,  
         curveCF or cam.CFrame,  
         event_data,  
