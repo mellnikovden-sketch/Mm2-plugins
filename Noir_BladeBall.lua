@@ -18499,6 +18499,10 @@ local function _key_to_string(v)
     return nil
 end
 
+local _recoveredKey = nil
+local _recoveredFor = nil
+local _ourFire = false
+local _bestKey = {}
 local _tokenWarned = false
 function _tokenize(_remote_uid)
     local ok, result = pcall(function()
@@ -18507,6 +18511,7 @@ function _tokenize(_remote_uid)
         if not key or #key == 0 then
             key = _key_to_string(_token(_remote_uid))
         end
+        if (not key or #key == 0) and _recoveredKey then key = _recoveredKey end
         if not key or #key == 0 then return nil end
         local characters = table.create(#time)
         for index = 1, #time do
@@ -18525,6 +18530,43 @@ function _tokenize(_remote_uid)
         return nil
     end
     return result
+end
+
+-- FIX 2: auto parry не работал, т.к. ключ от _token недоступен после апдейта.
+-- Восстанавливаем ключ из живого трафика: когда игрок парирует вручную, игра сама
+-- шлёт валидный токен; зная serverTime в момент отправки, раскладываем токен обратно
+-- на key (xor-формула обратима) и находим период = длину ключа.
+local function _observe(remote, args)
+    if _recoveredKey then return end
+    local uid, token = args[2], args[3]
+    if type(uid) ~= "string" or type(token) ~= "string" or #token == 0 then return end
+    local tOk, tNow = pcall(function() return workspace:GetServerTimeNow() end)
+    if not tOk or type(tNow) ~= "number" then return end
+    local base = math.floor(tNow * 100)
+    for _, cand in ipairs({ base, base - 1, base + 1 }) do
+        local time = tostring(cand)
+        if #time <= #token then
+            local kb = {}
+            for i = 1, #time do
+                kb[i] = bit32.bxor((string.byte(time, i) + i) % 256, string.byte(token, i))
+            end
+            local len = #time
+            for p = 1, math.floor(len / 2) do
+                local good = true
+                for i = 1, len - p do
+                    if kb[i] ~= kb[i + p] then good = false break end
+                end
+                if good then
+                    local chars = {}
+                    for i = 1, p do chars[i] = string.char(kb[i]) end
+                    _recoveredKey = table.concat(chars)
+                    _recoveredFor = uid
+                    warn("[Noir Blade] Parry key recovered from live traffic (len " .. p .. "). Auto parry active.")
+                    return
+                end
+            end
+        end
+    end
 end
 
 local _reverted = {}  
@@ -18556,6 +18598,9 @@ function _hook(remote)
                         _capturedRemote = self  
                         _capturedArgs = _arguments  
                     end  
+                    if not _ourFire then  
+                        _observe(self, _arguments)  
+                    end  
                 end  
                 return _old(self, key)(_, unpack(_arguments))  
             end  
@@ -18582,61 +18627,145 @@ task.spawn(function()
         Notify("Noir", "Parry remote captured", 3)  
     end  
 end)  
-local function fireParryRemote(curveCF)  
-    if not _tokenFound or not _capturedRemote or not _capturedArgs then  
-        return false  
-    end  
-    local cam = Workspace.CurrentCamera  
-    local is_mobile = System.__properties.__is_mobile  
-    local aim_target  
-    if is_mobile then  
-        local vp = cam.ViewportSize  
-        aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}  
-    else  
-        local ok, mouse = pcall(function() return UserInputService:GetMouseLocation() end)  
-        if ok and mouse then  
-            aim_target = {math.floor(mouse.X), math.floor(mouse.Y)}  
-        else  
-            local vp = cam.ViewportSize  
-            aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}  
-        end  
-    end  
-    local event_data = {}  
-    if Alive then  
-        for _, entity in pairs(Alive:GetChildren()) do  
-            if entity.PrimaryPart then  
-                local ok, sp = pcall(function() return cam:WorldToScreenPoint(entity.PrimaryPart.Position) end)  
-                if ok then event_data[entity.Name] = sp end  
-            end  
-        end  
-    end  
-    local token = _tokenize(_capturedArgs[2])
-    if not token then return false end
-    local packet = {  
-        _capturedArgs[1],  
-        _capturedArgs[2],  
-        token,  
-        0.5,  
-        curveCF or cam.CFrame,  
-        event_data,  
-        aim_target,  
-        false  
-    }  
-    local ok, err = pcall(function()
-        if _capturedRemote:IsA("RemoteEvent") then
-            _capturedRemote:FireServer(unpack(packet))
-        elseif _capturedRemote:IsA("RemoteFunction") then
-            _capturedRemote:InvokeServer(unpack(packet))
-        else
-            error("Unsupported captured remote")
-        end
-    end)
-    if not ok and not System.__properties.__fireError then
-        System.__properties.__fireError = tostring(err)
-        warn("[Noir Blade] Parry send: " .. tostring(err))
+-- FIX 3: после апдейта мог поменяться не только тип ключа, но и wire-формат
+-- токена. Собираем упорядоченный список ключей-кандидатов и пробуем альтернативные
+-- форматы токена (включая передачу таблицы как есть). Для RemoteFunction кешируем
+-- формат, который сервер принял (ret ~= nil/false).
+local function _key_candidates(uid)
+    local list = {}
+    local function add(v)
+        if type(v) ~= "string" or #v == 0 then return end
+        for _, x in ipairs(list) do if x == v then return end end
+        list[#list + 1] = v
     end
-    return ok
-end  
+    if _recoveredKey then add(_recoveredKey) end
+    if _bestKey[uid] then add(_bestKey[uid]) end
+    local rawOk, raw = pcall(function() return _token(uid, 'TIME') end)
+    if rawOk and type(raw) == "table" then
+        for _, f in ipairs({ "key", "Key", "KEY", "token", "Token", "value", "Value", "data", "Data", "secret", "k" }) do
+            add(raw[f])
+        end
+        local nums, okN = {}, true
+        for i = 1, #raw do
+            if type(raw[i]) == "number" then nums[i] = string.char(math.floor(raw[i]) % 256) else okN = false break end
+        end
+        if okN and #raw > 0 then add(table.concat(nums)) end
+        for _, v in pairs(raw) do add(v) end
+    elseif rawOk then
+        add(raw)
+    end
+    local ok2, raw2 = pcall(function() return _token(uid) end)
+    if ok2 then add(raw2) end
+    return list
+end
+
+local function _build_token(uid, key, timeStr)
+    local chars = table.create(#timeStr)
+    for i = 1, #timeStr do
+        chars[i] = string.char(bit32.bxor(
+            (string.byte(timeStr, i) + i) % 256,
+            string.byte(key, (i - 1) % #key + 1)))
+    end
+    return table.concat(chars)
+end
+
+local function fireParryRemote(curveCF)
+    if not _tokenFound or not _capturedRemote or not _capturedArgs then
+        return false
+    end
+    local cam = Workspace.CurrentCamera
+    local is_mobile = System.__properties.__is_mobile
+    local aim_target
+    if is_mobile then
+        local vp = cam.ViewportSize
+        aim_target = { math.floor(vp.X / 2), math.floor(vp.Y / 2) }
+    else
+        local ok, mouse = pcall(function() return UserInputService:GetMouseLocation() end)
+        if ok and mouse then
+            aim_target = { math.floor(mouse.X), math.floor(mouse.Y) }
+        else
+            local vp = cam.ViewportSize
+            aim_target = { math.floor(vp.X / 2), math.floor(vp.Y / 2) }
+        end
+    end
+    local event_data = {}
+    if Alive then
+        for _, entity in pairs(Alive:GetChildren()) do
+            if entity.PrimaryPart then
+                local ok, sp = pcall(function() return cam:WorldToScreenPoint(entity.PrimaryPart.Position) end)
+                if ok then event_data[entity.Name] = sp end
+            end
+        end
+    end
+    local uid = _capturedArgs[2]
+    local timeStr = tostring(math.floor(workspace:GetServerTimeNow() * 100))
+    local keys = _key_candidates(uid)
+    local rawOk, raw = pcall(function() return _token(uid, 'TIME') end)
+    local isFn = _capturedRemote:IsA("RemoteFunction")
+    if #keys == 0 and not (rawOk and type(raw) == "table") then
+        if not System.__properties.__tokenDebug then
+            System.__properties.__tokenDebug = true
+            warn("[Noir Blade] Parry debug: нет ключей-кандидатов | _token type=" .. (rawOk and type(raw) or "error")
+                .. " | recovered=" .. tostring(_recoveredKey) .. " | captured=" .. tostring(_capturedRemote ~= nil))
+            warn("[Noir Blade] Сделай одно ручное парри — ключ может восстановиться из трафика.")
+        end
+        return false
+    end
+    local function sendPacket(tokenArg)
+        local packet = {
+            _capturedArgs[1],
+            uid,
+            tokenArg,
+            0.5,
+            curveCF or cam.CFrame,
+            event_data,
+            aim_target,
+            false
+        }
+        local ok, ret = pcall(function()
+            if isFn then
+                return _capturedRemote:InvokeServer(unpack(packet))
+            else
+                _capturedRemote:FireServer(unpack(packet))
+                return true
+            end
+        end)
+        return ok, ret
+    end
+    local anyOk, verified = false, false
+    local tried = 0
+    local function tryToken(tokenArg, keyUsed)
+        tried = tried + 1
+        local ok, ret = sendPacket(tokenArg)
+        if ok then anyOk = true end
+        if ok and isFn and ret ~= nil and ret ~= false then
+            if keyUsed then _bestKey[uid] = keyUsed end
+            verified = true
+            return true
+        end
+        return false
+    end
+    local maxTries = isFn and 5 or 2
+    local attempts = {}
+    for _, key in ipairs(keys) do
+        attempts[#attempts + 1] = { key = key }
+    end
+    if rawOk and type(raw) == "table" then
+        -- гипотеза нового формата: сервер ждёт токен таблицей как есть
+        attempts[#attempts + 1] = { key = nil, rawTable = true }
+    end
+    for _, at in ipairs(attempts) do
+        if tried >= maxTries then break end
+        local tokenArg = at.rawTable and raw or _build_token(uid, at.key, timeStr)
+        if tryToken(tokenArg, at.key) then break end
+    end
+    if not anyOk and not System.__properties.__fireError then
+        System.__properties.__fireError = true
+        warn("[Noir Blade] Parry send: отправка не удалась (ошибки выше)")
+    end
+    return anyOk
+end
+
 System.animation = {}  
 local SwordAPI = ReplicatedStorage:WaitForChild("Shared"):WaitForChild("SwordAPI")  
 local LastPlayedd = 0  
