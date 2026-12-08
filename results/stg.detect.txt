@@ -1,1 +1,1 @@
-generic	0.01	unknown obfuscator (behaviour trace only)
+luraph_v15	1.00	Luraph v15
