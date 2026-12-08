@@ -18439,6 +18439,7 @@ local replicated_storage = cloneref(game:GetService('ReplicatedStorage'))
 local workspace = cloneref(game:GetService('Workspace'))  
 local _token  
 local _tokenFound = false  
+local _pryFns, _pryUps = {}, {}  
 local __scanOk, __scanValues = pcall(function()
     if type(getgc) ~= "function" then error("getgc unavailable") end
     return getgc(true)
@@ -18448,9 +18449,11 @@ if __scanOk and type(__scanValues) == "table" then
         if type(fn) == "function" then
             local infoOk, source = pcall(debug.info, fn, "s")
             if infoOk and type(source) == "string" and source:find("PRY", 1, true) then
+                if #_pryFns < 6 then _pryFns[#_pryFns + 1] = fn end
                 local getUps = getupvalues or (debug and debug.getupvalues)
                 local upOk, up = pcall(function() return type(getUps) == "function" and getUps(fn) or nil end)
                 if upOk and type(up) == "table" then
+                    if #_pryUps < 4 then _pryUps[#_pryUps + 1] = up end
                     for _, value in pairs(up) do
                         if type(value) == "function" then _token = value; _tokenFound = true; break end
                     end
@@ -18550,6 +18553,7 @@ local _lastObservedToken = nil
 local _lastObservedAt = 0
 local _debugSig = nil
 local _debugCount = 0
+local _parse_table_token
 
 local function _server_now()
     local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
@@ -18649,65 +18653,7 @@ local function _observe(remote, args)
         end
     elseif type(token) == "table" then
         if _tokenTemplate and _templateSigKey then return end
-        local numKeys, strKeys = {}, {}
-        for k, v in pairs(token) do
-            if type(v) == "number" then
-                numKeys[#numKeys + 1] = k
-            elseif type(v) == "string" and #v >= 4 and #v <= 64 then
-                strKeys[#strKeys + 1] = k
-            end
-        end
-        local allT = {}
-        for _, t in ipairs(timeCands) do allT[#allT + 1] = t end
-        for _, nk in ipairs(numKeys) do
-            local cand = tostring(math.floor(token[nk]))
-            allT[#allT + 1] = cand
-        end
-        for _, sk in ipairs(strKeys) do
-            local sgn = token[sk]
-            for _, time in ipairs(allT) do
-                if #time == #sgn then
-                    local kb = _derive_keybytes(sgn, time)
-                    if kb then
-                        local k, p = _key_from_kb(kb)
-                        if k and _sig_for(k, time) == sgn then
-                            _recoveredKey = k
-                            _recoveredFor = uid
-                            _tokenTemplate = token
-                            _templateSigKey = sk
-                            _templateTimeKeys = {}
-                            _templateSigScale = _scale_for_len(#time)
-                            for _, nk in ipairs(numKeys) do
-                                local sc = _time_scale(token[nk], tNow)
-                                if sc then
-                                    _templateTimeKeys[nk] = sc
-                                    if tostring(math.floor(token[nk])) == time then _templateSigScale = sc end
-                                end
-                            end
-                            warn("[Noir Blade] Parry key recovered from live traffic (len " .. p .. ", table format). Auto parry active.")
-                            return
-                        end
-                    end
-                end
-            end
-        end
-        if not _tokenTemplate then
-            local found = false
-            for _, nk in ipairs(numKeys) do
-                local sc = _time_scale(token[nk], tNow)
-                if sc then
-                    _templateTimeKeys[nk] = sc
-                    found = true
-                end
-            end
-            if found then
-                _tokenTemplate = token
-                if not _templateWarned then
-                    _templateWarned = true
-                    warn("[Noir Blade] Parry: запомнен шаблон таблицы-токена с полями времени; подпись пока не распознана.")
-                end
-            end
-        end
+        _parse_table_token(token, tNow)
     end
 end
 
@@ -18769,6 +18715,182 @@ task.spawn(function()
         Notify("Noir", "Parry remote captured", 3)  
     end  
 end)  
+-- FIX 5: телеметрия + добыча материала ключа из upvalues и безопасные вызовы
+-- билдеров токена. После апдейта _token может быть заглушкой, падающей при вызове,
+-- а настоящий ключ или билдер лежат рядом в upvalues внешней PRY-функции.
+local function _fn_safe(fn)
+    local ok, ups = pcall(function()
+        local g = getupvalues or (debug and debug.getupvalues)
+        return type(g) == "function" and g(fn) or nil
+    end)
+    if not ok or type(ups) ~= "table" then return true end
+    for _, v in pairs(ups) do
+        if type(v) == "userdata" then return false end
+    end
+    return true
+end
+
+_parse_table_token = function(tbl, tNow)
+    local numKeys, strKeys = {}, {}
+    for k, v in pairs(tbl) do
+        if type(v) == "number" then
+            numKeys[#numKeys + 1] = k
+        elseif type(v) == "string" and #v >= 4 and #v <= 64 then
+            strKeys[#strKeys + 1] = k
+        end
+    end
+    local base = math.floor(tNow * 100)
+    local allT = { tostring(base), tostring(base - 1), tostring(base + 1) }
+    for _, nk in ipairs(numKeys) do
+        allT[#allT + 1] = tostring(math.floor(tbl[nk]))
+    end
+    for _, sk in ipairs(strKeys) do
+        local sgn = tbl[sk]
+        for _, time in ipairs(allT) do
+            if #time == #sgn then
+                local kb = _derive_keybytes(sgn, time)
+                if kb then
+                    local k, p = _key_from_kb(kb)
+                    if k and _sig_for(k, time) == sgn then
+                        _recoveredKey = k
+                        _tokenTemplate = tbl
+                        _templateSigKey = sk
+                        _templateTimeKeys = {}
+                        _templateSigScale = _scale_for_len(#time)
+                        for _, nk in ipairs(numKeys) do
+                            local sc = _time_scale(tbl[nk], tNow)
+                            if sc then
+                                _templateTimeKeys[nk] = sc
+                                if tostring(math.floor(tbl[nk])) == time then _templateSigScale = sc end
+                            end
+                        end
+                        warn("[Noir Blade] Parry key recovered from live traffic (len " .. p .. ", table format). Auto parry active.")
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    if not _tokenTemplate then
+        local found = false
+        for _, nk in ipairs(numKeys) do
+            local sc = _time_scale(tbl[nk], tNow)
+            if sc then
+                _templateTimeKeys[nk] = sc
+                found = true
+            end
+        end
+        if found then
+            _tokenTemplate = tbl
+            if not _templateWarned then
+                _templateWarned = true
+                warn("[Noir Blade] Parry: запомнен шаблон таблицы-токена с полями времени; подпись пока не распознана.")
+            end
+        end
+    end
+    return false
+end
+
+local function _collect_material(uid, timeStr)
+    local keys, tokens, tables = {}, {}, {}
+    local function addKey(v)
+        if type(v) ~= "string" or #v < 4 or #v > 64 then return end
+        if #v == #timeStr then return end
+        if not _plausible_key(v) then return end
+        for _, x in ipairs(keys) do if x == v then return end end
+        keys[#keys + 1] = v
+    end
+    local function addTok(v)
+        if type(v) ~= "string" or #v ~= #timeStr then return end
+        for _, x in ipairs(tokens) do if x == v then return end end
+        tokens[#tokens + 1] = v
+    end
+    local function scanTable(t, depth)
+        if type(t) ~= "table" or depth > 2 then return end
+        for _, f in ipairs({ "key", "Key", "token", "Token", "value", "Value", "data", "Data", "secret", "k" }) do
+            addKey(t[f])
+        end
+        local nums, okN = {}, true
+        for i = 1, #t do
+            if type(t[i]) == "number" then nums[i] = string.char(math.floor(t[i]) % 256) else okN = false break end
+        end
+        if okN and #t > 0 then addKey(table.concat(nums)) end
+        for _, v in pairs(t) do
+            if type(v) == "string" then
+                addKey(v)
+            elseif type(v) == "table" and depth < 2 then
+                scanTable(v, depth + 1)
+            end
+        end
+    end
+    local tNow = _server_now() or 0
+    for _, ups in ipairs(_pryUps) do
+        if type(ups) == "table" then
+            for _, v in pairs(ups) do
+                if type(v) == "string" then
+                    addKey(v)
+                elseif type(v) == "table" then
+                    scanTable(v, 1)
+                end
+            end
+        end
+    end
+    for _, fn in ipairs(_pryFns) do
+        if _fn_safe(fn) then
+            local pats = { { uid, "TIME" }, { uid }, {}, { uid, timeStr } }
+            for _, ups in ipairs(_pryUps) do
+                if #pats < 8 then pats[#pats + 1] = { ups, uid, "TIME" } end
+            end
+            for _, pat in ipairs(pats) do
+                local ok, res = pcall(function() return fn(unpack(pat)) end)
+                if ok then
+                    if type(res) == "string" then
+                        addTok(res)
+                        addKey(res)
+                    elseif type(res) == "table" then
+                        if tNow > 0 then _parse_table_token(res, tNow) end
+                        if #tables < 2 then tables[#tables + 1] = res end
+                        scanTable(res, 1)
+                    end
+                end
+            end
+        end
+    end
+    return keys, tokens, tables
+end
+
+System.__properties.__diag = {
+    balls = 0, zoom = 0, tgt = 0, near = 0,
+    fires = 0, att = 0, send = 0, ver = 0, gate = "-",
+    rb = 0, rz = 0, rt = 0, rn = 0, rf = 0, ra = 0, rs = 0, rv = 0, n = 0,
+}
+task.spawn(function()
+    local d = System.__properties.__diag
+    while true do
+        task.wait(5)
+        local ok = pcall(function()
+            if not System.__properties.__autoparry_enabled then return end
+            if d.ver > 0 and d.n > 1 then return end
+            if d.n >= 6 then return end
+            local db, dz, dt, dn = d.balls - d.rb, d.zoom - d.rz, d.tgt - d.rt, d.near - d.rn
+            local df, da, ds, dv = d.fires - d.rf, d.att - d.ra, d.send - d.rs, d.ver - d.rv
+            d.rb, d.rz, d.rt, d.rn = d.balls, d.zoom, d.tgt, d.near
+            d.rf, d.ra, d.rs, d.rv = d.fires, d.att, d.send, d.ver
+            if db == 0 and df == 0 and d.n > 0 then return end
+            d.n = d.n + 1
+            local rname, rclass = "?", "?"
+            pcall(function() rname = _capturedRemote and _capturedRemote:GetFullName() or "nil" end)
+            pcall(function() rclass = _capturedRemote and (_capturedRemote:IsA("RemoteFunction") and "RF" or "RE") or "nil" end)
+            warn("[Noir Blade] diag: balls+" .. db .. " zoom+" .. dz .. " tgt+" .. dt .. " near+" .. dn
+                .. " | fire+" .. df .. " att+" .. da .. " send+" .. ds .. " ver+" .. dv .. " gate=" .. tostring(d.gate)
+                .. " | key=" .. (_recoveredKey and #_recoveredKey or "nil") .. " tmpl=" .. tostring(_tokenTemplate ~= nil)
+                .. " last=" .. type(_lastObservedToken)
+                .. " | remote=" .. rclass .. " " .. tostring(rname)
+                .. " | pry=" .. #_pryFns .. "/" .. #_pryUps)
+        end)
+        if not ok then break end
+    end
+end)
 -- FIX 3: после апдейта мог поменяться не только тип ключа, но и wire-формат
 -- токена. Собираем упорядоченный список ключей-кандидатов и пробуем альтернативные
 -- форматы токена (включая передачу таблицы как есть). Для RemoteFunction кешируем
@@ -18812,9 +18934,12 @@ local function _build_token(uid, key, timeStr)
 end
 
 local function fireParryRemote(curveCF)
+    local d0 = System.__properties.__diag
     if not _tokenFound or not _capturedRemote or not _capturedArgs then
+        if d0 then d0.gate = not _tokenFound and "token" or (not _capturedRemote and "remote" or "args") end
         return false
     end
+    if d0 then d0.fires = d0.fires + 1 end
     local cam = Workspace.CurrentCamera
     local is_mobile = System.__properties.__is_mobile
     local aim_target
@@ -18842,6 +18967,14 @@ local function fireParryRemote(curveCF)
     local uid = _capturedArgs[2]
     local timeStr = tostring(math.floor(workspace:GetServerTimeNow() * 100))
     local keys = _key_candidates(uid)
+    local matOk, matKeys, matTokens, matTables = pcall(_collect_material, uid, timeStr)
+    if matOk and type(matKeys) == "table" then
+        for _, k in ipairs(matKeys) do
+            local dup = false
+            for _, x in ipairs(keys) do if x == k then dup = true break end end
+            if not dup then keys[#keys + 1] = k end
+        end
+    end
     local rawOk, raw = pcall(function() return _token(uid, 'TIME') end)
     local isFn = _capturedRemote:IsA("RemoteFunction")
     local tOkF, tNowFire = pcall(function() return workspace:GetServerTimeNow() end)
@@ -18871,9 +19004,15 @@ local function fireParryRemote(curveCF)
     local tried = 0
     local function tryToken(tokenArg, keyUsed)
         tried = tried + 1
+        local dd = System.__properties.__diag
+        if dd then dd.att = dd.att + 1 end
         local ok, ret = sendPacket(tokenArg)
-        if ok then anyOk = true end
+        if ok then
+            anyOk = true
+            if dd then dd.send = dd.send + 1 end
+        end
         if ok and isFn and ret ~= nil and ret ~= false then
+            if dd then dd.ver = dd.ver + 1 end
             if keyUsed then _bestKey[uid] = keyUsed end
             verified = true
             return true
@@ -18882,6 +19021,16 @@ local function fireParryRemote(curveCF)
     end
     local maxTries = isFn and 5 or 2
     local attempts = {}
+    if matOk and type(matTokens) == "table" then
+        for _, t in ipairs(matTokens) do
+            attempts[#attempts + 1] = { direct = t }
+        end
+        if type(matTables) == "table" then
+            for _, t in ipairs(matTables) do
+                if #attempts < 4 then attempts[#attempts + 1] = { rawTable = true, rawOverride = t } end
+            end
+        end
+    end
     if _tokenTemplate and _recoveredKey and _templateSigKey then
         attempts[#attempts + 1] = { template = true, resign = true, key = _recoveredKey }
     end
@@ -18930,8 +19079,9 @@ local function fireParryRemote(curveCF)
         return false
     end
     local function buildAttempt(at)
+        if at.direct then return at.direct end
         if at.replay then return _lastObservedToken end
-        if at.rawTable then return raw end
+        if at.rawTable then return at.rawOverride or raw end
         if at.template then
             local clone = {}
             for k, v in pairs(_tokenTemplate) do clone[k] = v end
@@ -19511,7 +19661,10 @@ function System.autoparry.start()
             if getgenv().BallVelocityAbove800 then return end
             if getgenv().PullDetection and getgenv()._ZX_PullActive then return end  
             if not ball then continue end  
-            local zoomies=ball:FindFirstChild('zoomies'); if not zoomies then continue end  
+            local zoomies=ball:FindFirstChild('zoomies')
+            local dg=System.__properties.__diag
+            if dg then dg.balls=dg.balls+1; if zoomies then dg.zoom=dg.zoom+1 end end  
+            if not zoomies then continue end  
             ball:GetAttributeChangedSignal('target'):Once(function() System.__properties.__parried=false end)  
             if System.__properties.__parried then continue end  
             local ball_target=ball:GetAttribute('target')  
@@ -19522,6 +19675,7 @@ function System.autoparry.start()
             local capped_speed_diff=math.min(math.max(speed-9.5,0),650)  
             local speed_divisor=(2.4+capped_speed_diff*0.002)*System.__properties.__divisor_multiplier  
             local parry_accuracy=ping_threshold+math.max(speed/speed_divisor,9.5)  
+            if dg and ball_target==LocalPlayer.Name then dg.tgt=dg.tgt+1; if distance <= parry_accuracy then dg.near=dg.near+1 end end  
             local curved=System.detection.is_curved()  
             if ball:FindFirstChild('AeroDynamicSlashVFX') then  
                 ball.AeroDynamicSlashVFX:Destroy(); System.__properties.__tornado_time=tick()  
