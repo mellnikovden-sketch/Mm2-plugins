@@ -18532,37 +18532,179 @@ function _tokenize(_remote_uid)
     return result
 end
 
--- FIX 2: auto parry не работал, т.к. ключ от _token недоступен после апдейта.
--- Восстанавливаем ключ из живого трафика: когда игрок парирует вручную, игра сама
--- шлёт валидный токен; зная serverTime в момент отправки, раскладываем токен обратно
--- на key (xor-формула обратима) и находим период = длину ключа.
+-- FIX 4: после апдейта _token при вызове падает (type=error), а токен в пакете,
+-- судя по всему, таблица. Ключ восстанавливаем из живого трафика НОВОЙ логикой:
+--  (а) xor-формула обратима: зная serverTime в момент ручного парри, получаем
+--      keyBytes[1..#time]. Раньше искался только период <= #time/2 и ключ длиннее
+--      строки времени терялся; теперь ПОЛНЫЙ выведенный префикс тоже ключ (токен
+--      длиной #time всё равно использует только первые #time байт ключа);
+--  (б) если токен таблицей — разбираем схему: строковое поле-подпись + числовые
+--      поля времени; запоминаем шаблон таблицы, чтобы клонировать его и
+--      переподписывать свежим временем.
+local _tokenTemplate = nil
+local _templateSigKey = nil
+local _templateSigScale = nil
+local _templateTimeKeys = {}
+local _templateWarned = false
+local _lastObservedToken = nil
+local _lastObservedAt = 0
+local _debugSig = nil
+local _debugCount = 0
+
+local function _server_now()
+    local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
+    if not ok or type(t) ~= "number" then return nil end
+    return t
+end
+
+local function _sig_for(key, timeStr)
+    local chars = {}
+    for i = 1, #timeStr do
+        chars[i] = string.char(bit32.bxor(
+            (string.byte(timeStr, i) + i) % 256,
+            string.byte(key, (i - 1) % #key + 1)))
+    end
+    return table.concat(chars)
+end
+
+local function _derive_keybytes(token, timeStr)
+    if #timeStr > #token then return nil end
+    local kb = {}
+    for i = 1, #timeStr do
+        kb[i] = bit32.bxor((string.byte(timeStr, i) + i) % 256, string.byte(token, i))
+    end
+    return kb
+end
+
+local function _kb_to_str(kb, n)
+    local chars = {}
+    for i = 1, n do chars[i] = string.char(kb[i] % 256) end
+    return table.concat(chars)
+end
+
+local function _plausible_key(s)
+    if #s == 0 then return false end
+    local alnum = 0
+    for i = 1, #s do
+        local b = string.byte(s, i)
+        if b < 32 or b > 126 then return false end
+        if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then alnum = alnum + 1 end
+    end
+    return alnum >= math.floor(#s * 0.6)
+end
+
+local function _key_from_kb(kb)
+    local len = #kb
+    for p = 1, math.floor(len / 2) do
+        local good = true
+        for i = 1, len - p do
+            if kb[i] ~= kb[i + p] then good = false break end
+        end
+        if good then
+            local k = _kb_to_str(kb, p)
+            if _plausible_key(k) then return k, p end
+        end
+    end
+    local full = _kb_to_str(kb, len)
+    if _plausible_key(full) then return full, len end
+    return nil, nil
+end
+
+local function _time_scale(v, tNow)
+    if math.abs(v - tNow * 100) <= 2 then return 100 end
+    if math.abs(v - tNow * 1000) <= 20 then return 1000 end
+    if math.abs(v - tNow) <= 2 then return 1 end
+    return nil
+end
+
+local function _scale_for_len(n)
+    if n == 13 then return 1000 end
+    if n == 10 then return 1 end
+    return 100
+end
+
 local function _observe(remote, args)
-    if _recoveredKey then return end
     local uid, token = args[2], args[3]
-    if type(uid) ~= "string" or type(token) ~= "string" or #token == 0 then return end
-    local tOk, tNow = pcall(function() return workspace:GetServerTimeNow() end)
-    if not tOk or type(tNow) ~= "number" then return end
+    local tNow = _server_now()
+    if tNow then
+        _lastObservedToken = token
+        _lastObservedAt = tNow
+    end
+    if type(uid) ~= "string" or tNow == nil then return end
     local base = math.floor(tNow * 100)
-    for _, cand in ipairs({ base, base - 1, base + 1 }) do
-        local time = tostring(cand)
-        if #time <= #token then
-            local kb = {}
-            for i = 1, #time do
-                kb[i] = bit32.bxor((string.byte(time, i) + i) % 256, string.byte(token, i))
-            end
-            local len = #time
-            for p = 1, math.floor(len / 2) do
-                local good = true
-                for i = 1, len - p do
-                    if kb[i] ~= kb[i + p] then good = false break end
-                end
-                if good then
-                    local chars = {}
-                    for i = 1, p do chars[i] = string.char(kb[i]) end
-                    _recoveredKey = table.concat(chars)
+    local timeCands = { tostring(base), tostring(base - 1), tostring(base + 1) }
+    if type(token) == "string" and #token > 0 then
+        if _recoveredKey then return end
+        for _, time in ipairs(timeCands) do
+            local kb = _derive_keybytes(token, time)
+            if kb then
+                local k, p = _key_from_kb(kb)
+                if k and _sig_for(k, time) == token then
+                    _recoveredKey = k
                     _recoveredFor = uid
                     warn("[Noir Blade] Parry key recovered from live traffic (len " .. p .. "). Auto parry active.")
                     return
+                end
+            end
+        end
+    elseif type(token) == "table" then
+        if _tokenTemplate and _templateSigKey then return end
+        local numKeys, strKeys = {}, {}
+        for k, v in pairs(token) do
+            if type(v) == "number" then
+                numKeys[#numKeys + 1] = k
+            elseif type(v) == "string" and #v >= 4 and #v <= 64 then
+                strKeys[#strKeys + 1] = k
+            end
+        end
+        local allT = {}
+        for _, t in ipairs(timeCands) do allT[#allT + 1] = t end
+        for _, nk in ipairs(numKeys) do
+            local cand = tostring(math.floor(token[nk]))
+            allT[#allT + 1] = cand
+        end
+        for _, sk in ipairs(strKeys) do
+            local sgn = token[sk]
+            for _, time in ipairs(allT) do
+                if #time == #sgn then
+                    local kb = _derive_keybytes(sgn, time)
+                    if kb then
+                        local k, p = _key_from_kb(kb)
+                        if k and _sig_for(k, time) == sgn then
+                            _recoveredKey = k
+                            _recoveredFor = uid
+                            _tokenTemplate = token
+                            _templateSigKey = sk
+                            _templateTimeKeys = {}
+                            _templateSigScale = _scale_for_len(#time)
+                            for _, nk in ipairs(numKeys) do
+                                local sc = _time_scale(token[nk], tNow)
+                                if sc then
+                                    _templateTimeKeys[nk] = sc
+                                    if tostring(math.floor(token[nk])) == time then _templateSigScale = sc end
+                                end
+                            end
+                            warn("[Noir Blade] Parry key recovered from live traffic (len " .. p .. ", table format). Auto parry active.")
+                            return
+                        end
+                    end
+                end
+            end
+        end
+        if not _tokenTemplate then
+            local found = false
+            for _, nk in ipairs(numKeys) do
+                local sc = _time_scale(token[nk], tNow)
+                if sc then
+                    _templateTimeKeys[nk] = sc
+                    found = true
+                end
+            end
+            if found then
+                _tokenTemplate = token
+                if not _templateWarned then
+                    _templateWarned = true
+                    warn("[Noir Blade] Parry: запомнен шаблон таблицы-токена с полями времени; подпись пока не распознана.")
                 end
             end
         end
@@ -18598,7 +18740,7 @@ function _hook(remote)
                         _capturedRemote = self  
                         _capturedArgs = _arguments  
                     end  
-                    if not _ourFire then  
+                    if not _ourFire and self == _capturedRemote then  
                         _observe(self, _arguments)  
                     end  
                 end  
@@ -18702,15 +18844,8 @@ local function fireParryRemote(curveCF)
     local keys = _key_candidates(uid)
     local rawOk, raw = pcall(function() return _token(uid, 'TIME') end)
     local isFn = _capturedRemote:IsA("RemoteFunction")
-    if #keys == 0 and not (rawOk and type(raw) == "table") then
-        if not System.__properties.__tokenDebug then
-            System.__properties.__tokenDebug = true
-            warn("[Noir Blade] Parry debug: нет ключей-кандидатов | _token type=" .. (rawOk and type(raw) or "error")
-                .. " | recovered=" .. tostring(_recoveredKey) .. " | captured=" .. tostring(_capturedRemote ~= nil))
-            warn("[Noir Blade] Сделай одно ручное парри — ключ может восстановиться из трафика.")
-        end
-        return false
-    end
+    local tOkF, tNowFire = pcall(function() return workspace:GetServerTimeNow() end)
+    if not tOkF or type(tNowFire) ~= "number" then return false end
     local function sendPacket(tokenArg)
         local packet = {
             _capturedArgs[1],
@@ -18747,17 +18882,71 @@ local function fireParryRemote(curveCF)
     end
     local maxTries = isFn and 5 or 2
     local attempts = {}
+    if _tokenTemplate and _recoveredKey and _templateSigKey then
+        attempts[#attempts + 1] = { template = true, resign = true, key = _recoveredKey }
+    end
+    if _tokenTemplate and next(_templateTimeKeys) then
+        attempts[#attempts + 1] = { template = true, resign = false }
+    end
     for _, key in ipairs(keys) do
         attempts[#attempts + 1] = { key = key }
     end
     if rawOk and type(raw) == "table" then
         -- гипотеза нового формата: сервер ждёт токен таблицей как есть
-        attempts[#attempts + 1] = { key = nil, rawTable = true }
+        attempts[#attempts + 1] = { rawTable = true }
+    end
+    if _lastObservedToken ~= nil and (tNowFire - _lastObservedAt) <= 1.5 then
+        attempts[#attempts + 1] = { replay = true }
+    end
+    if #attempts == 0 then
+        local tokErr = nil
+        if not rawOk then tokErr = tostring(raw) end
+        local capTok = _capturedArgs and _capturedArgs[3] or nil
+        local sig = (rawOk and type(raw) or "error") .. "|" .. tostring(_recoveredKey ~= nil)
+            .. "|" .. type(capTok) .. "|" .. tostring(_tokenTemplate ~= nil)
+        if sig ~= _debugSig and _debugCount < 4 then
+            _debugSig = sig
+            _debugCount = _debugCount + 1
+            local msg = "[Noir Blade] Parry debug: нечем отправить | _token type=" .. (rawOk and type(raw) or "error")
+            if tokErr then msg = msg .. " err=" .. string.sub(tokErr, 1, 90) end
+            msg = msg .. " | recovered=" .. tostring(_recoveredKey ~= nil) .. " | capturedToken=" .. type(capTok)
+            if type(capTok) == "table" then
+                local parts, n = {}, 0
+                for k, v in pairs(capTok) do
+                    n = n + 1
+                    if n <= 6 then
+                        local d = type(v)
+                        if d == "number" then d = d .. ":" .. tostring(v)
+                        elseif d == "string" then d = d .. ":" .. tostring(#v) .. "b" end
+                        parts[#parts + 1] = tostring(k) .. "=" .. d
+                    end
+                end
+                msg = msg .. " {" .. table.concat(parts, ",") .. "}"
+            end
+            msg = msg .. " | template=" .. tostring(_tokenTemplate ~= nil)
+            warn(msg)
+            warn("[Noir Blade] Сделай одно ручное парри — ключ и формат восстановятся из трафика.")
+        end
+        return false
+    end
+    local function buildAttempt(at)
+        if at.replay then return _lastObservedToken end
+        if at.rawTable then return raw end
+        if at.template then
+            local clone = {}
+            for k, v in pairs(_tokenTemplate) do clone[k] = v end
+            for nk, scale in pairs(_templateTimeKeys) do clone[nk] = math.floor(tNowFire * scale) end
+            if at.resign then
+                local newT = tostring(math.floor(tNowFire * (_templateSigScale or 100)))
+                clone[_templateSigKey] = _sig_for(_recoveredKey, newT)
+            end
+            return clone
+        end
+        return _build_token(uid, at.key, timeStr)
     end
     for _, at in ipairs(attempts) do
         if tried >= maxTries then break end
-        local tokenArg = at.rawTable and raw or _build_token(uid, at.key, timeStr)
-        if tryToken(tokenArg, at.key) then break end
+        if tryToken(buildAttempt(at), at.key) then break end
     end
     if not anyOk and not System.__properties.__fireError then
         System.__properties.__fireError = true
