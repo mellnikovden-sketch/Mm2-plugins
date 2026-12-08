@@ -1,0 +1,61 @@
+name: deobf
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/deobf.yml'
+      - 'stg.lua'
+      - 'dsg.lua'
+
+permissions:
+  contents: write
+
+jobs:
+  deobf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack deobfuscator
+        run: |
+          mkdir -p work
+          unzip -q luraph-v15.2-deobf-main.zip -d work
+          ROOT="$(dirname "$(find work -name setup.sh | head -n1)")"
+          echo "ROOT=$GITHUB_WORKSPACE/$ROOT" >> "$GITHUB_ENV"
+
+      - name: Build Luau
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y pypy3 || true
+          cd "$ROOT" && bash setup.sh
+
+      - name: Run deobfuscator
+        run: |
+          R="$GITHUB_WORKSPACE/results"
+          mkdir -p "$R"
+          for f in dsg stg; do
+            if [ ! -f "$f.lua" ]; then echo "no $f.lua in repo root" > "$R/$f.missing.txt"; continue; fi
+            mkdir -p "$ROOT/t_$f" "$ROOT/d_$f"
+            cp "$f.lua" "$ROOT/t_$f/"
+            cp "$f.lua" "$ROOT/d_$f/"
+            (cd "$ROOT" && python3 deobf/deob.py "t_$f/$f.lua" --detect) > "$R/$f.detect.txt" 2>&1 || true
+            (cd "$ROOT" && timeout 1500 python3 deobf/deob.py "t_$f/$f.lua" --no-devirt --debug --strings --timeout 900 --budget 120) > "$R/$f.trace.log" 2>&1 || true
+            (cd "$ROOT" && timeout 2700 python3 deobf/deob.py "d_$f/$f.lua" --debug --timeout 1800 --budget 120) > "$R/$f.devirt.log" 2>&1 || true
+            mkdir -p "$R/$f-trace" "$R/$f-devirt"
+            cp -r "$ROOT/t_$f/output/." "$R/$f-trace/" 2>/dev/null || true
+            cp -r "$ROOT/d_$f/output/." "$R/$f-devirt/" 2>/dev/null || true
+          done
+          ls -laR "$R" > "$R/files.txt"
+
+      - name: Save results to repo
+        if: always()
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add results || true
+          git commit -m "deobf results" || exit 0
+          git pull --rebase
+          git push
+          
