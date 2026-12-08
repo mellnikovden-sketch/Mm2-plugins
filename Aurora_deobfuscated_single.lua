@@ -118,10 +118,24 @@ cap0_11 = function(a1, ...)
     return cap0_10(a1)
   end
 cap0_12 = LOGO_B64 -- base64 logo (Aurora_blobs.lua)
+local function loadLocalAsset(fileName, encodedData)
+    -- Guard executor-specific APIs: some Delta builds expose different names.
+    if type(writefile) ~= "function" then return nil end
+    local okWrite = pcall(writefile, fileName, cap0_11(encodedData))
+    if not okWrite then return nil end
+    local loaders = { getcustomasset, getsynasset }
+    for _, loader in ipairs(loaders) do
+        if type(loader) == "function" then
+            local okAsset, asset = pcall(loader, fileName)
+            if okAsset and type(asset) == "string" and asset ~= "" then return asset end
+        end
+    end
+    return nil
+end
 r13 = function()
-    writefile(Config.LogoFileName, cap0_11(cap0_12))
-    return getcustomasset(Config.LogoFileName)
-  end
+    if type(cap0_12) ~= "string" or cap0_12 == "" then return nil end
+    return loadLocalAsset(Config.LogoFileName, cap0_12)
+end
 r14 = function()
     local r1 = {}
     for r4 = 1, 16 do
@@ -135,15 +149,16 @@ cap0_15 = function(a1, ...)
     return r5 + Config.FrameInset
   end
 r16 = function()
-    writefile(Config.FileName, cap0_11(sheetB64))
-    return getcustomasset(Config.FileName)
-  end
+    if type(sheetB64) ~= "string" or sheetB64 == "" then return nil end
+    return loadLocalAsset(Config.FileName, sheetB64)
+end
 r18 = gethui
-if r18 then
-  r17 = gethui()
-  if r17 then
+if type(r18) == "function" then
+    local okGui, guiParent = pcall(r18)
+    if okGui and guiParent then r17 = guiParent end
+end
+if r17 then
     goto L2063
-  end
 end
 r19 = "CoreGui"
 r18 = game
@@ -1281,4 +1296,7 @@ LOGO_B64 = table.concat({
   "KcasbxApI4UkwmySpPro7t0/k7en8PDw8PDw8PDw8PDw8FjGnoPjIyO/aNAkSJggIhlDZBLi9DDsTOhlbGTkw51KRT08PDw8PDw8PKah/SXw8PBYJp6D9v7779+wYtWq92hQBWEREQEAC6DSQ8TaIAgKtWrl4b379v2JI5EWAEApJf5Kenh4eHh4eHh4eHh4LDMMDAwEAABjYxMftNZKFCWRMYayI0kMJUmCiEhRsxn9+Mc//gUAgF27dhV9ZtDDw8PDw8PDw8PDwwOWdXYQHnnkkZ+OoqiKSAYJDSJSWjJqKEkSiuM4LRU9ceIv8mTQl4t6eHh4eHh4eIAvGfXw8Fh+FhN9fX0aAORtb3vbio0bL31Xd3f3KqWEtVIqKwFVSoHWmru6ugqNev2x3Xv3flhE1J49e7i/v1/5clEPDw8PDw8PDw8PD49lSAgzIZlDhw691hiDaEzDGJMkJjEGjWHmmIhiYU6YyBw4cOBVAACDg4Ohzwx6eHh4eHh4eHh4eHjA8u0bVErBQw89dGO1Wj0gIpIkiVhrRaychNGRkX/csmVLIfMc9ITQw8PDw8PDw+P08JslDw8PWKq9g0opeeihh27YtGnTTzMzh2HYBQABAChrrVZKaa21AIAcevTRb992++2PDAwMBNu2bbOtSc6Xi3p4eHh4eHh4eHh4eCy7ctGzzvC5nkPwGUIPDw8PDw8PDw8PD48LgBCKiB4aGioMDAwUnXJowR1h/sjIoCeEHh4eHh4eHh7gS0Y9PDyWNyE8ownsFOWgIqJ8uaiHh4eHh4eHB3jbCQ8PDw8PDw8PDw8PDw9PCD08PC4QnC7757ODHh4eHh4eHh6nx/8PTrsQnOnrsp4AAAAASUVORK5CYII="
 })
 
-main()
+local _ok, _err = pcall(main)
+if not _ok then
+    warn("AuroraBorealisGui startup error: " .. tostring(_err))
+end
