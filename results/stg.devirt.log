@@ -1,0 +1,5 @@
+[*] big script: running under PyPy (/usr/bin/pypy3; --no-pypy to turn off)
+[*] obfuscator: unknown obfuscator (behaviour trace only) (detected, 0.01)
+[*] tracing d_stg/stg.lua...
+[+] wrote /home/runner/work/Mm2-plugins/Mm2-plugins/work/luraph-v15.2-deobf-main/luraph-v15.2-deobf-main/d_stg/output/stg.deobf.luau
+[*] run status: finished
