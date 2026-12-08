@@ -5,7 +5,15 @@
 local SHEET_B64, LOGO_B64
 
 local function main()
-local r17, cap0_47, cap0_51, cap0_54, cap0_58, cap0_59, cap0_64, cap0_65, cap0_71
+local r17
+local cap0_47 = 0
+local cap0_51 = false
+local cap0_54 = 0
+local cap0_58 = 0
+local cap0_59 = 0
+local cap0_64 = 0
+local cap0_65 = 0
+local cap0_71 = true
 local RunService = game:GetService("RunService")
 local r2 = game:GetService("UserInputService")
 local r3 = game:GetService("Players")
