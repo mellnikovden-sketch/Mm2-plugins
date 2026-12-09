@@ -1,0 +1,9 @@
+variant | file | status
+nogetinfo | dsg | run status: aborted: endless loop in the script's own code (no environment access)
+getinfo | dsg | run status: aborted: endless loop in the script's own code (no environment access)
+getinfo_num | dsg | run status: aborted: endless loop in the script's own code (no environment access)
+nogetinfo | stg | run status: aborted: endless loop in the script's own code (no environment access)
+getinfo | stg | run status: aborted: endless loop in the script's own code (no environment access)
+getinfo_num | stg | run status: aborted: endless loop in the script's own code (no environment access)
+dsg: best variant = getinfo
+stg: best variant = getinfo

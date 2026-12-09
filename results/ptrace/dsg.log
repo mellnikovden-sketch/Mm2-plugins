@@ -1,0 +1,4 @@
+[*] obfuscator: Luraph v15 (detected, 1.00)
+[*] tracing /home/runner/work/Mm2-plugins/Mm2-plugins/work/luraph-v15.2-deobf-main/luraph-v15.2-deobf-main/run_ptrace_dsg/dsg.lua (run 1)...
+[*] run status: aborted: endless loop in the script's own code (no environment access)
+[+] result: /home/runner/work/Mm2-plugins/Mm2-plugins/work/luraph-v15.2-deobf-main/luraph-v15.2-deobf-main/run_ptrace_dsg/output/dsg.lua

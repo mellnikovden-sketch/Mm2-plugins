@@ -1,43 +1,73 @@
 /home/runner/work/Mm2-plugins/Mm2-plugins/results:
-total 896
-drwxr-xr-x 6 runner runner   4096 Dec  8 18:41 .
-drwxr-xr-x 6 runner runner   4096 Dec  8 18:41 ..
-drwxr-xr-x 2 runner runner   4096 Dec  8 18:41 dsg-devirt
-drwxr-xr-x 2 runner runner   4096 Dec  8 18:41 dsg-trace
--rw-r--r-- 1 runner runner     27 Dec  8 18:44 dsg.detect.txt
--rw-r--r-- 1 runner runner 398980 Dec  8 18:44 dsg.devirt.log
--rw-r--r-- 1 runner runner    435 Dec  8 18:44 dsg.trace.log
--rw-r--r-- 1 runner runner      0 Dec  8 18:44 files.txt
-drwxr-xr-x 2 runner runner   4096 Dec  8 18:44 stg-devirt
-drwxr-xr-x 2 runner runner   4096 Dec  8 18:44 stg-trace
--rw-r--r-- 1 runner runner     27 Dec  8 18:44 stg.detect.txt
--rw-r--r-- 1 runner runner 472461 Dec  8 18:44 stg.devirt.log
--rw-r--r-- 1 runner runner    435 Dec  8 18:44 stg.trace.log
+total 36
+drwxr-xr-x 7 runner runner 4096 Dec  9 10:10 .
+drwxr-xr-x 6 runner runner 4096 Dec  9 10:07 ..
+-rw-r--r-- 1 runner runner    0 Dec  9 10:10 files.txt
+drwxr-xr-x 2 runner runner 4096 Dec  9 10:10 full
+drwxr-xr-x 2 runner runner 4096 Dec  9 10:10 getinfo
+drwxr-xr-x 2 runner runner 4096 Dec  9 10:10 getinfo_num
+drwxr-xr-x 2 runner runner 4096 Dec  9 10:10 nogetinfo
+-rw-r--r-- 1 runner runner   26 Dec  9 10:07 patches.txt
+drwxr-xr-x 2 runner runner 4096 Dec  9 10:10 ptrace
+-rw-r--r-- 1 runner runner  686 Dec  9 10:10 summary.txt
 
-/home/runner/work/Mm2-plugins/Mm2-plugins/results/dsg-devirt:
-total 1720
-drwxr-xr-x 2 runner runner    4096 Dec  8 18:41 .
-drwxr-xr-x 6 runner runner    4096 Dec  8 18:41 ..
--rw-r--r-- 1 runner runner     527 Dec  8 18:44 dsg.deobf.luau
--rw-r--r-- 1 runner runner 1745555 Dec  8 18:44 dsg.protos.json
+/home/runner/work/Mm2-plugins/Mm2-plugins/results/full:
+total 6352
+drwxr-xr-x 2 runner runner    4096 Dec  9 10:10 .
+drwxr-xr-x 7 runner runner    4096 Dec  9 10:10 ..
+-rw-r--r-- 1 runner runner     527 Dec  9 10:10 dsg.deobf.luau
+-rw-r--r-- 1 runner runner  399096 Dec  9 10:10 dsg.log
+-rw-r--r-- 1 runner runner 1745555 Dec  9 10:10 dsg.protos.json
+-rw-r--r-- 1 runner runner    3782 Dec  9 10:10 dsg.short.log
+-rw-r--r-- 1 runner runner     527 Dec  9 10:10 stg.deobf.luau
+-rw-r--r-- 1 runner runner  472577 Dec  9 10:10 stg.log
+-rw-r--r-- 1 runner runner 3852384 Dec  9 10:10 stg.protos.json
+-rw-r--r-- 1 runner runner    3782 Dec  9 10:10 stg.short.log
 
-/home/runner/work/Mm2-plugins/Mm2-plugins/results/dsg-trace:
-total 16
-drwxr-xr-x 2 runner runner 4096 Dec  8 18:41 .
-drwxr-xr-x 6 runner runner 4096 Dec  8 18:41 ..
--rw-r--r-- 1 runner runner  527 Dec  8 18:44 dsg.deobf.luau
--rw-r--r-- 1 runner runner 3565 Dec  8 18:44 dsg.strings.txt
+/home/runner/work/Mm2-plugins/Mm2-plugins/results/getinfo:
+total 32
+drwxr-xr-x 2 runner runner 4096 Dec  9 10:10 .
+drwxr-xr-x 7 runner runner 4096 Dec  9 10:10 ..
+-rw-r--r-- 1 runner runner  527 Dec  9 10:10 dsg.deobf.luau
+-rw-r--r-- 1 runner runner  560 Dec  9 10:10 dsg.log
+-rw-r--r-- 1 runner runner 3565 Dec  9 10:10 dsg.strings.txt
+-rw-r--r-- 1 runner runner  527 Dec  9 10:10 stg.deobf.luau
+-rw-r--r-- 1 runner runner  560 Dec  9 10:10 stg.log
+-rw-r--r-- 1 runner runner 3565 Dec  9 10:10 stg.strings.txt
 
-/home/runner/work/Mm2-plugins/Mm2-plugins/results/stg-devirt:
-total 3776
-drwxr-xr-x 2 runner runner    4096 Dec  8 18:44 .
-drwxr-xr-x 6 runner runner    4096 Dec  8 18:41 ..
--rw-r--r-- 1 runner runner     527 Dec  8 18:44 stg.deobf.luau
--rw-r--r-- 1 runner runner 3852382 Dec  8 18:44 stg.protos.json
+/home/runner/work/Mm2-plugins/Mm2-plugins/results/getinfo_num:
+total 32
+drwxr-xr-x 2 runner runner 4096 Dec  9 10:10 .
+drwxr-xr-x 7 runner runner 4096 Dec  9 10:10 ..
+-rw-r--r-- 1 runner runner  527 Dec  9 10:10 dsg.deobf.luau
+-rw-r--r-- 1 runner runner  572 Dec  9 10:10 dsg.log
+-rw-r--r-- 1 runner runner 3565 Dec  9 10:10 dsg.strings.txt
+-rw-r--r-- 1 runner runner  527 Dec  9 10:10 stg.deobf.luau
+-rw-r--r-- 1 runner runner  572 Dec  9 10:10 stg.log
+-rw-r--r-- 1 runner runner 3565 Dec  9 10:10 stg.strings.txt
 
-/home/runner/work/Mm2-plugins/Mm2-plugins/results/stg-trace:
-total 16
-drwxr-xr-x 2 runner runner 4096 Dec  8 18:44 .
-drwxr-xr-x 6 runner runner 4096 Dec  8 18:41 ..
--rw-r--r-- 1 runner runner  527 Dec  8 18:44 stg.deobf.luau
--rw-r--r-- 1 runner runner 3565 Dec  8 18:44 stg.strings.txt
+/home/runner/work/Mm2-plugins/Mm2-plugins/results/nogetinfo:
+total 32
+drwxr-xr-x 2 runner runner 4096 Dec  9 10:10 .
+drwxr-xr-x 7 runner runner 4096 Dec  9 10:10 ..
+-rw-r--r-- 1 runner runner  527 Dec  9 10:10 dsg.deobf.luau
+-rw-r--r-- 1 runner runner  566 Dec  9 10:10 dsg.log
+-rw-r--r-- 1 runner runner 3565 Dec  9 10:10 dsg.strings.txt
+-rw-r--r-- 1 runner runner  527 Dec  9 10:10 stg.deobf.luau
+-rw-r--r-- 1 runner runner  566 Dec  9 10:10 stg.log
+-rw-r--r-- 1 runner runner 3565 Dec  9 10:10 stg.strings.txt
+
+/home/runner/work/Mm2-plugins/Mm2-plugins/results/ptrace:
+total 40
+drwxr-xr-x 2 runner runner 4096 Dec  9 10:10 .
+drwxr-xr-x 7 runner runner 4096 Dec  9 10:10 ..
+-rw-r--r-- 1 runner runner  409 Dec  9 10:10 dsg.log
+-rw-r--r-- 1 runner runner    0 Dec  9 10:10 dsg.raw_grep.txt
+-rw-r--r-- 1 runner runner  538 Dec  9 10:10 dsg.raw_head.txt
+-rw-r--r-- 1 runner runner  121 Dec  9 10:10 dsg.raw_lines.txt
+-rw-r--r-- 1 runner runner  538 Dec  9 10:10 dsg.raw_tail.txt
+-rw-r--r-- 1 runner runner  409 Dec  9 10:10 stg.log
+-rw-r--r-- 1 runner runner    0 Dec  9 10:10 stg.raw_grep.txt
+-rw-r--r-- 1 runner runner  539 Dec  9 10:10 stg.raw_head.txt
+-rw-r--r-- 1 runner runner  121 Dec  9 10:10 stg.raw_lines.txt
+-rw-r--r-- 1 runner runner  539 Dec  9 10:10 stg.raw_tail.txt
