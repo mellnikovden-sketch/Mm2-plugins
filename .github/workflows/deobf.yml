@@ -7,6 +7,8 @@ on:
       - '.github/workflows/deobf.yml'
       - 'stg.lua'
       - 'dsg.lua'
+      - '*.luau'
+      - '*.py'
 
 permissions:
   contents: write
@@ -14,7 +16,7 @@ permissions:
 jobs:
   deobf:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -22,8 +24,26 @@ jobs:
         run: |
           mkdir -p work
           unzip -q luraph-v15.2-deobf-main.zip -d work
-          ROOT="$(dirname "$(find work -name setup.sh | head -n1)")"
-          echo "ROOT=$GITHUB_WORKSPACE/$ROOT" >> "$GITHUB_ENV"
+          ROOT="$GITHUB_WORKSPACE/$(dirname "$(find work -name setup.sh | head -n1)")"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Apply patches from repo root (*.luau / *.py with the same name)
+        run: |
+          rm -rf results
+          mkdir -p results
+          : > results/patches.txt
+          for f in *.luau *.py; do
+            [ -f "$f" ] || continue
+            mapfile -t hits < <(find "$ROOT/deobf" -name "$f" -type f)
+            if [ -f "$ROOT/deobf/$f" ]; then hits=("$ROOT/deobf/$f"); fi
+            if [ "${#hits[@]}" -eq 1 ]; then
+              cp "$f" "${hits[0]}"
+              echo "patched ${hits[0]#$ROOT/}" >> results/patches.txt
+            else
+              echo "skipped $f (${#hits[@]} matches)" >> results/patches.txt
+            fi
+          done
+          cat results/patches.txt
 
       - name: Build Luau
         run: |
@@ -31,21 +51,60 @@ jobs:
           sudo apt-get install -y pypy3 || true
           cd "$ROOT" && bash setup.sh
 
-      - name: Run deobfuscator
+      - name: Experiments (trace runs with environment variants)
         run: |
           R="$GITHUB_WORKSPACE/results"
-          mkdir -p "$R"
+          S="$R/summary.txt"
+          echo "variant | file | status" > "$S"
+          run_trace () {  # name file extra-args...
+            local v="$1" f="$2"; shift 2
+            local d="$ROOT/run_${v}_${f}"
+            mkdir -p "$d" "$R/$v"
+            cp "$GITHUB_WORKSPACE/$f.lua" "$d/"
+            (cd "$ROOT" && timeout 900 python3 deobf/deob.py "$d/$f.lua" --no-devirt --debug --strings \
+                --timeout 600 --budget 60 "$@") > "$R/$v/$f.log" 2>&1 || true
+            cp -r "$d/output/." "$R/$v/" 2>/dev/null || true
+            echo "$v | $f | $(grep -o 'run status: .*' "$R/$v/$f.log" | tail -n1)" >> "$S"
+          }
           for f in dsg stg; do
-            if [ ! -f "$f.lua" ]; then echo "no $f.lua in repo root" > "$R/$f.missing.txt"; continue; fi
-            mkdir -p "$ROOT/t_$f" "$ROOT/d_$f"
-            cp "$f.lua" "$ROOT/t_$f/"
-            cp "$f.lua" "$ROOT/d_$f/"
-            (cd "$ROOT" && python3 deobf/deob.py "t_$f/$f.lua" --detect) > "$R/$f.detect.txt" 2>&1 || true
-            (cd "$ROOT" && timeout 1500 python3 deobf/deob.py "t_$f/$f.lua" --no-devirt --debug --strings --timeout 900 --budget 120) > "$R/$f.trace.log" 2>&1 || true
-            (cd "$ROOT" && timeout 2700 python3 deobf/deob.py "d_$f/$f.lua" --debug --timeout 1800 --budget 120) > "$R/$f.devirt.log" 2>&1 || true
-            mkdir -p "$R/$f-trace" "$R/$f-devirt"
-            cp -r "$ROOT/t_$f/output/." "$R/$f-trace/" 2>/dev/null || true
-            cp -r "$ROOT/d_$f/output/." "$R/$f-devirt/" 2>/dev/null || true
+            [ -f "$f.lua" ] || continue
+            run_trace nogetinfo   "$f" --cfg no_getinfo=true
+            run_trace getinfo     "$f"
+            run_trace getinfo_num "$f" --cfg getinfo_vararg_num=true
+            # proxy-level trace of the default variant: last lines before the stop
+            d="$ROOT/run_ptrace_$f"; mkdir -p "$d" "$R/ptrace"; cp "$f.lua" "$d/"
+            (cd "$ROOT" && timeout 900 python3 deobf/deob.py "$d/$f.lua" --no-devirt --timeout 600 --budget 60 \
+                --cfg ptrace=true --raw "$d/raw.txt") > "$R/ptrace/$f.log" 2>&1 || true
+            if [ -f "$d/raw.txt" ]; then
+              wc -l "$d/raw.txt" > "$R/ptrace/$f.raw_lines.txt"
+              grep -a -n "getinfo\|debug.info\|tamper\|error" "$d/raw.txt" | head -n 300 > "$R/ptrace/$f.raw_grep.txt" || true
+              head -n 400 "$d/raw.txt" > "$R/ptrace/$f.raw_head.txt"
+              tail -n 600 "$d/raw.txt" > "$R/ptrace/$f.raw_tail.txt"
+            fi
+          done
+          cat "$S"
+
+      - name: Full run (devirtualizer) with the best variant
+        run: |
+          R="$GITHUB_WORKSPACE/results"
+          for f in dsg stg; do
+            [ -f "$f.lua" ] || continue
+            best=""
+            for v in getinfo getinfo_num nogetinfo; do
+              st="$(grep -o 'run status: .*' "$R/$v/$f.log" 2>/dev/null | tail -n1)"
+              if [ -n "$st" ] && ! echo "$st" | grep -q 'aborted'; then best="$v"; break; fi
+            done
+            [ -n "$best" ] || best="getinfo"
+            args=()
+            [ "$best" = "nogetinfo" ] && args=(--cfg no_getinfo=true)
+            [ "$best" = "getinfo_num" ] && args=(--cfg getinfo_vararg_num=true)
+            echo "$f: best variant = $best" >> "$R/summary.txt"
+            d="$ROOT/run_full_$f"; mkdir -p "$d" "$R/full"; cp "$f.lua" "$d/"
+            (cd "$ROOT" && timeout 3600 python3 deobf/deob.py "$d/$f.lua" --debug --timeout 1800 --budget 120 "${args[@]}") \
+                > "$R/full/$f.log" 2>&1 || true
+            cp -r "$d/output/." "$R/full/" 2>/dev/null || true
+            # the devirt log can contain a huge AST dump: keep a short version too
+            cut -c1-3000 "$R/full/$f.log" | tail -n 80 > "$R/full/$f.short.log"
           done
           ls -laR "$R" > "$R/files.txt"
 
@@ -54,8 +113,7 @@ jobs:
         run: |
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
-          git add results || true
+          git add -A results || true
           git commit -m "deobf results" || exit 0
           git pull --rebase
           git push
-          
