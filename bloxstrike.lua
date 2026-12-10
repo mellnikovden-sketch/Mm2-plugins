@@ -19,11 +19,17 @@ local state = {
     camera = nil,
     redirectAt = 0,
     installed = false,
-    diag = { tgt = 0, red = 0, snd = 0, spr = 0, ray = 0, sel = 0, en = 0, models = 0 },
+    diag = { tgt = 0, red = 0, snd = 0, spr = 0, ray = 0, sel = 0, en = 0, models = 0, cre = 0, err = 0, rem = 0 },
     inst = "none",
+    lastErr = "",
 }
 
 local hook = hookfunction or replaceclosure
+local oldnamecall = nil
+pcall(function()
+    local mt = getrawmetatable(game)
+    if mt then oldnamecall = mt.__namecall end
+end)
 
 local function cam() return Workspace.CurrentCamera end
 
@@ -234,19 +240,22 @@ local function findShiftedOrigin(origin, target, camera, point)
     return nil
 end
 
-local function findBulletClass()
+local function findBulletClasses()
+    local list, seen = {}, {}
     local ok, objects = pcall(function() return getgc(true) end)
-    if not ok or type(objects) ~= "table" then return nil end
+    if not ok or type(objects) ~= "table" then return list end
     for _, item in ipairs(objects) do
-        if type(item) == "table"
+        if type(item) == "table" and not seen[item]
             and type(rawget(item, "create")) == "function"
             and type(rawget(item, "getTrueSpread")) == "function"
             and type(rawget(item, "getSpreadForConfig")) == "function"
         then
-            return item
+            seen[item] = true
+            list[#list + 1] = item
+            if #list >= 6 then break end
         end
     end
-    return nil
+    return list
 end
 
 local function lookupNetworkSend()
@@ -260,24 +269,19 @@ local function lookupNetworkSend()
     return packet and type(packet.Send) == "function" and packet.Send or nil
 end
 
-local function install(bullet, sendFunction)
-    if type(hook) ~= "function" then return false, "executor без hookfunction" end
-    local previousCreate, previousSend, previousRay
-
-    local okS, resS = pcall(function()
-        return hook(sendFunction, function(...)
-            restoreCamera()
-            state.diag.snd = state.diag.snd + 1
-            local pack = table.pack(previousSend(...))
-            return table.unpack(pack, 1, pack.n)
-        end)
-    end)
-    if not okS or type(resS) ~= "function" then return false, "не удалось перехватить Send" end
-    previousSend = resS
-
+local function installBullet(bullet)
+    if type(hook) ~= "function" then return false end
+    local previousCreate, previousRay
     local okC, resC = pcall(function()
         return hook(bullet.create, function(...)
-            if CONFIG.enabled then pcall(redirectCamera) end
+            state.diag.cre = state.diag.cre + 1
+            if CONFIG.enabled then
+                local rok, rerr = pcall(redirectCamera)
+                if not rok then
+                    state.diag.err = state.diag.err + 1
+                    state.lastErr = tostring(rerr)
+                end
+            end
             local pack = table.pack(pcall(previousCreate, ...))
             if not pack[1] then
                 restoreCamera()
@@ -286,9 +290,8 @@ local function install(bullet, sendFunction)
             return table.unpack(pack, 2, pack.n)
         end)
     end)
-    if not okC or type(resC) ~= "function" then return false, "не удалось перехватить create" end
+    if not okC or type(resC) ~= "function" then return false end
     previousCreate = resC
-
     for _, name in ipairs({ "getTrueSpread", "getSpreadForConfig", "getMovementSpreadForConfig", "getBaseSpreadForConfig", "getBaseSpread" }) do
         local fn = rawget(bullet, name)
         if type(fn) == "function" then
@@ -306,7 +309,6 @@ local function install(bullet, sendFunction)
             if okH and type(origH) == "function" then previous = origH end
         end
     end
-
     if type(rawget(bullet, "_performRaycast")) == "function" then
         local okR, resR = pcall(function()
             return hook(bullet._performRaycast, function(...)
@@ -333,6 +335,29 @@ local function install(bullet, sendFunction)
         end)
         if okR and type(resR) == "function" then previousRay = resR end
     end
+    return true
+end
+
+local function install(bullets, sendFunction)
+    if type(hook) ~= "function" then return false, "executor без hookfunction" end
+    local previousSend
+
+    local okS, resS = pcall(function()
+        return hook(sendFunction, function(...)
+            restoreCamera()
+            state.diag.snd = state.diag.snd + 1
+            local pack = table.pack(previousSend(...))
+            return table.unpack(pack, 1, pack.n)
+        end)
+    end)
+    if not okS or type(resS) ~= "function" then return false, "не удалось перехватить Send" end
+    previousSend = resS
+
+    local hookedBullets = 0
+    for _, bullet in ipairs(bullets) do
+        if installBullet(bullet) then hookedBullets = hookedBullets + 1 end
+    end
+    if hookedBullets == 0 then return false, "не удалось перехватить create" end
 
     state.installed = true
     state.inst = "bullet+send"
@@ -354,21 +379,39 @@ task.spawn(function()
             rb, rr, rs, rp, ry, rsel = d.tgt, d.red, d.snd, d.spr, d.ray, d.sel
             if dsel == 0 and n > 0 then return end
             n = n + 1
-            warn("[BloxStrike SA] diag: inst=" .. state.inst
+            local dcre, derr, drem = d.cre - (state._rc or 0), d.err - (state._re or 0), d.rem - (state._rr2 or 0)
+            state._rc, state._re, state._rr2 = d.cre, d.err, d.rem
+            local line = "[BloxStrike SA] diag: inst=" .. state.inst
                 .. " | sel+" .. dsel .. " models=" .. d.models .. " enemies=" .. d.en
-                .. " | tgt+" .. dtgt .. " red+" .. dred .. " spr+" .. dspr .. " snd+" .. dsnd .. " ray+" .. dray)
+                .. " | tgt+" .. dtgt .. " red+" .. dred .. " spr+" .. dspr .. " snd+" .. dsnd .. " ray+" .. dray
+                .. " | cre+" .. dcre .. " rem+" .. drem .. " err+" .. derr
+            if derr > 0 and state.lastErr ~= "" then line = line .. " lastErr=" .. string.sub(state.lastErr, 1, 60) end
+            warn(line)
         end)
     end
 end)
 
 task.spawn(function()
+    pcall(function()
+        if type(hookmetamethod) ~= "function" then return end
+        local rem = ReplicatedStorage:FindFirstChild("NetworkRemotes")
+        rem = rem and rem:FindFirstChild("Inventory")
+        rem = rem and rem:FindFirstChild("ShootWeapon")
+        if not rem or type(oldnamecall) ~= "function" then return end
+        hookmetamethod(game, "__namecall", function(self, ...)
+            if self == rem then
+                state.diag.rem = state.diag.rem + 1
+            end
+            return oldnamecall(self, ...)
+        end)
+    end)
     local warned = false
     for _ = 1, 600 do
         if state.installed then return end
-        local okB, bullet = pcall(findBulletClass)
+        local okB, bullets = pcall(findBulletClasses)
         local okS, send = pcall(lookupNetworkSend)
-        if okB and bullet and okS and send then
-            local installed, why = install(bullet, send)
+        if okB and bullets and #bullets > 0 and okS and send then
+            local installed, why = install(bullets, send)
             if installed then
                 warn("[BloxStrike SA] silent aim v3 hooked (create/raycast/spread/send) | FOV " .. CONFIG.fov .. " px")
                 return
@@ -395,6 +438,20 @@ pcall(function()
     local corner = Instance.new("UICorner")
     corner.CornerRadius = UDim.new(0, 10)
     corner.Parent = btn
+    local circle = Instance.new("Frame")
+    circle.Name = "SAFovCircle"
+    circle.AnchorPoint = Vector2.new(0.5, 0.5)
+    circle.Position = UDim2.new(0.5, 0, 0.5, 0)
+    circle.Size = UDim2.new(0, CONFIG.fov * 2, 0, CONFIG.fov * 2)
+    circle.BackgroundTransparency = 1
+    local ccorner = Instance.new("UICorner")
+    ccorner.CornerRadius = UDim.new(1, 0)
+    ccorner.Parent = circle
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(255, 255, 255)
+    stroke.Thickness = 1.5
+    stroke.Parent = circle
+    circle.Parent = gui
     local parentOk = pcall(function()
         local h = gethui and gethui() or game:GetService("CoreGui")
         gui.Parent = h
@@ -404,6 +461,7 @@ pcall(function()
     local function refresh()
         btn.Text = CONFIG.enabled and "SA: ON" or "SA: OFF"
         btn.TextColor3 = CONFIG.enabled and Color3.fromRGB(120, 255, 160) or Color3.fromRGB(255, 120, 120)
+        circle.Visible = CONFIG.enabled
     end
     refresh()
     local UIS = game:GetService("UserInputService")
