@@ -19,7 +19,7 @@ local state = {
     camera = nil,
     redirectAt = 0,
     installed = false,
-    diag = { tgt = 0, red = 0, snd = 0, spr = 0, ray = 0, sel = 0, en = 0, models = 0, cre = 0, err = 0, rem = 0 },
+    diag = { tgt = 0, red = 0, snd = 0, spr = 0, ray = 0, sel = 0, en = 0, models = 0, cre = 0, err = 0, ctl = 0 },
     inst = "none",
     lastErr = "",
 }
@@ -359,6 +359,70 @@ local function install(bullets, sendFunction)
     return true
 end
 
+local function lookupController()
+    local folder = ReplicatedStorage:FindFirstChild("Controllers")
+    local mod = folder and folder:FindFirstChild("InventoryController")
+    if not mod then return nil, nil end
+    local okI, isMod = pcall(function() return mod:IsA("ModuleScript") end)
+    if not (okI and isMod) then return nil, nil end
+    local okR, tbl = pcall(function() return require(mod) end)
+    if not okR or type(tbl) ~= "table" then return nil, nil end
+    local okF, fn = pcall(function() return tbl.ShootWeapon end)
+    if not okF or type(fn) ~= "function" then return nil, nil end
+    return tbl, fn
+end
+
+local function rewritePacket(data, aim)
+    local camera = cam()
+    local camPos = camera and camera.CFrame.Position or nil
+    local fixed = 0
+    local function fix(entry)
+        if type(entry) ~= "table" then return end
+        local okD, dir = pcall(function() return rawget(entry, "Direction") end)
+        if not (okD and typeof(dir) == "Vector3") then return end
+        local okO, origin = pcall(function() return rawget(entry, "Origin") end)
+        if not (okO and typeof(origin) == "Vector3") then origin = camPos end
+        if not origin then return end
+        local delta = aim - origin
+        if delta.Magnitude < 0.001 then return end
+        local unit = delta.Unit
+        local okS = pcall(function() entry.Direction = unit end)
+        if not okS then pcall(function() rawset(entry, "Direction", unit) end) end
+        fixed = fixed + 1
+    end
+    fix(data)
+    local okB, bullets = pcall(function() return rawget(data, "Bullets") end)
+    if okB and type(bullets) == "table" then
+        for _, entry in ipairs(bullets) do fix(entry) end
+    end
+    return fixed
+end
+
+local function installController(fn)
+    if type(hook) ~= "function" then return false end
+    local previous
+    local okH, resH = pcall(function()
+        return hook(fn, function(self, data, ...)
+            if CONFIG.enabled and type(data) == "table" then
+                local target = state.target
+                if target and target.Parent then
+                    local okAim, aim = pcall(predictedPoint, target)
+                    if okAim and typeof(aim) == "Vector3" then
+                        local fixed = rewritePacket(data, aim)
+                        if fixed > 0 then state.diag.ctl = state.diag.ctl + 1 end
+                    end
+                end
+            end
+            local pack = table.pack(pcall(previous, self, data, ...))
+            if not pack[1] then error(pack[2], 0) end
+            return table.unpack(pack, 2, pack.n)
+        end)
+    end)
+    if not okH or type(resH) ~= "function" then return false end
+    previous = resH
+    return true
+end
+
 task.spawn(function()
     local d = state.diag
     local rb, rr, rs, rp, ry, rsel = 0, 0, 0, 0, 0, 0
@@ -367,19 +431,20 @@ task.spawn(function()
         task.wait(4)
         pcall(function()
             if not CONFIG.enabled then return end
-            if n >= 8 then return end
+            if n >= 30 then return end
             local dtgt, dred = d.tgt - rb, d.red - rr
             local dsnd, dspr = d.snd - rs, d.spr - rp
             local dray, dsel = d.ray - ry, d.sel - rsel
             rb, rr, rs, rp, ry, rsel = d.tgt, d.red, d.snd, d.spr, d.ray, d.sel
-            if dsel == 0 and n > 0 then return end
             n = n + 1
             local dcre, derr = d.cre - (state._rc or 0), d.err - (state._re or 0)
             state._rc, state._re = d.cre, d.err
+            local dctl = d.ctl - (state._rt or 0)
+            state._rt = d.ctl
             local line = "[BloxStrike SA] diag: inst=" .. state.inst
                 .. " | sel+" .. dsel .. " models=" .. d.models .. " enemies=" .. d.en
                 .. " | tgt+" .. dtgt .. " red+" .. dred .. " spr+" .. dspr .. " snd+" .. dsnd .. " ray+" .. dray
-                .. " | cre+" .. dcre .. " err+" .. derr
+                .. " | cre+" .. dcre .. " ctl+" .. dctl .. " err+" .. derr
             if derr > 0 and state.lastErr ~= "" then line = line .. " lastErr=" .. string.sub(state.lastErr, 1, 60) end
             warn(line)
         end)
@@ -387,22 +452,54 @@ task.spawn(function()
 end)
 
 task.spawn(function()
+    while true do
+        task.wait(0.5)
+        pcall(function()
+            local p = state.panel
+            if not p then return end
+            local d = state.diag
+            local tname = "-"
+            if state.target then tname = tostring(state.target.Name) end
+            local line = "inst=" .. state.inst .. (CONFIG.enabled and " | ON" or " | OFF")
+                .. "\nmodels=" .. d.models .. " en=" .. d.en .. " tgt=" .. tname
+                .. "\ntgt+" .. d.tgt .. " red+" .. d.red .. " spr+" .. d.spr .. " snd+" .. d.snd
+                .. "\ncre+" .. d.cre .. " ctl+" .. d.ctl .. " err+" .. d.err
+            if state.lastErr ~= "" then line = line .. "\n" .. string.sub(state.lastErr, 1, 40) end
+            p.Text = line
+        end)
+    end
+end)
+
+task.spawn(function()
     local warned = false
     for _ = 1, 600 do
-        if state.installed then return end
-        local okB, bullets = pcall(findBulletClasses)
-        local okS, send = pcall(lookupNetworkSend)
-        if okB and bullets and #bullets > 0 and okS and send then
-            local installed, why = install(bullets, send)
-            if installed then
-                warn("[BloxStrike SA] silent aim v3 hooked (create/raycast/spread/send) | FOV " .. CONFIG.fov .. " px")
-                return
+        if state.installed and state.ctlInstalled then return end
+        if not state.installed then
+            local okB, bullets = pcall(findBulletClasses)
+            local okS, send = pcall(lookupNetworkSend)
+            if okB and bullets and #bullets > 0 and okS and send then
+                local installed, why = install(bullets, send)
+                if installed then
+                    warn("[BloxStrike SA] silent aim hooked (create/raycast/spread/send) | FOV " .. CONFIG.fov .. " px")
+                elseif not warned then
+                    warned = true
+                    warn("[BloxStrike SA] install: " .. tostring(why))
+                end
             end
-            if not warned then warned = true; warn("[BloxStrike SA] install: " .. tostring(why)) end
+        end
+        if not state.ctlInstalled then
+            local okT, tbl, fn = pcall(lookupController)
+            if okT and fn and installController(fn) then
+                state.ctlInstalled = true
+                state.inst = state.inst == "none" and "ctl" or state.inst .. "+ctl"
+                warn("[BloxStrike SA] controller hook: ShootWeapon direction rewrite ON")
+            end
         end
         task.wait(1)
     end
-    if not warned then warn("[BloxStrike SA] не найдены bullet.create или Remotes.Inventory.ShootWeapon.Send") end
+    if not state.installed and not state.ctlInstalled and not warned then
+        warn("[BloxStrike SA] не найдены bullet.create, Remotes.Send или InventoryController")
+    end
 end)
 
 pcall(function()
@@ -434,6 +531,20 @@ pcall(function()
     stroke.Thickness = 1.5
     stroke.Parent = circle
     circle.Parent = gui
+    local panel = Instance.new("TextLabel")
+    panel.Name = "SADiag"
+    panel.Size = UDim2.new(0, 330, 0, 110)
+    panel.Position = UDim2.new(0, 6, 0.30, 0)
+    panel.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    panel.BackgroundTransparency = 0.45
+    panel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    panel.TextSize = 13
+    panel.Font = Enum.Font.Code
+    panel.TextXAlignment = Enum.TextXAlignment.Left
+    panel.TextYAlignment = Enum.TextYAlignment.Top
+    panel.Text = "SA: zagruzka..."
+    panel.Parent = gui
+    state.panel = panel
     local parentOk = pcall(function()
         local h = gethui and gethui() or game:GetService("CoreGui")
         gui.Parent = h
