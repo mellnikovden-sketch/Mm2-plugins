@@ -25,11 +25,6 @@ local state = {
 }
 
 local hook = hookfunction or replaceclosure
-local oldnamecall = nil
-pcall(function()
-    local mt = getrawmetatable(game)
-    if mt then oldnamecall = mt.__namecall end
-end)
 
 local function cam() return Workspace.CurrentCamera end
 
@@ -252,7 +247,7 @@ local function findBulletClasses()
         then
             seen[item] = true
             list[#list + 1] = item
-            if #list >= 6 then break end
+            if #list >= 3 then break end
         end
     end
     return list
@@ -379,12 +374,12 @@ task.spawn(function()
             rb, rr, rs, rp, ry, rsel = d.tgt, d.red, d.snd, d.spr, d.ray, d.sel
             if dsel == 0 and n > 0 then return end
             n = n + 1
-            local dcre, derr, drem = d.cre - (state._rc or 0), d.err - (state._re or 0), d.rem - (state._rr2 or 0)
-            state._rc, state._re, state._rr2 = d.cre, d.err, d.rem
+            local dcre, derr = d.cre - (state._rc or 0), d.err - (state._re or 0)
+            state._rc, state._re = d.cre, d.err
             local line = "[BloxStrike SA] diag: inst=" .. state.inst
                 .. " | sel+" .. dsel .. " models=" .. d.models .. " enemies=" .. d.en
                 .. " | tgt+" .. dtgt .. " red+" .. dred .. " spr+" .. dspr .. " snd+" .. dsnd .. " ray+" .. dray
-                .. " | cre+" .. dcre .. " rem+" .. drem .. " err+" .. derr
+                .. " | cre+" .. dcre .. " err+" .. derr
             if derr > 0 and state.lastErr ~= "" then line = line .. " lastErr=" .. string.sub(state.lastErr, 1, 60) end
             warn(line)
         end)
@@ -392,19 +387,6 @@ task.spawn(function()
 end)
 
 task.spawn(function()
-    pcall(function()
-        if type(hookmetamethod) ~= "function" then return end
-        local rem = ReplicatedStorage:FindFirstChild("NetworkRemotes")
-        rem = rem and rem:FindFirstChild("Inventory")
-        rem = rem and rem:FindFirstChild("ShootWeapon")
-        if not rem or type(oldnamecall) ~= "function" then return end
-        hookmetamethod(game, "__namecall", function(self, ...)
-            if self == rem then
-                state.diag.rem = state.diag.rem + 1
-            end
-            return oldnamecall(self, ...)
-        end)
-    end)
     local warned = false
     for _ = 1, 600 do
         if state.installed then return end
