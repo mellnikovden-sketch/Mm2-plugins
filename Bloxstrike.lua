@@ -1718,15 +1718,33 @@ local function clearScopeWait()
 end
 
  
+-- Auto Shoot: ручные ограничения темпа и точности (меняются слайдерами в Combat > Silent)
+state.autoCfg = {
+    minInterval = 0.35,   -- минимум секунд между выстрелами (сверху к FireRate оружия; на Rapid не влияет)
+    acquireDelay = 0.15,  -- сколько секунд цель должна быть захвачена непрерывно, прежде чем стрелять
+    maxOwnSpeed = 8,      -- не стрелять, если сам бежишь быстрее (стад/с по земле); 0 = выкл. По логам стоя спред 0-3°, на бегу 10-34°
+}
 local nextAutoAttempt = 0
 local lastAutoWarning = 0
 RunService.Heartbeat:Connect(function()
     if not extras.autoShoot or not config.enabled or not state.ready or not state.target or not state.target.Parent then
+        state.autoLockTarget = nil
         clearScopeWait();scopeGuard.Status=scopeGuard.RequireAim and "waiting for Auto Shoot and target" or "off";return
     end
     local controller = state.rapid and state.rapid.controller
     if not controller then clearScopeWait();scopeGuard.Status=scopeGuard.RequireAim and "waiting for weapon" or "off";return end
     local now = os.clock()
+    local autoCfg = state.autoCfg
+    if state.autoLockTarget ~= state.target then state.autoLockTarget, state.autoLockAt = state.target, now end
+    if now - state.autoLockAt < autoCfg.acquireDelay then return end
+    if autoCfg.maxOwnSpeed > 0 then
+        local char = localPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if root then
+            local v = root.AssemblyLinearVelocity
+            if Vector3.new(v.X, 0, v.Z).Magnitude > autoCfg.maxOwnSpeed then return end
+        end
+    end
     if now < nextAutoAttempt then return end
     local ok, weapon = pcall(controller.peekCurrentEquippedForMovement)
     if not ok or type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed
@@ -1761,7 +1779,7 @@ RunService.Heartbeat:Connect(function()
     local primary = type(modes) == "table" and modes.Primary
     local delay = tonumber(type(primary) == "table" and primary.FireRate)
         or tonumber(type(properties) == "table" and properties.FireRate) or 0.12
-    if state.rapid.enabled then delay = 1 / state.rapid.shotsPerSecond end
+    if state.rapid.enabled then delay = 1 / state.rapid.shotsPerSecond else delay = math.max(delay, autoCfg.minInterval) end
     nextAutoAttempt = now + math.clamp(delay, 1 / 19, 2)
     local fired, err = pcall(weapon.shoot, weapon, "Primary")
     if not fired and now - lastAutoWarning > 3 then
@@ -3675,6 +3693,73 @@ function state.saFix(args)
     return changed
 end
 
+-- Компенсация спреда (бывший аддон NoirSpreadFix). Игра строит луч выстрела детерминированно:
+-- ShotBallistics.BuildShotRays(weapon, player, props, seq, shotTime, aim, ...) -> {{Origin, Direction}} = aim, повёрнутый на спред.
+-- Подбираем такой aim, чтобы луч со спредом попал в цель, и кладём его в пакет ShootWeapon (AimDirection).
+state.spreadFix = true
+state.spreadPending = {}
+state.spreadStats = {rays = 0, sent = 0}
+function state.spreadBasis(dir)
+    local up = math.abs(dir.Y) > 0.9999 and Vector3.new(1, 0, 0) or Vector3.new(0, 1, 0)
+    return CFrame.lookAlong(Vector3.new(0, 0, 0), dir, up)
+end
+function state.spreadOnRays(rays, weapon, player, _, seq, _, aim)
+    if not (config.enabled and state.spreadFix) or type(rays) ~= "table" or #rays ~= 1 then return end -- только оружие с одной пулей
+    local addon = environment.NoirSpread
+    if addon and addon.on then return end -- включён отдельный аддон NoirSpreadFix: не считаем дважды
+    if typeof(player) == "Instance" and player ~= localPlayer then return end
+    local target = state.target
+    if typeof(target) ~= "Instance" or not target.Parent or typeof(aim) ~= "Vector3" then return end
+    local ray = rays[1]
+    local okPos, position = pcall(predictedPoint, target)
+    if not okPos or typeof(position) ~= "Vector3" then position = target.Position end
+    local point = position
+    local selected = state.ragePoint
+    if type(selected) == "table" and selected.part == target then
+        local good, p = pcall(function() return target.CFrame:PointToWorldSpace(selected.offset) + (position - target.Position) end)
+        if good and typeof(p) == "Vector3" then point = p end
+    end
+    local to = point - ray.Origin
+    if to.Magnitude < 0.01 or aim.Magnitude < 0.01 then return end
+    local d, a0 = to.Unit, aim.Unit
+    local L = state.spreadBasis(a0):VectorToObjectSpace(ray.Direction) -- смещение спреда в системе координат aim
+    local a = d
+    for _ = 1, 16 do a = (a + (d - state.spreadBasis(a):VectorToWorldSpace(L))).Unit end
+    if a.X ~= a.X or a.Y ~= a.Y or a.Z ~= a.Z then return end
+    local key = tostring(type(weapon) == "table" and weapon.Identifier) .. ":" .. tostring(seq)
+    local now = os.clock()
+    for k, v in pairs(state.spreadPending) do if now - v.at > 3 then state.spreadPending[k] = nil end end
+    state.spreadPending[key] = {aim = a, at = now}
+    state.spreadStats.rays += 1
+    ray.Direction = d -- локальный трассер и предсказание попадания совпадают с тем, что должен посчитать сервер
+end
+function state.installSpread()
+    if state.spreadHooked then return true end
+    if type(hook) ~= "function" then return false end
+    local inst
+    local movement = ReplicatedStorage:FindFirstChild("MovementV2")
+    local direct = movement and movement:FindFirstChild("ShotBallistics")
+    if direct and direct:IsA("ModuleScript") then inst = direct end
+    if not inst then
+        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+            if d.Name == "ShotBallistics" and d:IsA("ModuleScript") then inst = d break end
+        end
+    end
+    local ok, shot = pcall(function() return inst and require(inst) end)
+    local build = ok and type(shot) == "table" and shot.BuildShotRays or nil
+    if type(build) ~= "function" then return false end
+    local old
+    pcall(function()
+        old = hook(build, function(...)
+            local rays = old(...)
+            pcall(state.spreadOnRays, rays, ...)
+            return rays
+        end)
+    end)
+    state.spreadHooked = type(old) == "function"
+    return state.spreadHooked
+end
+
 local function saLog(...)
     local now=os.clock()
     if now-(state.saLogAt or -1)<0.4 then return end
@@ -3696,6 +3781,20 @@ local function install(bullet, sendFunction)
                     state.saOut(string.format("send#%d redirected=%s camlook=%s savedlook=%s aim=%s args=%s", sn.send, tostring(state.redirected),
                         state.saFmt(cam and cam.CFrame.LookVector), state.saFmt(state.savedView and state.savedView.LookVector), state.saFmt(state.saAimLook), okA and a or "?"))
                     if sn.send <= 2 then state.saOut("send trace: " .. state.saTrace()) end
+                end
+                if config.enabled and state.spreadFix and type(packed[1]) == "table" then
+                    local pk = packed[1]
+                    local key = tostring(pk.Identifier) .. ":" .. tostring(pk.Seq)
+                    local pending = state.spreadPending[key]
+                    if pending then
+                        state.spreadPending[key] = nil
+                        pcall(function() pk.AimDirection = pending.aim end)
+                        state.saAimLook = pending.aim
+                        state.spreadStats.sent += 1
+                    end
+                    if sn.send == 6 and state.spreadStats.rays > 0 and state.spreadStats.sent == 0 then
+                        warn("[SA] компенсация спреда: ключ пакета не совпал (Identifier/Seq), AimDirection не подменён")
+                    end
                 end
                 local fixedN = 0
                 if config.enabled then
@@ -3759,6 +3858,8 @@ local function install(bullet, sendFunction)
     end)
     if not ok or type(result) ~= "function" then return false, "Не удалось перехватить create" end
     previousCreate = result
+    pcall(state.installSpread)
+    if not state.spreadHooked then warn("[SA] ShotBallistics.BuildShotRays не найден: спред не компенсируется, выстрелы будут разлетаться") end
 
      
     if type(bullet._performRaycast) == "function" then
@@ -31352,6 +31453,9 @@ local function buildAirflow()
     bridge(sa,"AUTO SHOOT","Auto shoot")
     bridge(sa,"AUTO SCOPE","Auto scope")
     sa:CreateToggle({Name="Wait for scope before auto shoot",Desc="Opt-in: block Auto Shoot until scoped weapon reports IsAiming; requires Auto scope",CurrentValue=false,Callback=function(v)scopeGuard.RequireAim=v;clearScopeWait()end})
+    sa:CreateSlider({Name="Auto shoot: min interval",Range={0.05,1.5},Increment=0.05,CurrentValue=state.autoCfg.minInterval,Suffix="s",Callback=function(v)state.autoCfg.minInterval=v end})
+    sa:CreateSlider({Name="Auto shoot: lock time",Range={0,0.6},Increment=0.05,CurrentValue=state.autoCfg.acquireDelay,Suffix="s",Callback=function(v)state.autoCfg.acquireDelay=v end})
+    sa:CreateSlider({Name="Auto shoot: stop above speed",Range={0,30},Increment=1,CurrentValue=state.autoCfg.maxOwnSpeed,Suffix=" st/s",Callback=function(v)state.autoCfg.maxOwnSpeed=v end})
     sa:CreateLabel({Text="Scope wait: off",Update=function()return "Scope wait: "..scopeGuard.Status end,UpdateRate=0.5})
     local silentTargets=left(silent,"Silent targeting","target")
     local targetPriority=silentTargets:CreateDropdown({Name="Priority players",Desc="Selected enemies get priority; others remain fallback",Options={},Multi=true,CurrentOption={},Callback=function(values)
