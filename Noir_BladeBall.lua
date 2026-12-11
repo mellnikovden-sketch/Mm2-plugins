@@ -18439,7 +18439,6 @@ local replicated_storage = cloneref(game:GetService('ReplicatedStorage'))
 local workspace = cloneref(game:GetService('Workspace'))  
 local _token  
 local _tokenFound = false  
-local _pryFns, _pryUps = {}, {}  
 local __scanOk, __scanValues = pcall(function()
     if type(getgc) ~= "function" then error("getgc unavailable") end
     return getgc(true)
@@ -18449,11 +18448,9 @@ if __scanOk and type(__scanValues) == "table" then
         if type(fn) == "function" then
             local infoOk, source = pcall(debug.info, fn, "s")
             if infoOk and type(source) == "string" and source:find("PRY", 1, true) then
-                if #_pryFns < 6 then _pryFns[#_pryFns + 1] = fn end
                 local getUps = getupvalues or (debug and debug.getupvalues)
                 local upOk, up = pcall(function() return type(getUps) == "function" and getUps(fn) or nil end)
                 if upOk and type(up) == "table" then
-                    if #_pryUps < 4 then _pryUps[#_pryUps + 1] = up end
                     for _, value in pairs(up) do
                         if type(value) == "function" then _token = value; _tokenFound = true; break end
                     end
@@ -18467,196 +18464,18 @@ if not _tokenFound then
     warn("[Noir Blade] Parry token not found; other features remain available.")
     Notify("Noir", "Parry token not found; combat features may not work.", 6)
 end
--- FIX (console error 18474): после апдейта Blade Ball _token(...) может вернуть
--- НЕ строку, а таблицу (массив байт / вложенную структуру). string.byte() на ней
--- падает с "invalid argument #1 to 'byte' (string expected, got table)".
--- Нормализуем ключ в строку и оборачиваем всё в pcall: ошибка больше не спамит.
-local function _key_to_string(v)
-    local t = type(v)
-    if t == "string" then return v end
-    if t == "number" then return tostring(v) end
-    if t == "table" then
-        local parts, okArr = {}, true
-        for i = 1, #v do
-            local x = v[i]
-            if type(x) == "number" then
-                parts[i] = string.char(math.floor(x) % 256)
-            elseif type(x) == "string" then
-                parts[i] = x
-            else
-                okArr = false
-                break
-            end
-        end
-        if okArr and #v > 0 then return table.concat(parts) end
-        for _, x in pairs(v) do
-            if type(x) == "string" and #x > 0 then return x end
-        end
-        for _, x in pairs(v) do
-            if type(x) == "table" then
-                local nested = _key_to_string(x)
-                if nested then return nested end
-            end
-        end
-    end
-    return nil
-end
-
-local _recoveredKey = nil
-local _recoveredFor = nil
-local _ourFire = false
-local _bestKey = {}
-local _tokenWarned = false
-function _tokenize(_remote_uid)
-    local ok, result = pcall(function()
-        local time = tostring(math.floor(workspace:GetServerTimeNow() * 100))
-        local key = _key_to_string(_token(_remote_uid, 'TIME'))
-        if not key or #key == 0 then
-            key = _key_to_string(_token(_remote_uid))
-        end
-        if (not key or #key == 0) and _recoveredKey then key = _recoveredKey end
-        if not key or #key == 0 then return nil end
-        local characters = table.create(#time)
-        for index = 1, #time do
-            characters[index] = string.char(bit32.bxor(
-                (string.byte(time, index) + index) % 256,
-                string.byte(key, (index - 1) % #key + 1)
-            ))
-        end
-        return table.concat(characters)
-    end)
-    if not ok or not result then
-        if not _tokenWarned then
-            _tokenWarned = true
-            warn("[Noir Blade] Parry token: не удалось построить ключ (апдейт игры?). Макро парри на паузе, спама в консоли не будет.")
-        end
-        return nil
-    end
-    return result
-end
-
--- FIX 4: после апдейта _token при вызове падает (type=error), а токен в пакете,
--- судя по всему, таблица. Ключ восстанавливаем из живого трафика НОВОЙ логикой:
---  (а) xor-формула обратима: зная serverTime в момент ручного парри, получаем
---      keyBytes[1..#time]. Раньше искался только период <= #time/2 и ключ длиннее
---      строки времени терялся; теперь ПОЛНЫЙ выведенный префикс тоже ключ (токен
---      длиной #time всё равно использует только первые #time байт ключа);
---  (б) если токен таблицей — разбираем схему: строковое поле-подпись + числовые
---      поля времени; запоминаем шаблон таблицы, чтобы клонировать его и
---      переподписывать свежим временем.
-local _tokenTemplate = nil
-local _templateSigKey = nil
-local _templateSigScale = nil
-local _templateTimeKeys = {}
-local _templateWarned = false
-local _lastObservedToken = nil
-local _lastObservedAt = 0
-local _debugSig = nil
-local _debugCount = 0
-local _parse_table_token
-
-local function _server_now()
-    local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
-    if not ok or type(t) ~= "number" then return nil end
-    return t
-end
-
-local function _sig_for(key, timeStr)
-    local chars = {}
-    for i = 1, #timeStr do
-        chars[i] = string.char(bit32.bxor(
-            (string.byte(timeStr, i) + i) % 256,
-            string.byte(key, (i - 1) % #key + 1)))
-    end
-    return table.concat(chars)
-end
-
-local function _derive_keybytes(token, timeStr)
-    if #timeStr > #token then return nil end
-    local kb = {}
-    for i = 1, #timeStr do
-        kb[i] = bit32.bxor((string.byte(timeStr, i) + i) % 256, string.byte(token, i))
-    end
-    return kb
-end
-
-local function _kb_to_str(kb, n)
-    local chars = {}
-    for i = 1, n do chars[i] = string.char(kb[i] % 256) end
-    return table.concat(chars)
-end
-
-local function _plausible_key(s)
-    if #s == 0 then return false end
-    local alnum = 0
-    for i = 1, #s do
-        local b = string.byte(s, i)
-        if b < 32 or b > 126 then return false end
-        if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then alnum = alnum + 1 end
-    end
-    return alnum >= math.floor(#s * 0.6)
-end
-
-local function _key_from_kb(kb)
-    local len = #kb
-    for p = 1, math.floor(len / 2) do
-        local good = true
-        for i = 1, len - p do
-            if kb[i] ~= kb[i + p] then good = false break end
-        end
-        if good then
-            local k = _kb_to_str(kb, p)
-            if _plausible_key(k) then return k, p end
-        end
-    end
-    local full = _kb_to_str(kb, len)
-    if _plausible_key(full) then return full, len end
-    return nil, nil
-end
-
-local function _time_scale(v, tNow)
-    if math.abs(v - tNow * 100) <= 2 then return 100 end
-    if math.abs(v - tNow * 1000) <= 20 then return 1000 end
-    if math.abs(v - tNow) <= 2 then return 1 end
-    return nil
-end
-
-local function _scale_for_len(n)
-    if n == 13 then return 1000 end
-    if n == 10 then return 1 end
-    return 100
-end
-
-local function _observe(remote, args)
-    local uid, token = args[2], args[3]
-    local tNow = _server_now()
-    if tNow then
-        _lastObservedToken = token
-        _lastObservedAt = tNow
-    end
-    if type(uid) ~= "string" or tNow == nil then return end
-    local base = math.floor(tNow * 100)
-    local timeCands = { tostring(base), tostring(base - 1), tostring(base + 1) }
-    if type(token) == "string" and #token > 0 then
-        if _recoveredKey then return end
-        for _, time in ipairs(timeCands) do
-            local kb = _derive_keybytes(token, time)
-            if kb then
-                local k, p = _key_from_kb(kb)
-                if k and _sig_for(k, time) == token then
-                    _recoveredKey = k
-                    _recoveredFor = uid
-                    warn("[Noir Blade] Parry key recovered from live traffic (len " .. p .. "). Auto parry active.")
-                    return
-                end
-            end
-        end
-    elseif type(token) == "table" then
-        if _tokenTemplate and _templateSigKey then return end
-        _parse_table_token(token, tNow)
-    end
-end
-
+function _tokenize(_remote_uid)  
+    local time = tostring(math.floor(workspace:GetServerTimeNow() * 100))  
+    local key = _token(_remote_uid, 'TIME')  
+    local characters = table.create(#time)  
+    for index = 1, #time do  
+        characters[index] = string.char(bit32.bxor(  
+            (string.byte(time, index ) + index) % 256,  
+            string.byte(key, (index - 1) % #key + 1)  
+        ))  
+    end  
+    return table.concat(characters)  
+end  
 local _reverted = {}  
 local _original = {}  
 local _captured = nil  
@@ -18686,9 +18505,6 @@ function _hook(remote)
                         _capturedRemote = self  
                         _capturedArgs = _arguments  
                     end  
-                    if not _ourFire and self == _capturedRemote then  
-                        _observe(self, _arguments)  
-                    end  
                 end  
                 return _old(self, key)(_, unpack(_arguments))  
             end  
@@ -18715,396 +18531,59 @@ task.spawn(function()
         Notify("Noir", "Parry remote captured", 3)  
     end  
 end)  
--- FIX 5: телеметрия + добыча материала ключа из upvalues и безопасные вызовы
--- билдеров токена. После апдейта _token может быть заглушкой, падающей при вызове,
--- а настоящий ключ или билдер лежат рядом в upvalues внешней PRY-функции.
-local function _fn_safe(fn)
-    local ok, ups = pcall(function()
-        local g = getupvalues or (debug and debug.getupvalues)
-        return type(g) == "function" and g(fn) or nil
-    end)
-    if not ok or type(ups) ~= "table" then return true end
-    for _, v in pairs(ups) do
-        if type(v) == "userdata" then return false end
-    end
-    return true
-end
-
-_parse_table_token = function(tbl, tNow)
-    local numKeys, strKeys = {}, {}
-    for k, v in pairs(tbl) do
-        if type(v) == "number" then
-            numKeys[#numKeys + 1] = k
-        elseif type(v) == "string" and #v >= 4 and #v <= 64 then
-            strKeys[#strKeys + 1] = k
-        end
-    end
-    local base = math.floor(tNow * 100)
-    local allT = { tostring(base), tostring(base - 1), tostring(base + 1) }
-    for _, nk in ipairs(numKeys) do
-        allT[#allT + 1] = tostring(math.floor(tbl[nk]))
-    end
-    for _, sk in ipairs(strKeys) do
-        local sgn = tbl[sk]
-        for _, time in ipairs(allT) do
-            if #time == #sgn then
-                local kb = _derive_keybytes(sgn, time)
-                if kb then
-                    local k, p = _key_from_kb(kb)
-                    if k and _sig_for(k, time) == sgn then
-                        _recoveredKey = k
-                        _tokenTemplate = tbl
-                        _templateSigKey = sk
-                        _templateTimeKeys = {}
-                        _templateSigScale = _scale_for_len(#time)
-                        for _, nk in ipairs(numKeys) do
-                            local sc = _time_scale(tbl[nk], tNow)
-                            if sc then
-                                _templateTimeKeys[nk] = sc
-                                if tostring(math.floor(tbl[nk])) == time then _templateSigScale = sc end
-                            end
-                        end
-                        warn("[Noir Blade] Parry key recovered from live traffic (len " .. p .. ", table format). Auto parry active.")
-                        return true
-                    end
-                end
-            end
-        end
-    end
-    if not _tokenTemplate then
-        local found = false
-        for _, nk in ipairs(numKeys) do
-            local sc = _time_scale(tbl[nk], tNow)
-            if sc then
-                _templateTimeKeys[nk] = sc
-                found = true
-            end
-        end
-        if found then
-            _tokenTemplate = tbl
-            if not _templateWarned then
-                _templateWarned = true
-                warn("[Noir Blade] Parry: запомнен шаблон таблицы-токена с полями времени; подпись пока не распознана.")
-            end
-        end
-    end
-    return false
-end
-
-local function _collect_material(uid, timeStr)
-    local keys, tokens, tables = {}, {}, {}
-    local function addKey(v)
-        if type(v) ~= "string" or #v < 4 or #v > 64 then return end
-        if #v == #timeStr then return end
-        if not _plausible_key(v) then return end
-        for _, x in ipairs(keys) do if x == v then return end end
-        keys[#keys + 1] = v
-    end
-    local function addTok(v)
-        if type(v) ~= "string" or #v ~= #timeStr then return end
-        for _, x in ipairs(tokens) do if x == v then return end end
-        tokens[#tokens + 1] = v
-    end
-    local function scanTable(t, depth)
-        if type(t) ~= "table" or depth > 2 then return end
-        for _, f in ipairs({ "key", "Key", "token", "Token", "value", "Value", "data", "Data", "secret", "k" }) do
-            addKey(t[f])
-        end
-        local nums, okN = {}, true
-        for i = 1, #t do
-            if type(t[i]) == "number" then nums[i] = string.char(math.floor(t[i]) % 256) else okN = false break end
-        end
-        if okN and #t > 0 then addKey(table.concat(nums)) end
-        for _, v in pairs(t) do
-            if type(v) == "string" then
-                addKey(v)
-            elseif type(v) == "table" and depth < 2 then
-                scanTable(v, depth + 1)
-            end
-        end
-    end
-    local tNow = _server_now() or 0
-    for _, ups in ipairs(_pryUps) do
-        if type(ups) == "table" then
-            for _, v in pairs(ups) do
-                if type(v) == "string" then
-                    addKey(v)
-                elseif type(v) == "table" then
-                    scanTable(v, 1)
-                end
-            end
-        end
-    end
-    for _, fn in ipairs(_pryFns) do
-        if _fn_safe(fn) then
-            local pats = { { uid, "TIME" }, { uid }, {}, { uid, timeStr } }
-            for _, ups in ipairs(_pryUps) do
-                if #pats < 8 then pats[#pats + 1] = { ups, uid, "TIME" } end
-            end
-            for _, pat in ipairs(pats) do
-                local ok, res = pcall(function() return fn(unpack(pat)) end)
-                if ok then
-                    if type(res) == "string" then
-                        addTok(res)
-                        addKey(res)
-                    elseif type(res) == "table" then
-                        if tNow > 0 then _parse_table_token(res, tNow) end
-                        if #tables < 2 then tables[#tables + 1] = res end
-                        scanTable(res, 1)
-                    end
-                end
-            end
-        end
-    end
-    return keys, tokens, tables
-end
-
-System.__properties.__diag = {
-    balls = 0, zoom = 0, tgt = 0, near = 0,
-    fires = 0, att = 0, send = 0, ver = 0, gate = "-",
-    rb = 0, rz = 0, rt = 0, rn = 0, rf = 0, ra = 0, rs = 0, rv = 0, n = 0,
-}
-task.spawn(function()
-    local d = System.__properties.__diag
-    while true do
-        task.wait(5)
-        local ok = pcall(function()
-            if not System.__properties.__autoparry_enabled then return end
-            if d.ver > 0 and d.n > 1 then return end
-            if d.n >= 6 then return end
-            local db, dz, dt, dn = d.balls - d.rb, d.zoom - d.rz, d.tgt - d.rt, d.near - d.rn
-            local df, da, ds, dv = d.fires - d.rf, d.att - d.ra, d.send - d.rs, d.ver - d.rv
-            d.rb, d.rz, d.rt, d.rn = d.balls, d.zoom, d.tgt, d.near
-            d.rf, d.ra, d.rs, d.rv = d.fires, d.att, d.send, d.ver
-            if db == 0 and df == 0 and d.n > 0 then return end
-            d.n = d.n + 1
-            local rname, rclass = "?", "?"
-            pcall(function() rname = _capturedRemote and _capturedRemote:GetFullName() or "nil" end)
-            pcall(function() rclass = _capturedRemote and (_capturedRemote:IsA("RemoteFunction") and "RF" or "RE") or "nil" end)
-            warn("[Noir Blade] diag: balls+" .. db .. " zoom+" .. dz .. " tgt+" .. dt .. " near+" .. dn
-                .. " | fire+" .. df .. " att+" .. da .. " send+" .. ds .. " ver+" .. dv .. " gate=" .. tostring(d.gate)
-                .. " | key=" .. (_recoveredKey and #_recoveredKey or "nil") .. " tmpl=" .. tostring(_tokenTemplate ~= nil)
-                .. " last=" .. type(_lastObservedToken)
-                .. " | remote=" .. rclass .. " " .. tostring(rname)
-                .. " | pry=" .. #_pryFns .. "/" .. #_pryUps)
-        end)
-        if not ok then break end
-    end
-end)
--- FIX 3: после апдейта мог поменяться не только тип ключа, но и wire-формат
--- токена. Собираем упорядоченный список ключей-кандидатов и пробуем альтернативные
--- форматы токена (включая передачу таблицы как есть). Для RemoteFunction кешируем
--- формат, который сервер принял (ret ~= nil/false).
-local function _key_candidates(uid)
-    local list = {}
-    local function add(v)
-        if type(v) ~= "string" or #v == 0 then return end
-        for _, x in ipairs(list) do if x == v then return end end
-        list[#list + 1] = v
-    end
-    if _recoveredKey then add(_recoveredKey) end
-    if _bestKey[uid] then add(_bestKey[uid]) end
-    local rawOk, raw = pcall(function() return _token(uid, 'TIME') end)
-    if rawOk and type(raw) == "table" then
-        for _, f in ipairs({ "key", "Key", "KEY", "token", "Token", "value", "Value", "data", "Data", "secret", "k" }) do
-            add(raw[f])
-        end
-        local nums, okN = {}, true
-        for i = 1, #raw do
-            if type(raw[i]) == "number" then nums[i] = string.char(math.floor(raw[i]) % 256) else okN = false break end
-        end
-        if okN and #raw > 0 then add(table.concat(nums)) end
-        for _, v in pairs(raw) do add(v) end
-    elseif rawOk then
-        add(raw)
-    end
-    local ok2, raw2 = pcall(function() return _token(uid) end)
-    if ok2 then add(raw2) end
-    return list
-end
-
-local function _build_token(uid, key, timeStr)
-    local chars = table.create(#timeStr)
-    for i = 1, #timeStr do
-        chars[i] = string.char(bit32.bxor(
-            (string.byte(timeStr, i) + i) % 256,
-            string.byte(key, (i - 1) % #key + 1)))
-    end
-    return table.concat(chars)
-end
-
-local function fireParryRemote(curveCF)
-    local d0 = System.__properties.__diag
-    if not _tokenFound or not _capturedRemote or not _capturedArgs then
-        if d0 then d0.gate = not _tokenFound and "token" or (not _capturedRemote and "remote" or "args") end
-        return false
-    end
-    if d0 then d0.fires = d0.fires + 1 end
-    local cam = Workspace.CurrentCamera
-    local is_mobile = System.__properties.__is_mobile
-    local aim_target
-    if is_mobile then
-        local vp = cam.ViewportSize
-        aim_target = { math.floor(vp.X / 2), math.floor(vp.Y / 2) }
-    else
-        local ok, mouse = pcall(function() return UserInputService:GetMouseLocation() end)
-        if ok and mouse then
-            aim_target = { math.floor(mouse.X), math.floor(mouse.Y) }
+local function fireParryRemote(curveCF)  
+    if not _tokenFound or not _capturedRemote or not _capturedArgs then  
+        return false  
+    end  
+    local cam = Workspace.CurrentCamera  
+    local is_mobile = System.__properties.__is_mobile  
+    local aim_target  
+    if is_mobile then  
+        local vp = cam.ViewportSize  
+        aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}  
+    else  
+        local ok, mouse = pcall(function() return UserInputService:GetMouseLocation() end)  
+        if ok and mouse then  
+            aim_target = {math.floor(mouse.X), math.floor(mouse.Y)}  
+        else  
+            local vp = cam.ViewportSize  
+            aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}  
+        end  
+    end  
+    local event_data = {}  
+    if Alive then  
+        for _, entity in pairs(Alive:GetChildren()) do  
+            if entity.PrimaryPart then  
+                local ok, sp = pcall(function() return cam:WorldToScreenPoint(entity.PrimaryPart.Position) end)  
+                if ok then event_data[entity.Name] = sp end  
+            end  
+        end  
+    end  
+    local packet = {  
+        _capturedArgs[1],  
+        _capturedArgs[2],  
+        _tokenize(_capturedArgs[2]),  
+        0.5,  
+        curveCF or cam.CFrame,  
+        event_data,  
+        aim_target,  
+        false  
+    }  
+    local ok, err = pcall(function()
+        if _capturedRemote:IsA("RemoteEvent") then
+            _capturedRemote:FireServer(unpack(packet))
+        elseif _capturedRemote:IsA("RemoteFunction") then
+            _capturedRemote:InvokeServer(unpack(packet))
         else
-            local vp = cam.ViewportSize
-            aim_target = { math.floor(vp.X / 2), math.floor(vp.Y / 2) }
+            error("Unsupported captured remote")
         end
+    end)
+    if not ok and not System.__properties.__fireError then
+        System.__properties.__fireError = tostring(err)
+        warn("[Noir Blade] Parry send: " .. tostring(err))
     end
-    local event_data = {}
-    if Alive then
-        for _, entity in pairs(Alive:GetChildren()) do
-            if entity.PrimaryPart then
-                local ok, sp = pcall(function() return cam:WorldToScreenPoint(entity.PrimaryPart.Position) end)
-                if ok then event_data[entity.Name] = sp end
-            end
-        end
-    end
-    local uid = _capturedArgs[2]
-    local timeStr = tostring(math.floor(workspace:GetServerTimeNow() * 100))
-    local keys = _key_candidates(uid)
-    local matOk, matKeys, matTokens, matTables = pcall(_collect_material, uid, timeStr)
-    if matOk and type(matKeys) == "table" then
-        for _, k in ipairs(matKeys) do
-            local dup = false
-            for _, x in ipairs(keys) do if x == k then dup = true break end end
-            if not dup then keys[#keys + 1] = k end
-        end
-    end
-    local rawOk, raw = pcall(function() return _token(uid, 'TIME') end)
-    local isFn = _capturedRemote:IsA("RemoteFunction")
-    local tOkF, tNowFire = pcall(function() return workspace:GetServerTimeNow() end)
-    if not tOkF or type(tNowFire) ~= "number" then return false end
-    local function sendPacket(tokenArg)
-        local packet = {
-            _capturedArgs[1],
-            uid,
-            tokenArg,
-            0.5,
-            curveCF or cam.CFrame,
-            event_data,
-            aim_target,
-            false
-        }
-        local ok, ret = pcall(function()
-            if isFn then
-                return _capturedRemote:InvokeServer(unpack(packet))
-            else
-                _capturedRemote:FireServer(unpack(packet))
-                return true
-            end
-        end)
-        return ok, ret
-    end
-    local anyOk, verified = false, false
-    local tried = 0
-    local function tryToken(tokenArg, keyUsed)
-        tried = tried + 1
-        local dd = System.__properties.__diag
-        if dd then dd.att = dd.att + 1 end
-        local ok, ret = sendPacket(tokenArg)
-        if ok then
-            anyOk = true
-            if dd then dd.send = dd.send + 1 end
-        end
-        if ok and isFn and ret ~= nil and ret ~= false then
-            if dd then dd.ver = dd.ver + 1 end
-            if keyUsed then _bestKey[uid] = keyUsed end
-            verified = true
-            return true
-        end
-        return false
-    end
-    local maxTries = isFn and 5 or 2
-    local attempts = {}
-    if matOk and type(matTokens) == "table" then
-        for _, t in ipairs(matTokens) do
-            attempts[#attempts + 1] = { direct = t }
-        end
-        if type(matTables) == "table" then
-            for _, t in ipairs(matTables) do
-                if #attempts < 4 then attempts[#attempts + 1] = { rawTable = true, rawOverride = t } end
-            end
-        end
-    end
-    if _tokenTemplate and _recoveredKey and _templateSigKey then
-        attempts[#attempts + 1] = { template = true, resign = true, key = _recoveredKey }
-    end
-    if _tokenTemplate and next(_templateTimeKeys) then
-        attempts[#attempts + 1] = { template = true, resign = false }
-    end
-    for _, key in ipairs(keys) do
-        attempts[#attempts + 1] = { key = key }
-    end
-    if rawOk and type(raw) == "table" then
-        -- гипотеза нового формата: сервер ждёт токен таблицей как есть
-        attempts[#attempts + 1] = { rawTable = true }
-    end
-    if _lastObservedToken ~= nil and (tNowFire - _lastObservedAt) <= 1.5 then
-        attempts[#attempts + 1] = { replay = true }
-    end
-    if #attempts == 0 then
-        local tokErr = nil
-        if not rawOk then tokErr = tostring(raw) end
-        local capTok = _capturedArgs and _capturedArgs[3] or nil
-        local sig = (rawOk and type(raw) or "error") .. "|" .. tostring(_recoveredKey ~= nil)
-            .. "|" .. type(capTok) .. "|" .. tostring(_tokenTemplate ~= nil)
-        if sig ~= _debugSig and _debugCount < 4 then
-            _debugSig = sig
-            _debugCount = _debugCount + 1
-            local msg = "[Noir Blade] Parry debug: нечем отправить | _token type=" .. (rawOk and type(raw) or "error")
-            if tokErr then msg = msg .. " err=" .. string.sub(tokErr, 1, 90) end
-            msg = msg .. " | recovered=" .. tostring(_recoveredKey ~= nil) .. " | capturedToken=" .. type(capTok)
-            if type(capTok) == "table" then
-                local parts, n = {}, 0
-                for k, v in pairs(capTok) do
-                    n = n + 1
-                    if n <= 6 then
-                        local d = type(v)
-                        if d == "number" then d = d .. ":" .. tostring(v)
-                        elseif d == "string" then d = d .. ":" .. tostring(#v) .. "b" end
-                        parts[#parts + 1] = tostring(k) .. "=" .. d
-                    end
-                end
-                msg = msg .. " {" .. table.concat(parts, ",") .. "}"
-            end
-            msg = msg .. " | template=" .. tostring(_tokenTemplate ~= nil)
-            warn(msg)
-            warn("[Noir Blade] Сделай одно ручное парри — ключ и формат восстановятся из трафика.")
-        end
-        return false
-    end
-    local function buildAttempt(at)
-        if at.direct then return at.direct end
-        if at.replay then return _lastObservedToken end
-        if at.rawTable then return at.rawOverride or raw end
-        if at.template then
-            local clone = {}
-            for k, v in pairs(_tokenTemplate) do clone[k] = v end
-            for nk, scale in pairs(_templateTimeKeys) do clone[nk] = math.floor(tNowFire * scale) end
-            if at.resign then
-                local newT = tostring(math.floor(tNowFire * (_templateSigScale or 100)))
-                clone[_templateSigKey] = _sig_for(_recoveredKey, newT)
-            end
-            return clone
-        end
-        return _build_token(uid, at.key, timeStr)
-    end
-    for _, at in ipairs(attempts) do
-        if tried >= maxTries then break end
-        if tryToken(buildAttempt(at), at.key) then break end
-    end
-    if not anyOk and not System.__properties.__fireError then
-        System.__properties.__fireError = true
-        warn("[Noir Blade] Parry send: отправка не удалась (ошибки выше)")
-    end
-    return anyOk
-end
-
+    return ok
+end  
 System.animation = {}  
 local SwordAPI = ReplicatedStorage:WaitForChild("Shared"):WaitForChild("SwordAPI")  
 local LastPlayedd = 0  
@@ -19661,10 +19140,7 @@ function System.autoparry.start()
             if getgenv().BallVelocityAbove800 then return end
             if getgenv().PullDetection and getgenv()._ZX_PullActive then return end  
             if not ball then continue end  
-            local zoomies=ball:FindFirstChild('zoomies')
-            local dg=System.__properties.__diag
-            if dg then dg.balls=dg.balls+1; if zoomies then dg.zoom=dg.zoom+1 end end  
-            if not zoomies then continue end  
+            local zoomies=ball:FindFirstChild('zoomies'); if not zoomies then continue end  
             ball:GetAttributeChangedSignal('target'):Once(function() System.__properties.__parried=false end)  
             if System.__properties.__parried then continue end  
             local ball_target=ball:GetAttribute('target')  
@@ -19675,7 +19151,6 @@ function System.autoparry.start()
             local capped_speed_diff=math.min(math.max(speed-9.5,0),650)  
             local speed_divisor=(2.4+capped_speed_diff*0.002)*System.__properties.__divisor_multiplier  
             local parry_accuracy=ping_threshold+math.max(speed/speed_divisor,9.5)  
-            if dg and ball_target==LocalPlayer.Name then dg.tgt=dg.tgt+1; if distance <= parry_accuracy then dg.near=dg.near+1 end end  
             local curved=System.detection.is_curved()  
             if ball:FindFirstChild('AeroDynamicSlashVFX') then  
                 ball.AeroDynamicSlashVFX:Destroy(); System.__properties.__tornado_time=tick()  
@@ -20657,6 +20132,259 @@ AutoParryGroup:create_dropdown("NOIR_AutoParry_Mode", {
         getgenv().AutoParryMode = value  
     end  
 })  
+-- ===== Auto Parry Checker =====
+do
+    local ck = {}
+    System.checker = ck
+
+    local function find_real_ball()
+        local balls = Workspace:FindFirstChild("Balls")
+        if not balls then return nil, 0 end
+        local first, n = nil, 0
+        for _, b in ipairs(balls:GetChildren()) do
+            if b:GetAttribute("realBall") then
+                n += 1
+                first = first or b
+            end
+        end
+        return first, n
+    end
+
+    -- same GC scan the script runs at load, but with counters; recovers the token if it shows up late
+    local function scan_token()
+        local res = { gc = 0, pry = 0, withUp = 0 }
+        local ok, gc = pcall(getgc, true)
+        if not ok or type(gc) ~= "table" then
+            res.err = tostring(gc)
+            return res
+        end
+        res.gc = #gc
+        local getUps = getupvalues or (debug and debug.getupvalues)
+        for _, fn in pairs(gc) do
+            if type(fn) == "function" then
+                local okInfo, src = pcall(debug.info, fn, "s")
+                if okInfo and type(src) == "string" and src:find("PRY", 1, true) then
+                    res.pry += 1
+                    local okUp, ups = pcall(getUps, fn)
+                    if okUp and type(ups) == "table" then
+                        for _, v in pairs(ups) do
+                            if type(v) == "function" then
+                                res.withUp += 1
+                                res.found = res.found or v
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return res
+    end
+
+    -- same range math as System.autoparry, read-only
+    local function range_info(ball)
+        local zoomies = ball:FindFirstChild("zoomies")
+        local char = LocalPlayer.Character
+        if not (zoomies and char and char.PrimaryPart) then return nil end
+        local ping = Stats.Network.ServerStatsItem["Data Ping"]:GetValue() / 10
+        local ping_threshold = math.clamp(ping / 10, 5, 17)
+        local speed = zoomies.VectorVelocity.Magnitude
+        local capped = math.min(math.max(speed - 9.5, 0), 650)
+        local divisor = (2.4 + capped * 0.002) * System.__properties.__divisor_multiplier
+        local acc = ping_threshold + math.max(speed / divisor, 9.5)
+        local dist = (char.PrimaryPart.Position - ball.Position).Magnitude
+        return dist, acc, speed
+    end
+
+    -- every gate the autoparry loop / fireParryRemote checks, in order
+    function ck.blockers()
+        local why = {}
+        local P = System.__properties
+        local function add(s) table.insert(why, s) end
+
+        if not P.__autoparry_enabled then add("auto parry toggle is OFF") end
+        local conn = P.__connections.__autoparry
+        if P.__autoparry_enabled and not (conn and conn.Connected) then
+            add("autoparry loop not connected (toggle off/on)")
+        end
+        local char = LocalPlayer.Character
+        if not char or not char.PrimaryPart then
+            add("no character / PrimaryPart")
+            return why
+        end
+        if not _tokenFound then add("parry token missing (fireParryRemote returns false)") end
+        if not _capturedRemote then add("parry remote not captured: do ONE manual parry") end
+        if System.__triggerbot.__enabled then add("triggerbot is ON, autoparry loop returns early") end
+        if genv.BallVelocityAbove800 then add("BallVelocityAbove800 set, loop returns early") end
+        if genv.PullDetection and genv._ZX_PullActive then add("pull detection active") end
+        if P.__parried then add("__parried latched (clears on target change or after 1s)") end
+
+        local ball = find_real_ball()
+        if not ball then
+            add("no realBall in Workspace.Balls (no round / ball not spawned)")
+            return why
+        end
+        if not ball:FindFirstChild("zoomies") then
+            add("real ball has no zoomies child")
+            return why
+        end
+        local target = ball:GetAttribute("target")
+        if target ~= LocalPlayer.Name then add("ball target is " .. tostring(target) .. ", not you") end
+        local ok, dist, acc, speed = pcall(range_info, ball)
+        if not ok then
+            add("range calc error: " .. tostring(dist))
+        elseif dist and dist > acc then
+            add(string.format("out of range: dist %.1f > threshold %.1f (speed %.0f)", dist, acc, speed))
+        end
+        if ball:FindFirstChild("ComboCounter") then add("ball has ComboCounter (skipped)") end
+        if Runtime:FindFirstChild("Tornado") then add("Tornado active (may skip)") end
+        local d = System.__config.__detections
+        if d.__infinity and P.__infinity_active then add("infinity detection active") end
+        if d.__deathslash and P.__deathslash_active then add("deathslash detection active") end
+        if d.__timehole and P.__timehole_active then add("timehole detection active") end
+        if d.__slashesoffury and P.__slashesoffury_active then add("slashes of fury detection active") end
+        return why
+    end
+
+    function ck.run()
+        local lines, fails = {}, 0
+        local P = System.__properties
+        local function add(ok, label, detail)
+            if not ok then fails += 1 end
+            table.insert(lines, string.format("[%s] %s%s", ok and "OK" or "FAIL", label, detail and (" - " .. tostring(detail)) or ""))
+        end
+        local function info(s) table.insert(lines, "[..] " .. s) end
+
+        -- 1. executor
+        local required = {
+            { "getgc", getgc },
+            { "getupvalues", getupvalues or (debug and debug.getupvalues) },
+            { "debug.info", debug and debug.info },
+            { "getrawmetatable", getrawmetatable },
+            { "setreadonly", setreadonly },
+            { "cloneref", cloneref },
+        }
+        for _, e in ipairs(required) do
+            add(type(e[2]) == "function", "executor api " .. e[1])
+        end
+        info(string.format("optional: hookmetamethod=%s getnamecallmethod=%s newcclosure=%s",
+            tostring(type(hookmetamethod) == "function"),
+            tostring(type(getnamecallmethod) == "function"),
+            tostring(type(newcclosure) == "function")))
+
+        -- 2. token (rescans, recovers it if the startup scan missed it)
+        local startupFound = _tokenFound
+        local s = scan_token()
+        if s.err then
+            add(false, "getgc scan", s.err)
+        else
+            info(string.format("getgc: %d entries, %d fn with 'PRY' source, %d with a function upvalue", s.gc, s.pry, s.withUp))
+            if not _tokenFound and s.found then
+                _token = s.found
+                _tokenFound = true
+            end
+        end
+        local tokenDetail
+        if not _tokenFound then
+            tokenDetail = "no 'PRY' function with a function upvalue: executor GC limited, or game updated; rejoin and re-execute"
+        elseif not startupFound then
+            tokenDetail = "recovered by rescan"
+        end
+        add(_tokenFound, "parry token", tokenDetail)
+
+        -- 3. remote hook / capture
+        local hooked = 0
+        for _ in pairs(_original) do hooked += 1 end
+        local hookDetail
+        if hooked == 0 then hookDetail = tostring(P.__hookError or "hook never ran") end
+        add(hooked > 0, "remote metatable hooked", hookDetail)
+        add(_capturedRemote ~= nil, "parry remote captured",
+            _capturedRemote and (_capturedRemote:GetFullName() .. " args=" .. tostring(_capturedArgs and #_capturedArgs))
+            or "do one MANUAL parry in a round; if it still never captures, the hook is not seeing the game's calls")
+        if P.__fireError then add(false, "last send error", P.__fireError) end
+
+        -- 4. game state
+        local char = LocalPlayer.Character
+        add(char ~= nil and char.PrimaryPart ~= nil, "character + PrimaryPart")
+        add(Alive ~= nil and Alive:FindFirstChild(LocalPlayer.Name) ~= nil, "you are in Workspace.Alive", "dead/spectating means no parry")
+        local balls = Workspace:FindFirstChild("Balls")
+        add(balls ~= nil, "Workspace.Balls")
+        local _, n = find_real_ball()
+        info("realBall count: " .. n)
+        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+        add(remotes ~= nil and remotes:FindFirstChild("ParrySuccessAll") ~= nil, "Remotes.ParrySuccessAll")
+
+        -- 5. settings + live blockers
+        info(string.format("mode=%s accuracy=%s divisor=%.2f autoparry=%s",
+            tostring(genv.AutoParryMode or "Remote"), tostring(P.__accuracy), P.__divisor_multiplier, tostring(P.__autoparry_enabled)))
+        local why = ck.blockers()
+        add(#why == 0, "nothing blocks the parry loop right now", #why > 0 and table.concat(why, " | ") or nil)
+
+        for _, l in ipairs(lines) do print("[Parry Check] " .. l) end
+        if type(setclipboard) == "function" then pcall(setclipboard, table.concat(lines, "\n")) end
+        return fails
+    end
+
+    -- live: prints blocker changes + the result of every parry attempt
+    local watch_on, wrapped = false, {}
+    function ck.watch(state)
+        watch_on = state
+        if state then
+            local lastPrint = 0
+            for _, name in ipairs({ "execute_action", "keypress" }) do
+                local orig = System.parry[name]
+                if orig and not wrapped[name] then
+                    wrapped[name] = orig
+                    System.parry[name] = function(...)
+                        local r = orig(...)
+                        if tick() - lastPrint > 0.5 then
+                            lastPrint = tick()
+                            print(string.format("[Parry Watch] %s -> %s", name, tostring(r)))
+                        end
+                        return r
+                    end
+                end
+            end
+            task.spawn(function()
+                local lastKey
+                while watch_on do
+                    local why = ck.blockers()
+                    local msg = #why == 0 and "clear (waiting for ball to target you / enter range)" or table.concat(why, " | ")
+                    local key = (msg:gsub("[%d%.]+", "#"))
+                    if key ~= lastKey then
+                        lastKey = key
+                        print("[Parry Watch] " .. msg)
+                    end
+                    task.wait(0.25)
+                end
+            end)
+        else
+            for name, orig in pairs(wrapped) do
+                System.parry[name] = orig
+                wrapped[name] = nil
+            end
+        end
+    end
+end
+AutoParryGroup:create_button("NOIR_ParryCheck", {
+    title = "Run Parry Check",
+    callback = function()
+        local ok, res = pcall(System.checker.run)
+        if not ok then
+            warn("[Parry Check] " .. tostring(res))
+            Notify("Parry Check", "checker error, see console", 5)
+        else
+            Notify("Parry Check", res == 0 and "all checks passed" or (res .. " failed, see console (copied)"), 5)
+        end
+    end
+})
+AutoParryGroup:create_toggle("NOIR_ParryWatch", {
+    title = "Parry Watch (console)",
+    default = false,
+    callback = function(state)
+        System.checker.watch(state)
+    end
+})
 local CurveUIGroup = CombatTab:create_group("Curve UI", "right")  
 CurveUIGroup:create_toggle("NOIR_CurveUI", {  
     title = "Curve UI",  
