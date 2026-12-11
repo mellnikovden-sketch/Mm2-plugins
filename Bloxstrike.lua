@@ -3612,6 +3612,67 @@ local function ensureSpread(bullet)
     return count>0
 end
 
+
+state.saN = {create=0, send=0}
+state.saBuf = {}
+function state.saOut(line)
+    local b = state.saBuf
+    if #b < 300 then b[#b+1] = string.format("%.3f ", os.clock()) .. line end
+    warn("[SA]", line)
+    pcall(function() if writefile then writefile("sa_diag.txt", table.concat(b, "\n")) end end)
+end
+function state.saFmt(v, depth)
+    depth = depth or 0
+    local t = typeof(v)
+    if t == "Vector3" then return string.format("V3(%.4f,%.4f,%.4f)", v.X, v.Y, v.Z)
+    elseif t == "CFrame" then
+        local p, l = v.Position, v.LookVector
+        return string.format("CF(pos %.2f,%.2f,%.2f look %.4f,%.4f,%.4f)", p.X, p.Y, p.Z, l.X, l.Y, l.Z)
+    elseif t == "buffer" then
+        local n = buffer.len(v)
+        local parts = {}
+        for i = 0, math.min(n, 64) - 1 do parts[#parts+1] = string.format("%02x", buffer.readu8(v, i)) end
+        return "buffer[" .. n .. "]=" .. table.concat(parts)
+    elseif t == "table" then
+        if depth >= 2 then return "table" end
+        local parts, c = {}, 0
+        for k, x in pairs(v) do
+            c += 1
+            if c > 8 then parts[#parts+1] = "..." break end
+            parts[#parts+1] = tostring(k) .. "=" .. state.saFmt(x, depth + 1)
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    elseif t == "Instance" then return "Inst(" .. v.ClassName .. ":" .. v.Name .. ")"
+    elseif t == "number" or t == "string" or t == "boolean" or t == "nil" then return tostring(v)
+    end
+    return t
+end
+function state.saArgs(...)
+    local parts = {}
+    for i = 1, select("#", ...) do parts[#parts+1] = i .. ":" .. state.saFmt((select(i, ...)), 0) end
+    return table.concat(parts, " | ")
+end
+function state.saTrace()
+    return (debug.traceback("", 3):gsub("\n", " <- "))
+end
+-- если Send получил направление, равное ИСХОДНОМУ взгляду (выстрел упакован до подмены камеры), подменяем его на направление к цели
+function state.saFix(args)
+    local saved, aim = state.savedView, state.saAimLook
+    if not (state.redirected and saved and aim) then return 0 end
+    local orig = saved.LookVector
+    local changed = 0
+    local function walk(t, depth)
+        for k, v in pairs(t) do
+            local tv = typeof(v)
+            if tv == "Vector3" then
+                if math.abs(v.Magnitude - 1) < 0.02 and v:Dot(orig) > 0.9995 then t[k] = aim; changed += 1 end
+            elseif tv == "table" and depth < 2 then walk(v, depth + 1) end
+        end
+    end
+    walk(args, 0)
+    return changed
+end
+
 local function saLog(...)
     local now=os.clock()
     if now-(state.saLogAt or -1)<0.4 then return end
@@ -3624,9 +3685,24 @@ local function install(bullet, sendFunction)
     if type(sendFunction) == "function" then
         ok, result = pcall(function()
             return hook(sendFunction, function(...)
-                saLog("Send вызван, redirected="..tostring(state.redirected))
+                local sn = state.saN
+                sn.send += 1
+                local packed = table.pack(...)
+                if sn.send <= 40 then
+                    local cam = Workspace.CurrentCamera
+                    local okA, a = pcall(state.saArgs, ...)
+                    state.saOut(string.format("send#%d redirected=%s camlook=%s savedlook=%s aim=%s args=%s", sn.send, tostring(state.redirected),
+                        state.saFmt(cam and cam.CFrame.LookVector), state.saFmt(state.savedView and state.savedView.LookVector), state.saFmt(state.saAimLook), okA and a or "?"))
+                    if sn.send <= 2 then state.saOut("send trace: " .. state.saTrace()) end
+                end
+                local fixedN = 0
+                if config.enabled then
+                    local okF, c = pcall(state.saFix, packed)
+                    if okF and c then fixedN = c end
+                end
+                if fixedN > 0 and sn.send <= 40 then state.saOut(string.format("send#%d FIX: подменил направлений=%d", sn.send, fixedN)) end
                 restoreCamera()
-                local result=table.pack(previousSend(...))
+                local result=table.pack(previousSend(table.unpack(packed, 1, packed.n)))
                 if state.autoPeek then state.autoPeek.OnShot() end
                 return table.unpack(result,1,result.n)
             end)
@@ -3659,7 +3735,18 @@ local function install(bullet, sendFunction)
     ok, result = pcall(function()
         return hook(bullet.create, function(...)
             if config.enabled then pcall(redirectCamera) end
-            saLog("create: enabled="..tostring(config.enabled).." target="..tostring(state.target and state.target.Name).." redirected="..tostring(state.redirected).." args="..select("#",...))
+            local cn = state.saN
+            cn.create += 1
+            do
+                local cam = Workspace.CurrentCamera
+                if state.redirected and cam then state.saAimLook = cam.CFrame.LookVector end
+                if cn.create <= 40 then
+                    local okA, a = pcall(state.saArgs, ...)
+                    state.saOut(string.format("create#%d enabled=%s target=%s redirected=%s look=%s args=%s", cn.create, tostring(config.enabled),
+                        tostring(state.target and state.target.Name), tostring(state.redirected), state.saFmt(cam and cam.CFrame.LookVector), okA and a or "?"))
+                    if cn.create <= 2 then state.saOut("create trace: " .. state.saTrace()) end
+                end
+            end
             local resultPack = table.pack(pcall(previousCreate, ...))
             if not resultPack[1] then
                 restoreCamera()
