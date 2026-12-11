@@ -3615,7 +3615,9 @@ end
 
 state.saN = {create=0, send=0}
 state.saBuf = {}
+state.saDebug = false -- true: писать лог выстрелов в workspace/sa_diag.txt
 function state.saOut(line)
+    if not state.saDebug then return end
     local b = state.saBuf
     if #b < 300 then b[#b+1] = string.format("%.3f ", os.clock()) .. line end
     warn("[SA]", line)
@@ -3665,7 +3667,7 @@ function state.saFix(args)
         for k, v in pairs(t) do
             local tv = typeof(v)
             if tv == "Vector3" then
-                if math.abs(v.Magnitude - 1) < 0.02 and v:Dot(orig) > 0.9995 then t[k] = aim; changed += 1 end
+                if k == "AimDirection" or (math.abs(v.Magnitude - 1) < 0.02 and v:Dot(orig) > 0.9995) then t[k] = aim; changed += 1 end
             elseif tv == "table" and depth < 2 then walk(v, depth + 1) end
         end
     end
