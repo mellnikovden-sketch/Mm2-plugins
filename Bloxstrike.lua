@@ -1916,15 +1916,54 @@ end
 
  
  
-local function getModule(...)
-    local node = ReplicatedStorage
-    for _, name in ipairs({...}) do
-        node = node and node:FindFirstChild(name)
-        if not node then return nil end
+state.netTools = {net = nil, at = -1e9}
+function state.netTools.valid(net)
+    if type(net) ~= "table" then return false end
+    local inv = rawget(net, "Inventory")
+    local sw = type(inv) == "table" and rawget(inv, "ShootWeapon")
+    return type(sw) == "table" and type(rawget(sw, "Send")) == "function"
+end
+function state.netTools.discover()
+    local T = state.netTools
+    if T.net then return T.net end
+    if os.clock() - T.at < 5 then return nil end
+    T.at = os.clock()
+    -- 1) модули в ReplicatedStorage с подходящим именем
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if d:IsA("ModuleScript") then
+            local n = d.Name:lower()
+            if n:find("remote") or n:find("network") or n:find("packet") or n:find("blink") or n:find("zap") or n == "net" then
+                local ok, r = pcall(require, d)
+                if ok and state.netTools.valid(r) then T.net = r; return r end
+            end
+        end
     end
-    if not node:IsA("ModuleScript") then return nil end
-    local ok, result = pcall(require, node)
-    if ok and type(result) == "table" then return result end
+    -- 2) память: таблица с Inventory.ShootWeapon.Send
+    if type(getgc) == "function" then
+        local ok, objs = pcall(getgc, true)
+        if ok and type(objs) == "table" then
+            for _, o in ipairs(objs) do
+                if state.netTools.valid(o) then T.net = o; return o end
+            end
+        end
+    end
+    return nil
+end
+
+local function getModule(...)
+    local path = {...}
+    local node = ReplicatedStorage
+    for _, name in ipairs(path) do
+        node = node and node:FindFirstChild(name)
+        if not node then break end
+    end
+    if node and node:IsA("ModuleScript") then
+        local ok, result = pcall(require, node)
+        if ok and type(result) == "table" then return result end
+    end
+    if #path == 3 and path[1] == "Database" and path[2] == "Security" and path[3] == "Remotes" then
+        return state.netTools.discover()
+    end
 end
  
 do
@@ -3472,16 +3511,32 @@ if type(hook) ~= "function" or type(getgc) ~= "function" then
     warn("[Silent Aim] Executor не поддерживает hookfunction или getgc; остальные функции доступны")
 end
 
+function state.netTools.sendOf(net)
+    local packet = type(net) == "table" and type(net.Inventory) == "table" and net.Inventory.ShootWeapon
+    return type(packet) == "table" and type(packet.Send) == "function" and packet.Send or nil
+end
+
 local function lookupNetworkSend()
-    local database = ReplicatedStorage:FindFirstChild("Database")
-    local security = database and database:FindFirstChild("Security")
-    local module = security and security:FindFirstChild("Remotes")
-    if not module or not module:IsA("ModuleScript") then return nil end
-    local ok, net = pcall(require, module)
-    if not ok or type(net) ~= "table" then return nil end
-    state.net = net
-    local packet = net.Inventory and net.Inventory.ShootWeapon
-    return packet and type(packet.Send) == "function" and packet.Send or nil
+    local net = getModule("Database", "Security", "Remotes")
+    local send = state.netTools.sendOf(net)
+    if not send then
+        net = state.netTools.discover()
+        send = state.netTools.sendOf(net)
+    end
+    if type(net) == "table" then state.net = net end
+    return send
+end
+
+function state.netTools.findRemote()
+    local function isRemote(d) return d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") end
+    local nr = ReplicatedStorage:FindFirstChild("NetworkRemotes")
+    local inv = nr and nr:FindFirstChild("Inventory")
+    local r = inv and inv:FindFirstChild("ShootWeapon")
+    if r and isRemote(r) then return r end
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if d.Name == "ShootWeapon" and isRemote(d) then return d end
+    end
+    return nil
 end
 
 local function findBulletClass()
@@ -3492,6 +3547,16 @@ local function findBulletClass()
             and type(rawget(item, "create")) == "function"
             and type(rawget(item, "getTrueSpread")) == "function"
             and type(rawget(item, "getSpreadForConfig")) == "function"
+        then
+            return item
+        end
+    end
+    -- запасной проход: класс пули после обновления мог потерять часть методов
+    for _, item in ipairs(objects) do
+        if type(item) == "table" and type(rawget(item, "create")) == "function"
+            and (type(rawget(item, "_performRaycast")) == "function"
+                or type(rawget(item, "getTrueSpread")) == "function"
+                or type(rawget(item, "getBaseSpread")) == "function")
         then
             return item
         end
@@ -3548,18 +3613,39 @@ local function ensureSpread(bullet)
 end
 
 local function install(bullet, sendFunction)
-     
     local previousSend
-    local ok, result = pcall(function()
-        return hook(sendFunction, function(...)
-            restoreCamera()
-            local result=table.pack(previousSend(...))
-            if state.autoPeek then state.autoPeek.OnShot() end
-            return table.unpack(result,1,result.n)
+    local ok, result
+    if type(sendFunction) == "function" then
+        ok, result = pcall(function()
+            return hook(sendFunction, function(...)
+                restoreCamera()
+                local result=table.pack(previousSend(...))
+                if state.autoPeek then state.autoPeek.OnShot() end
+                return table.unpack(result,1,result.n)
+            end)
         end)
-    end)
-    if not ok or type(result) ~= "function" then return false, "Не удалось перехватить Send" end
-    previousSend = result
+        if not ok or type(result) ~= "function" then return false, "Не удалось перехватить Send" end
+        previousSend = result
+    else
+        local remote = state.netTools.findRemote()
+        if not remote or type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+            return false, "Нет Send и нет hookmetamethod"
+        end
+        local oldNamecall
+        local wrap = newcclosure or function(f) return f end
+        ok, result = pcall(function()
+            oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+                if self == remote and getnamecallmethod() == "FireServer" then
+                    restoreCamera()
+                    local packed = table.pack(oldNamecall(self, ...))
+                    if state.autoPeek then pcall(state.autoPeek.OnShot) end
+                    return table.unpack(packed, 1, packed.n)
+                end
+                return oldNamecall(self, ...)
+            end))
+        end)
+        if not ok or type(oldNamecall) ~= "function" then return false, "Не удалось перехватить FireServer" end
+    end
 
     local previousCreate
     ok, result = pcall(function()
@@ -3631,23 +3717,31 @@ local function install(bullet, sendFunction)
 end
 
 task.spawn(function()
-     
+    local lastBullet, lastSend, lastRemote
+    local started = os.clock()
     while gui.Parent do
         local okBullet, bullet = pcall(findBulletClass)
         local okSend, send = pcall(lookupNetworkSend)
-        if okBullet and bullet and okSend and send then
-            local installed, why = install(bullet, send)
+        lastBullet, lastSend = okBullet and bullet or nil, okSend and send or nil
+        lastRemote = (not lastSend) and type(hookmetamethod) == "function" and state.netTools.findRemote() or nil
+        if lastBullet and (lastSend or lastRemote) then
+            local installed, why = install(lastBullet, lastSend)
             state.ready = installed
             state.message = installed and "Готово" or why
             refreshButton()
             if not installed then warn("[Silent Aim] " .. tostring(why)) end
+            if installed and not lastSend then warn("[Silent Aim] Send не найден, камера восстанавливается через FireServer(ShootWeapon)") end
             return
         end
+        if os.clock() - started > 20 then break end
         task.wait(0.5)
     end
-    state.message = "Функции не найдены"
+    state.message = lastBullet and "Нет Send/ShootWeapon" or "Нет Bullet"
     refreshButton()
-    warn("[Silent Aim] Не найдены bullet.create или Remotes.Inventory.ShootWeapon.Send; версия игры либо возможности executor могут отличаться")
+    warn("[Silent Aim] bullet=" .. tostring(lastBullet ~= nil) .. " send=" .. tostring(lastSend ~= nil)
+        .. " remote=" .. tostring(lastRemote ~= nil) .. " net=" .. tostring(state.net ~= nil)
+        .. " hookmetamethod=" .. tostring(type(hookmetamethod) == "function")
+        .. " | версия игры либо возможности executor могут отличаться")
 end)
 
 
