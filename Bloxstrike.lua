@@ -2407,7 +2407,7 @@ end
 
  
 do
-    local movement = {bhop=false, autoStrafe=false, slowWalk=false, third=false, collision=true, distance=8, bhopReady=false, thirdReady=false, sourceStyle=false}
+    local movement = {bhop=false, autoBhop=false, autoStrafe=false, slowWalk=false, third=false, collision=true, distance=8, bhopReady=false, thirdReady=false, sourceStyle=false}
     state.movement = movement
     local bhopButton = makeToggle("BHOP", 30)
     local thirdButton = makeToggle("THIRD PERSON", 31)
@@ -2446,6 +2446,14 @@ do
         end)
         if not ok then context.blocked=true end
     end)
+    -- BHOP: прыжок, пока зажат прыжок. AUTO BHOP: прыгает сам, пока есть ввод движения и персонаж на земле
+    local function bhopActive(character, command, walking)
+        if movement.autoBhop and walking ~= false then
+            local move = command.Move
+            if typeof(move) == "Vector2" and move.Magnitude > 0.01 then return true end
+        end
+        return movement.bhop and character.JumpInputDown == true
+    end
     local function editCommand(character, command, snapshot)
         if type(character)~="table" or type(command)~="table" or not context.alive or context.blocked then lastGroundPulse=false;lastStrafeYaw=nil;sourceCharacter=nil;return end
         if character.Player and character.Player~=localPlayer then return end
@@ -2457,7 +2465,7 @@ do
             if type(current)~="table" or (current.MovementMode~=nil and current.MovementMode~="Walking") then lastStrafeYaw=nil;return end
             local grounded=current.OnGround
             if movement.slowWalk and grounded==true and type(command.Buttons)=="number" then command.Buttons=bit32.bor(command.Buttons,4) end
-            if movement.bhop and character.JumpInputDown==true and type(grounded)=="boolean" and type(command.Buttons)=="number" then
+            if bhopActive(character,command,true) and type(grounded)=="boolean" and type(command.Buttons)=="number" then
                 command.Buttons=grounded and bit32.bor(command.Buttons,1) or bit32.band(command.Buttons,bit32.bnot(1))
             end
             if not movement.autoStrafe or grounded~=false then lastStrafeYaw=nil end
@@ -2494,7 +2502,7 @@ do
                 lastStrafeYaw=yaw
             end
         else lastStrafeYaw=nil end
-        if not movement.bhop or character.JumpInputDown~=true then lastGroundPulse=false;return end
+        if not bhopActive(character,command,walking) then lastGroundPulse=false;return end
         if type(command.Buttons)~="number" or type(character.OnGround)~="boolean" then return end
         local pulse=character.OnGround and not lastGroundPulse
         lastGroundPulse=pulse
@@ -3711,12 +3719,12 @@ function state.spreadOnRays(rays, weapon, player, _, seq, _, aim)
     local target = state.target
     if typeof(target) ~= "Instance" or not target.Parent or typeof(aim) ~= "Vector3" then return end
     local ray = rays[1]
-    local okPos, position = pcall(predictedPoint, target)
-    if not okPos or typeof(position) ~= "Vector3" then position = target.Position end
-    local point = position
+    -- БЕЗ упреждения: пакет выстрела несёт ShotTime и MovementCommand, сервер откатывает цели на момент выстрела,
+    -- поэтому целимся в позицию, которую видит клиент (упреждение здесь промахивалось бы по движущимся)
+    local point = target.Position
     local selected = state.ragePoint
     if type(selected) == "table" and selected.part == target then
-        local good, p = pcall(function() return target.CFrame:PointToWorldSpace(selected.offset) + (position - target.Position) end)
+        local good, p = pcall(function() return target.CFrame:PointToWorldSpace(selected.offset) end)
         if good and typeof(p) == "Vector3" then point = p end
     end
     local to = point - ray.Origin
@@ -32031,6 +32039,7 @@ local function buildAirflow()
     local movement=sub(tools,"Movement")
     local move=left(movement,"Movement","move")
     bridge(move,"BHOP","Bhop")
+    move:CreateToggle({Name="Auto bhop",Desc="Jumps by itself while you move, no need to hold jump",CurrentValue=false,Callback=function(v)state.movement.autoBhop=v end})
     move:CreateToggle({Name="Auto strafe",Desc="Airborne movement input; uses MovementV2",CurrentValue=false,Callback=function(v)state.movement.autoStrafe=v end})
     move:CreateToggle({Name="Slow walk",Desc="Uses the game's Walk input on ground",CurrentValue=false,Callback=function(v)state.movement.slowWalk=v end})
     move:CreateToggle({Name="Source-style movement",Desc="Opt-in: grounded Bhop and airborne strafe based on the source input state",CurrentValue=false,Callback=state.movement.SetSourceStyle})
