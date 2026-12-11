@@ -3612,12 +3612,19 @@ local function ensureSpread(bullet)
     return count>0
 end
 
+local function saLog(...)
+    local now=os.clock()
+    if now-(state.saLogAt or -1)<0.4 then return end
+    state.saLogAt=now
+    warn("[SA]",...)
+end
 local function install(bullet, sendFunction)
     local previousSend
     local ok, result
     if type(sendFunction) == "function" then
         ok, result = pcall(function()
             return hook(sendFunction, function(...)
+                saLog("Send вызван, redirected="..tostring(state.redirected))
                 restoreCamera()
                 local result=table.pack(previousSend(...))
                 if state.autoPeek then state.autoPeek.OnShot() end
@@ -3636,6 +3643,7 @@ local function install(bullet, sendFunction)
         ok, result = pcall(function()
             oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
                 if self == remote and getnamecallmethod() == "FireServer" then
+                    saLog("FireServer(ShootWeapon), redirected="..tostring(state.redirected))
                     restoreCamera()
                     local packed = table.pack(oldNamecall(self, ...))
                     if state.autoPeek then pcall(state.autoPeek.OnShot) end
@@ -3651,6 +3659,7 @@ local function install(bullet, sendFunction)
     ok, result = pcall(function()
         return hook(bullet.create, function(...)
             if config.enabled then pcall(redirectCamera) end
+            saLog("create: enabled="..tostring(config.enabled).." target="..tostring(state.target and state.target.Name).." redirected="..tostring(state.redirected).." args="..select("#",...))
             local resultPack = table.pack(pcall(previousCreate, ...))
             if not resultPack[1] then
                 restoreCamera()
@@ -3728,6 +3737,7 @@ task.spawn(function()
             local installed, why = install(lastBullet, lastSend)
             state.ready = installed
             state.message = installed and "Готово" or why
+            warn("[SA] install="..tostring(installed).." send="..tostring(lastSend~=nil).." remote="..tostring(lastRemote~=nil))
             refreshButton()
             if not installed then warn("[Silent Aim] " .. tostring(why)) end
             if installed and not lastSend then warn("[Silent Aim] Send не найден, камера восстанавливается через FireServer(ShootWeapon)") end
