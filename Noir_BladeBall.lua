@@ -18437,34 +18437,79 @@ task.spawn(function()
 end)  
 local replicated_storage = cloneref(game:GetService('ReplicatedStorage'))  
 local workspace = cloneref(game:GetService('Workspace'))  
-local _token  
-local _tokenFound = false  
-local __scanOk, __scanValues = pcall(function()
-    if type(getgc) ~= "function" then error("getgc unavailable") end
-    return getgc(true)
-end)
-if __scanOk and type(__scanValues) == "table" then
-    for _, fn in pairs(__scanValues) do
+local _token
+local _tokenFound = false
+local _tokenVerified = false
+local _tokenCandidates = {}
+local _lastPick = 0
+-- every non-C upvalue function of every 'PRY'-sourced function; the real token fn is one of them
+local function _scanTokenCandidates()
+    local list, seen = {}, {}
+    local stats = { gc = 0, pry = 0 }
+    local ok, values = pcall(function()
+        if type(getgc) ~= "function" then error("getgc unavailable") end
+        return getgc(true)
+    end)
+    if not ok or type(values) ~= "table" then
+        stats.err = tostring(values)
+        return list, stats
+    end
+    stats.gc = #values
+    local getUps = getupvalues or (debug and debug.getupvalues)
+    for _, fn in pairs(values) do
         if type(fn) == "function" then
             local infoOk, source = pcall(debug.info, fn, "s")
             if infoOk and type(source) == "string" and source:find("PRY", 1, true) then
-                local getUps = getupvalues or (debug and debug.getupvalues)
-                local upOk, up = pcall(function() return type(getUps) == "function" and getUps(fn) or nil end)
-                if upOk and type(up) == "table" then
-                    for _, value in pairs(up) do
-                        if type(value) == "function" then _token = value; _tokenFound = true; break end
+                stats.pry += 1
+                if type(getUps) == "function" then
+                    local upOk, up = pcall(getUps, fn)
+                    if upOk and type(up) == "table" then
+                        for _, value in pairs(up) do
+                            if type(value) == "function" and not seen[value] then
+                                seen[value] = true
+                                local srcOk, vsrc = pcall(debug.info, value, "s")
+                                if srcOk and type(vsrc) == "string" and vsrc ~= "[C]" and vsrc ~= "=[C]" then
+                                    table.insert(list, value)
+                                end
+                            end
+                        end
                     end
                 end
-                if _tokenFound then break end
             end
         end
     end
+    return list, stats
 end
+_tokenCandidates = _scanTokenCandidates()
+_tokenFound = #_tokenCandidates > 0
+_token = _tokenCandidates[1]
 if not _tokenFound then
     warn("[Noir Blade] Parry token not found; other features remain available.")
     Notify("Noir", "Parry token not found; combat features may not work.", 6)
 end
+-- the first candidate is often NOT the token fn (errors like 'create'/'bxor' expected number),
+-- so verify against the captured remote uid: must return a non-empty string, same value twice
+local function _pickToken(uid, force)
+    if _tokenVerified then return true end
+    if not force and tick() - _lastPick < 2 then return false end
+    _lastPick = tick()
+    for _, cand in ipairs(_tokenCandidates) do
+        local ok1, r1 = pcall(cand, uid, 'TIME')
+        if ok1 and type(r1) == "string" and #r1 > 0 then
+            local ok2, r2 = pcall(cand, uid, 'TIME')
+            if ok2 and r1 == r2 then
+                _token = cand
+                _tokenVerified = true
+                return true
+            end
+        end
+    end
+    return false
+end
 function _tokenize(_remote_uid)  
+    if not _pickToken(_remote_uid) then
+        error("no valid token function among " .. #_tokenCandidates .. " candidates")
+    end
     local time = tostring(math.floor(workspace:GetServerTimeNow() * 100))  
     local key = _token(_remote_uid, 'TIME')  
     local characters = table.create(#time)  
@@ -18559,10 +18604,15 @@ local function fireParryRemote(curveCF)
             end  
         end  
     end  
+    local okTok, tokenOrErr = pcall(_tokenize, _capturedArgs[2])
+    if not okTok then
+        System.__properties.__fireError = "token: " .. tostring(tokenOrErr)
+        return false
+    end
     local packet = {  
         _capturedArgs[1],  
         _capturedArgs[2],  
-        _tokenize(_capturedArgs[2]),  
+        tokenOrErr,  
         0.5,  
         curveCF or cam.CFrame,  
         event_data,  
@@ -20170,37 +20220,6 @@ do
         return first, n
     end
 
-    -- same GC scan the script runs at load, but with counters; recovers the token if it shows up late
-    local function scan_token()
-        local res = { gc = 0, pry = 0, withUp = 0 }
-        local ok, gc = pcall(getgc, true)
-        if not ok or type(gc) ~= "table" then
-            res.err = tostring(gc)
-            return res
-        end
-        res.gc = #gc
-        local getUps = getupvalues or (debug and debug.getupvalues)
-        for _, fn in pairs(gc) do
-            if type(fn) == "function" then
-                local okInfo, src = pcall(debug.info, fn, "s")
-                if okInfo and type(src) == "string" and src:find("PRY", 1, true) then
-                    res.pry += 1
-                    local okUp, ups = pcall(getUps, fn)
-                    if okUp and type(ups) == "table" then
-                        for _, v in pairs(ups) do
-                            if type(v) == "function" then
-                                res.withUp += 1
-                                res.found = res.found or v
-                                break
-                            end
-                        end
-                    end
-                end
-            end
-        end
-        return res
-    end
-
     -- same range math as System.autoparry, read-only
     local function range_info(ball)
         local zoomies = ball:FindFirstChild("zoomies")
@@ -20233,6 +20252,7 @@ do
             return why
         end
         if not _tokenFound then add("parry token missing (fireParryRemote returns false)") end
+        if _tokenFound and _capturedArgs and not _tokenVerified then add("token fn not verified yet (will try on next parry attempt)") end
         if not _capturedRemote then add("parry remote not captured: do ONE manual parry") end
         if System.__triggerbot.__enabled then add("triggerbot is ON, autoparry loop returns early") end
         if genv.BallVelocityAbove800 then add("BallVelocityAbove800 set, loop returns early") end
@@ -20292,25 +20312,37 @@ do
             tostring(type(getnamecallmethod) == "function"),
             tostring(type(newcclosure) == "function")))
 
-        -- 2. token (rescans, recovers it if the startup scan missed it)
-        local startupFound = _tokenFound
-        local s = scan_token()
-        if s.err then
-            add(false, "getgc scan", s.err)
+        -- 2. token candidates + verification against the captured remote uid
+        local list, st = _scanTokenCandidates()
+        if st.err then
+            add(false, "getgc scan", st.err)
         else
-            info(string.format("getgc: %d entries, %d fn with 'PRY' source, %d with a function upvalue", s.gc, s.pry, s.withUp))
-            if not _tokenFound and s.found then
-                _token = s.found
+            info(string.format("getgc: %d entries, %d fn with 'PRY' source, %d candidate upvalue fns", st.gc, st.pry, #list))
+            if #list > #_tokenCandidates then
+                _tokenCandidates = list
                 _tokenFound = true
             end
         end
-        local tokenDetail
-        if not _tokenFound then
-            tokenDetail = "no 'PRY' function with a function upvalue: executor GC limited, or game updated; rejoin and re-execute"
-        elseif not startupFound then
-            tokenDetail = "recovered by rescan"
+        add(#_tokenCandidates > 0, "token candidates", #_tokenCandidates)
+        if _capturedArgs then
+            _pickToken(_capturedArgs[2], true)
+            local idx
+            for i, cand in ipairs(_tokenCandidates) do
+                if cand == _token then idx = i break end
+            end
+            add(_tokenVerified, "token function verified",
+                _tokenVerified and ("candidate " .. tostring(idx) .. "/" .. #_tokenCandidates)
+                or "no candidate returned a stable string for the captured uid, per-candidate results below")
+            if not _tokenVerified then
+                for i, cand in ipairs(_tokenCandidates) do
+                    if i > 25 then info("... " .. (#_tokenCandidates - 25) .. " more") break end
+                    local ok, r = pcall(cand, _capturedArgs[2], 'TIME')
+                    info(string.format("cand %d: %s %s", i, ok and "ok" or "err", tostring(r):sub(1, 70)))
+                end
+            end
+        else
+            info("token verification needs the remote captured first (one manual parry)")
         end
-        add(_tokenFound, "parry token", tokenDetail)
 
         -- 3. remote hook / capture
         local hooked = 0
@@ -20338,7 +20370,13 @@ do
         info(string.format("mode=%s accuracy=%s divisor=%.2f autoparry=%s",
             tostring(genv.AutoParryMode or "Remote"), tostring(P.__accuracy), P.__divisor_multiplier, tostring(P.__autoparry_enabled)))
         local why = ck.blockers()
-        add(#why == 0, "nothing blocks the parry loop right now", #why > 0 and table.concat(why, " | ") or nil)
+        local hard = {}
+        for _, w in ipairs(why) do
+            if not w:find("ball target is", 1, true) and not w:find("out of range", 1, true) then
+                table.insert(hard, w)
+            end
+        end
+        add(#hard == 0, "no hard blockers right now", #why > 0 and table.concat(why, " | ") or nil)
 
         log("[Parry Check] ---- run, " .. fails .. " failed ----")
         for _, l in ipairs(lines) do log("[Parry Check] " .. l) end
