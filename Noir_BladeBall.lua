@@ -18587,6 +18587,12 @@ function _PP.note(remote, args, trusted)
     end
     if _PP.checked or not theirs then return end
     _PP.checked = true
+    local lay = _PP.layoutOf(args)
+    if lay == "B" then
+        pcall(Notify, "Noir", "This server signs parry packets (layout B): Remote can't be forged, using the F key. Rejoin another server to try layout A.", 7)
+    elseif lay == "A" then
+        pcall(Notify, "Noir", "Layout A: forged Remote is active.", 4)
+    end
     local mine = _ppBuild(args)
     if theirs:sub(1, #mine) == mine then
         _PP.tail = theirs:sub(#mine + 1)
@@ -18616,13 +18622,13 @@ _PP.tryN, _PP.tryLog, _PP.driving, _PP.driveSaw, _PP.driver = 0, {}, false, fals
 -- arg2 = 48-char string), where no signature is visible. Layout B (arg1 = 64 hex) and an unknown layout use the F key.
 _PP.ALLOW_DRIVER = false
 _PP.ALLOW_FORGE = true
-function _PP.layout()
-    local a = _capturedArgs
+function _PP.layoutOf(a)
     if type(a) ~= "table" then return nil end
     if type(a[1]) == "number" and type(a[2]) == "string" and #a[2] == 48 and type(a[3]) == "string" then return "A" end
-    if type(a[1]) == "string" and #a[1] == 64 then return "B" end
+    if type(a[1]) == "string" and #a[1] == 64 and type(a[2]) == "number" then return "B" end
     return nil
 end
+function _PP.layout() return _PP.layoutOf(_capturedArgs) end
 local function _ppFakeInput()
     return { KeyCode = Enum.KeyCode.F, UserInputType = Enum.UserInputType.Keyboard, UserInputState = Enum.UserInputState.Begin }
 end
@@ -20698,6 +20704,7 @@ do
                 return t .. " " .. tostring(v)
             end
             info("game sent " .. #_capturedArgs .. " args, script sends 9 (counter, nonce, payload, time, 0.5, CFrame, table, table, false)")
+            info("layout: " .. tostring(_PP.layout()) .. " (A = forged Remote allowed, B = signed, F key is used)")
             info("packet format: " .. _PP.fmt .. " | arg2 from server event: " .. tostring(_PP.arg2Srv) .. " | counter ours " .. tostring(_PP.counter) .. " game " .. tostring(_PP.lastGame))
             info("driver: " .. (_PP.driver and string.format("FOUND chain[%d] variant %d", _PP.driver.fi, _PP.driver.v) or string.format("not found, tried %d of %d", _PP.tryN, #(_PP.chain or {}) * #_PP.variants)) .. " | chain size " .. tostring(#(_PP.chain or {})))
             for _, l in ipairs(_PP.tryLog) do info("  driver try " .. l) end
