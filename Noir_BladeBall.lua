@@ -18969,30 +18969,25 @@ function System.curve.get_cframe()
     return cf  
 end  
 System.parry = {}  
--- remote + uid only exist once the game itself parries; until then try the game's parry key (F).
--- (blind UI-button / screen-tap methods were removed: they hit unrelated buttons)
+-- Remote mode needs the game's own parry packet once (remote + counter + tail). Until one is captured we do NOT
+-- press F (the virtual F press does not produce the 9-arg packet); we ask for ONE manual parry with the Block button.
 local _bootstrapCapture
 do
-    local VIM
-    pcall(function() VIM = cloneref(game:GetService("VirtualInputManager")) end)
-    local last, tried = 0, 0
+    local last, lastNote = 0, 0
     _bootstrapCapture = function()
         if _capturedRemote then return false end
         if tick() - last < 0.4 then return true end
         last = tick()
-        tried += 1
-        if VIM then
-            pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.F, false, game) end)
-            task.delay(0.05, function()
-                pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.F, false, game) end)
-            end)
-        end
-        if System.checker and System.checker.log then
-            System.checker.log("[Parry Boot] pressed F" .. (VIM and "" or " (VirtualInputManager unavailable)"))
+        if tick() - lastNote > 8 then
+            lastNote = tick()
+            pcall(Notify, "Noir", "Parry remote not captured: do ONE manual parry with the Block button", 4)
+            if System.checker and System.checker.log then
+                System.checker.log("[Parry Boot] waiting for one manual parry (no F press in Remote mode)")
+            end
         end
         return true
     end
-    System.__boot = { stats = function() return tried end }
+    System.__boot = { stats = function() return 0 end }
 end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
