@@ -18546,7 +18546,22 @@ end
 -- payload = ser(a5)..";"..ser(a6)..";"..ser(a7)..";"..ser(a8)..TAIL, TAIL is learned from the game's own packet
 -- ser: number "d%.3f", string "s<len>:<str>", Vector3 "v%.2f,%.2f,%.2f", CFrame "c" pos %.2f + look %.3f + up %.3f,
 --      table "{" .. key "=" value "," .. "}" (keys sorted by byte order, numbers numerically)
-local _PP = { counter = 0, lastGame = 0, tail = nil, fmt = "no game packet seen yet", srvKeys = {}, srvN = 0, lastSrv = nil, arg2Srv = false, checked = false }
+local _PP = {
+    counter  = 0,
+    lastGame = 0,
+    lastSeen = 0,
+    seen     = false,
+    confirm  = 0,
+    sent     = {},
+    tail     = nil,
+    fmt      = "no game packet seen yet",
+    srvKeys  = {},
+    srvN     = 0,
+    lastSrv  = nil,
+    arg2Srv  = false,
+    checked  = false,
+    remote   = nil,
+}
 local function _ppSer(v)
     local t = typeof(v)
     if t == "number" then return "d" .. string.format("%.3f", v)
@@ -18612,6 +18627,40 @@ function _PP.nonce()
         out[i] = chars:sub(k, k)
     end
     return table.concat(out)
+end
+
+local function _ppNow() return os.clock() end
+
+function _PP.observe(args)
+    if type(args) ~= "table" or #args < 8 then return end
+    _PP.seen = true
+    _PP.lastSeen = _ppNow()
+    local c = tonumber(args[1])
+    if c and c > _PP.lastGame then _PP.lastGame = c end
+end
+
+function _PP.nextCounter()
+    _PP.counter = math.max(_PP.counter, _PP.lastGame) + 1
+    return _PP.counter
+end
+
+function _PP.audit()
+    if _PP.confirm >= (_PP.sent.at or 0) then return "confirmed" end
+    local dt = _ppNow() - (_PP.sent.at or 0)
+    if dt < 0.25 then return "pending" end
+    local skew = math.floor(workspace:GetServerTimeNow() * 100) - (_PP.sent.stamp or 0)
+    return string.format("rejected ctr=%d age=%dms skew=%d",
+        _PP.sent.counter or -1, math.floor(dt * 1000), skew)
+end
+
+-- ParrySuccessAll -> confirm timestamp
+do
+    local ok, ev = pcall(function()
+        return game:GetService("ReplicatedStorage").Remotes.ParrySuccessAll
+    end)
+    if ok and ev then
+        ev.OnClientEvent:Connect(function() _PP.confirm = _ppNow() end)
+    end
 end
 
 -- ===== driver: the 64-hex arg[1] cannot be derived from the visible fields, so Remote mode calls the game's own
@@ -18706,7 +18755,7 @@ function _hook(remote)
                 if _PP.driving and _arguments.n >= 8 then _PP.driveSaw = true end
                 _noteSeen(self, _arguments.n)
                 if _is_valid(_arguments) then  
-                    pcall(_PP.note, self, _arguments)
+                    pcall(_PP.note, self, _arguments); pcall(_PP.observe, _arguments)
                     if not _reverted[self] then  
                         _reverted[self] = _arguments  
                         _captured = { remote = self, args = _arguments }  
@@ -18792,7 +18841,7 @@ if _PP.HOOKS then
         if cn ~= "RemoteEvent" and cn ~= "RemoteFunction" then return end
         _noteSeen(remote, p.n)
         if p.n >= 8 then
-            pcall(_PP.note, remote, p, true)
+            pcall(_PP.note, remote, p, true); pcall(_PP.observe, p)
             if not _capturedRemote and not _reverted[remote] then
                 _reverted[remote] = p
                 _captured = { remote = remote, args = p }
@@ -18848,46 +18897,58 @@ task.spawn(function()
         Notify("Noir", "Parry remote captured", 3)  
     end  
 end)  
-local function fireParryRemote(curveCF)  
+local function fireParryRemote(curveCF)
+    -- v3: refuse until we have seen a real game frame
+    if not _PP.seen then
+        return false
+    end
+    if (_ppNow() - _PP.lastSeen) > 0.25 then
+        return false
+    end
     if not _PP.ALLOW_FORGE or _PP.layout() ~= "A" then return false end
-    if not _capturedRemote or not _capturedArgs then  
-        return false  
-    end  
+    if not _capturedRemote then
+        return false
+    end
+    _PP.remote = _capturedRemote
+
     if _PP.ALLOW_DRIVER and (_PP.driver or (_PP.chain and _PP.tryN < #_PP.chain * #_PP.variants)) then
         local r = _PP.drive()
         return r == true
     end
-    local cam = Workspace.CurrentCamera  
+
+    local cam = Workspace.CurrentCamera
     if not cam then return false end
-    local is_mobile = System.__properties.__is_mobile  
-    local aim_target  
-    if is_mobile then  
-        local vp = cam.ViewportSize  
-        aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}  
-    else  
-        local ok, mouse = pcall(function() return UserInputService:GetMouseLocation() end)  
-        if ok and mouse then  
-            aim_target = {math.floor(mouse.X), math.floor(mouse.Y)}  
-        else  
-            local vp = cam.ViewportSize  
-            aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}  
-        end  
-    end  
-    local event_data = {}  
-    if Alive then  
-        for _, entity in pairs(Alive:GetChildren()) do  
-            if entity.PrimaryPart then  
-                local ok, sp = pcall(function() return cam:WorldToScreenPoint(entity.PrimaryPart.Position) end)  
-                if ok then event_data[entity.Name] = sp end  
-            end  
-        end  
-    end  
-    local cf = curveCF or cam.CFrame
-    local t5 = type(_capturedArgs[5]) == "number" and _capturedArgs[5] or 0.5
+
+    local aim_target
+    if System.__properties.__is_mobile then
+        local vp = cam.ViewportSize
+        aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}
+    else
+        local ok, mouse = pcall(function() return UserInputService:GetMouseLocation() end)
+        if ok and mouse then
+            aim_target = {math.floor(mouse.X), math.floor(mouse.Y)}
+        else
+            local vp = cam.ViewportSize
+            aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}
+        end
+    end
+
+    local event_data = {}
+    if Alive then
+        for _, entity in pairs(Alive:GetChildren()) do
+            if entity.PrimaryPart then
+                local ok, sp = pcall(function() return cam:WorldToScreenPoint(entity.PrimaryPart.Position) end)
+                if ok then event_data[entity.Name] = sp end
+            end
+        end
+    end
+
+    local cf = curveCF or (System.curve and System.curve.get_cframe and System.curve.get_cframe()) or cam.CFrame
+    local t5 = 0.5
+
     local okPk, packet = pcall(function()
-        _PP.counter = math.max(_PP.counter, _PP.lastGame) + 1
         return {
-            _PP.counter,
+            _PP.nextCounter(),
             _PP.nonce(),
             _ppSer(t5) .. ";" .. _ppSer(cf) .. ";" .. _ppSer(event_data) .. ";" .. _ppSer(aim_target) .. (_PP.tail or ""),
             math.floor(workspace:GetServerTimeNow() * 100),
@@ -18895,13 +18956,16 @@ local function fireParryRemote(curveCF)
             cf,
             event_data,
             aim_target,
-            _capturedArgs[9] == true
+            false,
         }
     end)
     if not okPk then
         System.__properties.__fireError = "packet: " .. tostring(packet)
         return false
     end
+
+    _PP.sent = { counter = packet[1], stamp = packet[4], at = _ppNow() }
+
     local ok, err = pcall(function()
         if _capturedRemote:IsA("RemoteEvent") then
             _capturedRemote:FireServer(unpack(packet, 1, 9))
