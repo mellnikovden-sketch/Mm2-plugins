@@ -18905,48 +18905,37 @@ do
         end
         return true
     end
-    System.__boot = {
-        stats = function() return tried end,
-        -- real input: the game's own client code does the parry, nothing is forged
-        press = function()
-            if not VIM then return false end
-            local ok = pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.F, false, game) end)
-            task.delay(0.04, function()
-                pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.F, false, game) end)
-            end)
-            return ok
-        end,
-    }
+    System.__boot = { stats = function() return tried end }
 end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    if genv.NoirInputParry ~= false then
-        if not System.__boot.press() then return false end
-    else
-        if _bootstrapCapture() then return false end
-        if not fireParryRemote(System.curve.get_cframe()) then return false end
-    end
+    if _bootstrapCapture() then return false end
+    if not fireParryRemote(System.curve.get_cframe()) then return false end  
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
     task.delay(0.5,function() if System.__properties.__parries > 0 then System.__properties.__parries=System.__properties.__parries-1 end end)  
     return true
 end  
-function System.parry.keypress()  
-    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    if genv.NoirInputParry ~= false then
-        if not System.__boot.press() then return false end
-    else
-        if _bootstrapCapture() then return false end
-        if not fireParryRemote(System.curve.get_cframe()) then return false end
-    end
-    if System.__properties.__parries > 10000 then return false end  
-    System.__properties.__parries=System.__properties.__parries+1  
-    task.delay(0.5,function() if System.__properties.__parries > 0 then System.__properties.__parries=System.__properties.__parries-1 end end)  
+-- Keypress mode: the game builds its own parry packet (format changed to 9 args, our 8-arg remote send is rejected)
+local _vimKP
+pcall(function() _vimKP = cloneref(game:GetService("VirtualInputManager")) end) -- OK: same call as _bootstrapCapture
+function System.parry.keypress()
+    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return false end
+    if not _vimKP then return false end
+    local ok = pcall(function() _vimKP:SendKeyEvent(true, Enum.KeyCode.F, false, game) end) -- VERIFY: F triggers Block on Delta mobile
+    if not ok then return false end
+    task.delay(0.05, function()
+        pcall(function() _vimKP:SendKeyEvent(false, Enum.KeyCode.F, false, game) end)
+    end)
+    System.__properties.__parries = System.__properties.__parries + 1
+    task.delay(0.5, function()
+        if System.__properties.__parries > 0 then System.__properties.__parries = System.__properties.__parries - 1 end
+    end)
     return true
-end  
+end
 function System.parry.execute_action()  
     local fired = System.parry.execute()
-    if fired and genv.NoirInputParry == false then System.animation.play_grab_parry() end
+    if fired then System.animation.play_grab_parry() end
     return fired  
 end  
 local function linear_predict(a,b,t) return a+(b-a)*t end  
@@ -20269,7 +20258,7 @@ AutoParryGroup:create_toggle("NOIR_AutoParry", {
 AutoParryGroup:create_dropdown("NOIR_AutoParry_Mode", {  
     title = "Parry Mode",  
     options = {"Remote", "Keypress"},  
-    default = "Remote",  
+    default = "Keypress",  
     callback = function(value)  
         getgenv().AutoParryMode = value  
     end  
@@ -20471,7 +20460,7 @@ do
             local function describe(v)
                 local t = typeof(v)
                 if t == "string" then
-                    return string.format("string len=%d '%s'", #v, (v:sub(1, 10):gsub("[^%w%p ]", "?")))
+                    return string.format("string len=%d '%s'", #v, (v:sub(1, 320):gsub("[^%w%p ]", "?")))
                 elseif t == "table" then
                     local n, keys = 0, {}
                     for k in pairs(v) do
@@ -20538,7 +20527,7 @@ do
                             -- always log sends, then check whether the server answered with ParrySuccessAll
                             local mark = tick()
                             lastSend, confirmed = mark, false
-                            log(string.format("[Parry Watch] %s -> true (sent)", name))
+                            log(string.format("[Parry Watch] %s -> true (packet sent)", name))
                             task.delay(0.7, function()
                                 if lastSend == mark and not confirmed then
                                     log("[Parry Watch] sent, NOT confirmed by server (rejected packet/token, or ball out of window)")
@@ -20605,13 +20594,6 @@ AutoParryGroup:create_button("NOIR_ParryCheck", {
         else
             Notify("Parry Check", res == 0 and "all checks passed" or (res .. " failed, log: " .. System.checker.path), 5)
         end
-    end
-})
-AutoParryGroup:create_toggle("NOIR_ParryInput", {
-    title = "Parry via game input (F)",
-    default = true,
-    callback = function(state)
-        genv.NoirInputParry = state
     end
 })
 AutoParryGroup:create_toggle("NOIR_ParryWatch", {
@@ -20748,7 +20730,7 @@ AutoSpamGroup:create_toggle("NOIR_AutoSpam", {
 AutoSpamGroup:create_dropdown("NOIR_AutoSpam_Mode", {  
     title = "Spam Mode",  
     options = {"Remote", "Keypress"},  
-    default = "Remote",  
+    default = "Keypress",  
     callback = function(value)  
         getgenv().AutoSpamMode = value  
     end  
@@ -20789,7 +20771,7 @@ ManualSpamGroup:create_toggle("NOIR_ManualSpam_ShowUI", {
 ManualSpamGroup:create_dropdown("NOIR_ManualSpam_Mode", {  
     title = "Spam Mode",  
     options = {"Remote", "Keypress"},  
-    default = "Remote",  
+    default = "Keypress",  
     callback = function(value)  
         getgenv().ManualSpamMode = value  
     end  
@@ -20802,7 +20784,7 @@ ManualSpamGroup:create_toggle("NOIR_ManualSpam_AnimationFix", {
         macroAnimFix = state  
     end  
 })  
-getgenv().AutoParryMode = getgenv().AutoParryMode or "Remote"  
+getgenv().AutoParryMode = getgenv().AutoParryMode or "Keypress"  
 getgenv().ManualSpamMode = getgenv().ManualSpamMode or "Remote"  
 getgenv().AutoSpamMode = getgenv().AutoSpamMode or "Remote"  
 getgenv().AutoSpamAnimationFix = getgenv().AutoSpamAnimationFix ~= false  
@@ -27312,7 +27294,7 @@ getgenv().AutoVote = getgenv().AutoVote or false
 getgenv().AutoStop = getgenv().AutoStop or false  
 getgenv().CameraEnabled = getgenv().CameraEnabled or false  
 getgenv().CameraFOV = getgenv().CameraFOV or 70  
-getgenv().AutoParryMode = getgenv().AutoParryMode or "Remote"  
+getgenv().AutoParryMode = getgenv().AutoParryMode or "Keypress"  
 local Unlock = Category:create_tab("Unlock", "7733992528")  
 local World = Category:create_tab("World", "7733954760")  
 local Immortal = Category:create_tab("Immortal", "7733765398")  
