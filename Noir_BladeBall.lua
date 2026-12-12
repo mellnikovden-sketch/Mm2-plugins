@@ -18546,9 +18546,7 @@ end
 -- payload = ser(a5)..";"..ser(a6)..";"..ser(a7)..";"..ser(a8)..TAIL, TAIL is learned from the game's own packet
 -- ser: number "d%.3f", string "s<len>:<str>", Vector3 "v%.2f,%.2f,%.2f", CFrame "c" pos %.2f + look %.3f + up %.3f,
 --      table "{" .. key "=" value "," .. "}" (keys sorted by byte order, numbers numerically)
-local _PP = { counter = 0, lastGame = 0, tail = nil, fmt = "no game packet seen yet", srvKeys = {}, srvN = 0, lastSrv = nil, arg2Srv = false, checked = false,
-    layout = "none", sig1Seen = {}, sig1Last = nil, srv64 = {}, srv64N = 0, lastSrv64 = nil, arg1Srv = false, samples = {},
-    viaKey = false, lastSend = 0, confirmedAt = 0, miss = 0, remoteBadUntil = 0 }
+local _PP = { counter = 0, lastGame = 0, tail = nil, fmt = "no game packet seen yet", srvKeys = {}, srvN = 0, lastSrv = nil, arg2Srv = false, checked = false }
 local function _ppSer(v)
     local t = typeof(v)
     if t == "number" then return "d" .. string.format("%.3f", v)
@@ -18573,39 +18571,21 @@ end
 local function _ppBuild(args)
     return _ppSer(args[5]) .. ";" .. _ppSer(args[6]) .. ";" .. _ppSer(args[7]) .. ";" .. _ppSer(args[8])
 end
--- layouts: v3 (current game) [1]=64-hex string [2]=counter [3]=floor(serverTime*100) [4]=payload, [5..9] unchanged
---          v2 (old game)     [1]=counter [2]=48-char nonce [3]=payload [4]=floor(serverTime*100)
-function _PP.layoutOf(args)
-    if type(args[1]) == "string" and #args[1] == 64 and args[1]:match("^%x+$")
-        and type(args[2]) == "number" and type(args[3]) == "number" and type(args[4]) == "string" then
-        return "v3"
-    elseif type(args[1]) == "number" and type(args[2]) == "string" and type(args[3]) == "string" then
-        return "v2"
-    end
-    return "unknown"
-end
 -- called for every valid (>= 8 args) call that is not ours: follows the game's counter, learns the payload tail,
--- self-tests the serializer against the game's real payload, classifies arg[1] (v3), keeps raw samples for dump()
+-- self-tests the serializer against the game's real arg[3], notes whether arg[2] came from a server event
 function _PP.note(remote, args)
     if type(checkcaller) == "function" and checkcaller() then return end
-    local layout = _PP.layoutOf(args)
-    _PP.layout = layout
-    local cIdx, pIdx = (layout == "v3") and 2 or 1, (layout == "v3") and 4 or 3
-    local c = tonumber(args[cIdx])
+    _PP.grabChain()
+    local c = tonumber(args[2])
     if c and c > _PP.lastGame then _PP.lastGame = c end
-    if layout == "v3" then
-        local a1 = args[1]
-        _PP.sig1Seen[a1] = (_PP.sig1Seen[a1] or 0) + 1
-        _PP.sig1Last = a1
-        if _PP.srv64[a1] then _PP.arg1Srv = true end
-        _PP.samples[#_PP.samples + 1] = table.clone(args)
-        if #_PP.samples > 12 then table.remove(_PP.samples, 1) end
-    elseif type(args[2]) == "string" and _PP.srvKeys[args[2]] then
-        _PP.arg2Srv = true
+    if type(args[2]) == "string" and _PP.srvKeys[args[2]] then _PP.arg2Srv = true end
+    local theirs
+    for i = 1, 4 do -- the first 4 args are reordered between game versions: the payload is the string starting "d<num>;c"
+        if type(args[i]) == "string" and args[i]:match("^d[%d%.%-]+;c") then theirs = args[i] break end
     end
-    if _PP.checked or type(args[pIdx]) ~= "string" then return end
+    if _PP.checked or not theirs then return end
     _PP.checked = true
-    local mine, theirs = _ppBuild(args), args[pIdx]
+    local mine = _ppBuild(args)
     if theirs:sub(1, #mine) == mine then
         _PP.tail = theirs:sub(#mine + 1)
         _PP.fmt = string.format("OK payload matches, tail=%q", _PP.tail)
@@ -18616,50 +18596,6 @@ function _PP.note(remote, args)
         _PP.fmt = string.format("MISMATCH at char %d: game '%s' ours '%s'", i, theirs:sub(i, i + 30), mine:sub(i, i + 30))
     end
 end
--- v3 arg[1]: we can only send it when it is reusable. returns value, how  |  nil, reason
-function _PP.sig()
-    if _PP.layout ~= "v3" then return nil, "layout " .. tostring(_PP.layout) end
-    local distinct, total = 0, 0
-    for _, n in pairs(_PP.sig1Seen) do distinct += 1; total += n end
-    if total >= 2 and distinct == 1 then return _PP.sig1Last, "const" end
-    if _PP.arg1Srv and _PP.lastSrv64 then return _PP.lastSrv64, "server" end
-    if total < 2 then return nil, "need 2+ game parries to classify arg1" end
-    return nil, "arg1 differs per packet and is not server-sent (hash/HMAC?)"
-end
--- raw game packets -> workspace/noir_parry_samples.json (full strings, CFrame as 12 components)
-function _PP.dump()
-    if type(writefile) ~= "function" then return false, "writefile unavailable" end
-    local function enc(v)
-        local t = typeof(v)
-        if t == "string" or t == "number" or t == "boolean" then return v end
-        if t == "CFrame" then return { cf = { v:GetComponents() } } end
-        if t == "Vector3" then return { v3 = { v.X, v.Y, v.Z } } end
-        if t == "table" then
-            local out = {}
-            for k, x in pairs(v) do out[tostring(k)] = enc(x) end
-            return out
-        end
-        return tostring(v)
-    end
-    local rows = {}
-    for i, s in ipairs(_PP.samples) do
-        local row = {}
-        for j = 1, 9 do row[j] = enc(s[j]) end
-        rows[i] = row
-    end
-    local ok, err = pcall(function()
-        writefile("noir_parry_samples.json", game:GetService("HttpService"):JSONEncode(rows))
-    end)
-    return ok, ok and #rows or tostring(err)
-end
--- our own parries are confirmed by ParrySuccessAll carrying LocalPlayer (same test Parry Watch uses)
-pcall(function()
-    game:GetService("ReplicatedStorage").Remotes.ParrySuccessAll.OnClientEvent:Connect(function(...)
-        for i = 1, select("#", ...) do
-            if select(i, ...) == LocalPlayer then _PP.confirmedAt = tick() end
-        end
-    end)
-end)
 function _PP.nonce()
     if _PP.arg2Srv and _PP.lastSrv then return _PP.lastSrv end
     local chars, out = "0123456789abcdefghijklmnopqrstuvwxyz", {}
@@ -18668,6 +18604,64 @@ function _PP.nonce()
         out[i] = chars:sub(k, k)
     end
     return table.concat(out)
+end
+
+-- ===== driver: the 64-hex arg[1] cannot be derived from the visible fields, so Remote mode calls the game's own
+-- parry code (a function from the call chain of the game's FireServer); the game builds and signs the packet itself.
+_PP.tryN, _PP.tryLog, _PP.driving, _PP.driveSaw, _PP.driver = 0, {}, false, false, nil
+local function _ppFakeInput()
+    return { KeyCode = Enum.KeyCode.F, UserInputType = Enum.UserInputType.Keyboard, UserInputState = Enum.UserInputState.Begin }
+end
+_PP.variants = {
+    function(f) return f() end,
+    function(f) return f(_ppFakeInput(), false) end,
+    function(f) return f("Block", Enum.UserInputState.Begin, _ppFakeInput()) end,
+}
+-- record the Lua functions on the stack of a game parry call (innermost first), skipping our own chunk and C frames
+function _PP.grabChain()
+    pcall(function()
+        local mySrc = debug.info(_PP.note, "s") -- OK: debug.info confirmed in check log
+        local chain = {}
+        for lvl = 1, 14 do
+            local src, fn = debug.info(lvl, "sf")
+            if src == nil then break end
+            if type(fn) == "function" and src ~= "[C]" and src ~= "=[C]" and src ~= mySrc then
+                chain[#chain + 1] = fn
+            end
+        end
+        if #chain > 0 then _PP.chain = chain end
+    end)
+end
+-- true = the game fired its parry packet because of our call. unknown drivers are tried one per call, then remembered
+function _PP.drive()
+    local chain = _PP.chain
+    if _PP.driver then
+        local d = _PP.driver
+        _PP.driving, _PP.driveSaw = true, false
+        local ok = pcall(_PP.variants[d.v], d.fn)
+        task.wait()
+        _PP.driving = false
+        return ok and _PP.driveSaw
+    end
+    if not chain or #chain == 0 then return false, "no chain" end
+    local total = #chain * #_PP.variants
+    if _PP.tryN >= total then return false, "exhausted" end
+    local idx = _PP.tryN
+    _PP.tryN = _PP.tryN + 1
+    local fi = math.floor(idx / #_PP.variants) + 1
+    local vi = idx % #_PP.variants + 1
+    _PP.driving, _PP.driveSaw = true, false
+    local ok, err = pcall(_PP.variants[vi], chain[fi])
+    task.wait() -- the game may fire from a spawned thread
+    _PP.driving = false
+    if _PP.driveSaw then
+        _PP.driver = { fn = chain[fi], v = vi, fi = fi }
+        return true
+    end
+    if #_PP.tryLog < 12 then
+        _PP.tryLog[#_PP.tryLog + 1] = string.format("chain[%d] v%d: %s", fi, vi, ok and "no packet" or tostring(err):sub(1, 70))
+    end
+    return false, "trying"
 end
 function _is_valid(args)  
     local n = args and (args.n or #args) or 0
@@ -18687,6 +18681,7 @@ function _hook(remote)
             return function(_, ...)  
                 local _arguments = {...}  
                 _arguments.n = select("#", ...)
+                if _PP.driving and _arguments.n >= 8 then _PP.driveSaw = true end
                 _noteSeen(self, _arguments.n)
                 if _is_valid(_arguments) then  
                     pcall(_PP.note, self, _arguments)
@@ -18726,12 +18721,6 @@ for _, _r in pairs(replicated_storage:GetDescendants()) do
                         _PP.srvKeys[v] = true
                         _PP.lastSrv = v
                     end
-                    if type(v) == "string" and #v == 64 and v:match("^%x+$") then
-                        _PP.srv64N = _PP.srv64N + 1
-                        if _PP.srv64N > 64 then _PP.srv64 = {}; _PP.srv64N = 1 end
-                        _PP.srv64[v] = true
-                        _PP.lastSrv64 = v
-                    end
                 end
             end)
         end)
@@ -18746,6 +18735,9 @@ do
         local oldNc
         local function handler(self, ...)
             local method = getnamecallmethod() -- must be read first, before any other call
+            if _PP.driving and (method == "FireServer" or method == "InvokeServer") and select("#", ...) >= 8 then
+                _PP.driveSaw = true
+            end
             if (method == "FireServer" or method == "InvokeServer")
                 and not (type(checkcaller) == "function" and checkcaller()) then
                 local args = { ... }
@@ -18782,6 +18774,10 @@ local function fireParryRemote(curveCF)
     if not _capturedRemote or not _capturedArgs then  
         return false  
     end  
+    if _PP.driver or (_PP.chain and _PP.tryN < #_PP.chain * #_PP.variants) then
+        local r = _PP.drive()
+        return r == true
+    end
     local cam = Workspace.CurrentCamera  
     if not cam then return false end
     local is_mobile = System.__properties.__is_mobile  
@@ -18809,22 +18805,19 @@ local function fireParryRemote(curveCF)
     end  
     local cf = curveCF or cam.CFrame
     local t5 = type(_capturedArgs[5]) == "number" and _capturedArgs[5] or 0.5
-    local sig, sigHow
-    if _PP.layout == "v3" then
-        sig, sigHow = _PP.sig()
-        if not sig then
-            System.__properties.__fireError = "v3 arg[1] unresolved: " .. tostring(sigHow)
-            return false, "unsigned"
-        end
-    end
     local okPk, packet = pcall(function()
         _PP.counter = math.max(_PP.counter, _PP.lastGame) + 1
-        local now = math.floor(workspace:GetServerTimeNow() * 100)
-        local payload = _ppSer(t5) .. ";" .. _ppSer(cf) .. ";" .. _ppSer(event_data) .. ";" .. _ppSer(aim_target) .. (_PP.tail or "")
-        if _PP.layout == "v3" then
-            return { sig, _PP.counter, now, payload, t5, cf, event_data, aim_target, _capturedArgs[9] == true }
-        end
-        return { _PP.counter, _PP.nonce(), payload, now, t5, cf, event_data, aim_target, _capturedArgs[9] == true }
+        return {
+            _PP.counter,
+            _PP.nonce(),
+            _ppSer(t5) .. ";" .. _ppSer(cf) .. ";" .. _ppSer(event_data) .. ";" .. _ppSer(aim_target) .. (_PP.tail or ""),
+            math.floor(workspace:GetServerTimeNow() * 100),
+            t5,
+            cf,
+            event_data,
+            aim_target,
+            _capturedArgs[9] == true
+        }
     end)
     if not okPk then
         System.__properties.__fireError = "packet: " .. tostring(packet)
@@ -18842,20 +18835,6 @@ local function fireParryRemote(curveCF)
     if not ok and not System.__properties.__fireError then
         System.__properties.__fireError = tostring(err)
         warn("[Noir Blade] Parry send: " .. tostring(err))
-    end
-    if ok then
-        local mark = tick()
-        _PP.lastSend = mark
-        task.delay(0.8, function()
-            if _PP.lastSend ~= mark then return end
-            if _PP.confirmedAt >= mark then _PP.miss = 0; return end
-            _PP.miss += 1
-            if _PP.miss >= 3 then
-                _PP.miss = 0
-                _PP.remoteBadUntil = tick() + 60
-                pcall(Notify, "Noir", "Remote parry unconfirmed x3, keypress for 60s", 4)
-            end
-        end)
     end
     return ok
 end  
@@ -19083,17 +19062,8 @@ do
 end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    -- no captured game packet yet, arg[1] not reproducible, or remote keeps going unconfirmed -> let the game build its own packet
-    local viaKey = (not _capturedRemote) or tick() < _PP.remoteBadUntil
-    if not viaKey then
-        local sent, why = fireParryRemote(System.curve.get_cframe())
-        if not sent then
-            if why ~= "unsigned" then return false end
-            viaKey = true
-        end
-    end
-    _PP.viaKey = viaKey
-    if viaKey then return System.parry.keypress() end
+    if _bootstrapCapture() then return false end
+    if not fireParryRemote(System.curve.get_cframe()) then return false end  
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
     task.delay(0.5,function() if System.__properties.__parries > 0 then System.__properties.__parries=System.__properties.__parries-1 end end)  
@@ -19118,7 +19088,7 @@ function System.parry.keypress()
 end
 function System.parry.execute_action()  
     local fired = System.parry.execute()
-    if fired and not _PP.viaKey then System.animation.play_grab_parry() end
+    if fired then System.animation.play_grab_parry() end
     return fired  
 end  
 local function linear_predict(a,b,t) return a+(b-a)*t end  
@@ -20656,14 +20626,10 @@ do
                 end
                 return t .. " " .. tostring(v)
             end
-            info("game sent " .. #_capturedArgs .. " args | layout=" .. tostring(_PP.layout))
-            local sg, how = _PP.sig()
-            local d1, t1 = 0, 0
-            for _, n in pairs(_PP.sig1Seen) do d1 += 1; t1 += n end
-            info(string.format("packet format: %s | arg1: %d distinct in %d packets, server-sent: %s, signer: %s (%s) | counter ours %s game %s | keypress-fallback: %s",
-                _PP.fmt, d1, t1, tostring(_PP.arg1Srv), sg and "ok" or "NONE", tostring(how), tostring(_PP.counter), tostring(_PP.lastGame), tostring(tick() < _PP.remoteBadUntil)))
-            local okD, nD = _PP.dump()
-            info("samples -> workspace/noir_parry_samples.json: " .. tostring(okD) .. " " .. tostring(nD))
+            info("game sent " .. #_capturedArgs .. " args, script sends 9 (counter, nonce, payload, time, 0.5, CFrame, table, table, false)")
+            info("packet format: " .. _PP.fmt .. " | arg2 from server event: " .. tostring(_PP.arg2Srv) .. " | counter ours " .. tostring(_PP.counter) .. " game " .. tostring(_PP.lastGame))
+            info("driver: " .. (_PP.driver and string.format("FOUND chain[%d] variant %d", _PP.driver.fi, _PP.driver.v) or string.format("not found, tried %d of %d", _PP.tryN, #(_PP.chain or {}) * #_PP.variants)) .. " | chain size " .. tostring(#(_PP.chain or {})))
+            for _, l in ipairs(_PP.tryLog) do info("  driver try " .. l) end
             for i = 1, #_capturedArgs do
                 info(string.format("  arg[%d] = %s", i, describe(_capturedArgs[i])))
             end
