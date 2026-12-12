@@ -18526,9 +18526,22 @@ local _original = {}
 local _captured = nil  
 local _capturedRemote = nil  
 local _capturedArgs = nil  
+local _seen, _seenOrder = {}, {}
+local function _noteSeen(remote, argc)
+    if typeof(remote) ~= "Instance" then return end
+    local rec = _seen[remote]
+    if not rec then
+        rec = { remote = remote, count = 0, argc = 0 }
+        _seen[remote] = rec
+        table.insert(_seenOrder, rec)
+    end
+    rec.count += 1
+    rec.argc = math.max(rec.argc, argc)
+    rec.last = tick()
+end
 function _is_valid(args)  
-    if not args or #args < 8 then return false end  
-    return true  
+    local n = args and (args.n or #args) or 0
+    return n >= 8
 end  
 function _hook(remote)  
     if not remote then return end  
@@ -18543,6 +18556,8 @@ function _hook(remote)
            (key == 'InvokeServer' and self:IsA('RemoteFunction')) then  
             return function(_, ...)  
                 local _arguments = {...}  
+                _arguments.n = select("#", ...)
+                _noteSeen(self, _arguments.n)
                 if _is_valid(_arguments) then  
                     if not _reverted[self] then  
                         _reverted[self] = _arguments  
@@ -18551,7 +18566,7 @@ function _hook(remote)
                         _capturedArgs = _arguments  
                     end  
                 end  
-                return _old(self, key)(_, unpack(_arguments))  
+                return _old(self, key)(_, unpack(_arguments, 1, _arguments.n))  
             end  
         end  
         return _old(self, key)  
@@ -18576,16 +18591,18 @@ do
         local oldNc
         local function handler(self, ...)
             local method = getnamecallmethod() -- must be read first, before any other call
-            if (method == "FireServer" or method == "InvokeServer") and not _capturedRemote
+            if (method == "FireServer" or method == "InvokeServer")
                 and not (type(checkcaller) == "function" and checkcaller()) then
                 local args = { ... }
-                if _is_valid(args) and typeof(self) == "Instance"
-                    and (self.ClassName == "RemoteEvent" or self.ClassName == "RemoteFunction")
-                    and not _reverted[self] then
-                    _reverted[self] = args
-                    _captured = { remote = self, args = args }
-                    _capturedRemote = self
-                    _capturedArgs = args
+                args.n = select("#", ...)
+                if typeof(self) == "Instance" and (self.ClassName == "RemoteEvent" or self.ClassName == "RemoteFunction") then
+                    _noteSeen(self, args.n)
+                    if not _capturedRemote and _is_valid(args) and not _reverted[self] then
+                        _reverted[self] = args
+                        _captured = { remote = self, args = args }
+                        _capturedRemote = self
+                        _capturedArgs = args
+                    end
                 end
             end
             return oldNc(self, ...)
@@ -20420,6 +20437,16 @@ do
             if boot then info("boot: F pressed " .. boot.stats() .. " times without capture, press the game's Block button once") end
             local UIS = game:GetService("UserInputService")
             info(string.format("input: touch=%s keyboard=%s mouse=%s", tostring(UIS.TouchEnabled), tostring(UIS.KeyboardEnabled), tostring(UIS.MouseEnabled)))
+        end
+        do
+            local list = {}
+            for _, rec in ipairs(_seenOrder) do table.insert(list, rec) end
+            table.sort(list, function(x, y) return (x.last or 0) > (y.last or 0) end)
+            info("remotes seen via FireServer/InvokeServer: " .. #list .. " (newest first, parry call has argc>=8)")
+            for i, rec in ipairs(list) do
+                if i > 12 then info("  ... " .. (#list - 12) .. " more") break end
+                info(string.format("  %s argc=%d x%d", rec.remote:GetFullName(), rec.argc, rec.count))
+            end
         end
         if _capturedArgs then
             local function describe(v)
