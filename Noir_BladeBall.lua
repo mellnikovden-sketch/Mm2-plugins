@@ -20137,6 +20137,26 @@ do
     local ck = {}
     System.checker = ck
 
+    -- everything goes to console AND to a file in the executor workspace folder
+    local LOG_PATH = "NoirParryCheck.txt"
+    ck.path = LOG_PATH
+    local buffer = {}
+    local can_write = type(writefile) == "function"
+    if can_write then pcall(writefile, LOG_PATH, "") end -- fresh log per execution
+    local function log(line)
+        print(line)
+        if not can_write then return end
+        local stamped = os.date("%H:%M:%S") .. " " .. line
+        if type(appendfile) == "function" then
+            pcall(appendfile, LOG_PATH, stamped .. "\n")
+        else
+            table.insert(buffer, stamped)
+            if #buffer > 3000 then table.remove(buffer, 1) end
+            pcall(writefile, LOG_PATH, table.concat(buffer, "\n") .. "\n")
+        end
+    end
+    ck.log = log
+
     local function find_real_ball()
         local balls = Workspace:FindFirstChild("Balls")
         if not balls then return nil, 0 end
@@ -20320,7 +20340,8 @@ do
         local why = ck.blockers()
         add(#why == 0, "nothing blocks the parry loop right now", #why > 0 and table.concat(why, " | ") or nil)
 
-        for _, l in ipairs(lines) do print("[Parry Check] " .. l) end
+        log("[Parry Check] ---- run, " .. fails .. " failed ----")
+        for _, l in ipairs(lines) do log("[Parry Check] " .. l) end
         if type(setclipboard) == "function" then pcall(setclipboard, table.concat(lines, "\n")) end
         return fails
     end
@@ -20329,6 +20350,7 @@ do
     local watch_on, wrapped = false, {}
     function ck.watch(state)
         watch_on = state
+        log("[Parry Watch] " .. (state and "started" or "stopped"))
         if state then
             local lastPrint = 0
             for _, name in ipairs({ "execute_action", "keypress" }) do
@@ -20339,7 +20361,7 @@ do
                         local r = orig(...)
                         if tick() - lastPrint > 0.5 then
                             lastPrint = tick()
-                            print(string.format("[Parry Watch] %s -> %s", name, tostring(r)))
+                            log(string.format("[Parry Watch] %s -> %s", name, tostring(r)))
                         end
                         return r
                     end
@@ -20353,7 +20375,7 @@ do
                     local key = (msg:gsub("[%d%.]+", "#"))
                     if key ~= lastKey then
                         lastKey = key
-                        print("[Parry Watch] " .. msg)
+                        log("[Parry Watch] " .. msg)
                     end
                     task.wait(0.25)
                 end
@@ -20371,10 +20393,10 @@ AutoParryGroup:create_button("NOIR_ParryCheck", {
     callback = function()
         local ok, res = pcall(System.checker.run)
         if not ok then
-            warn("[Parry Check] " .. tostring(res))
+            System.checker.log("[Parry Check] checker error: " .. tostring(res))
             Notify("Parry Check", "checker error, see console", 5)
         else
-            Notify("Parry Check", res == 0 and "all checks passed" or (res .. " failed, see console (copied)"), 5)
+            Notify("Parry Check", res == 0 and "all checks passed" or (res .. " failed, log: " .. System.checker.path), 5)
         end
     end
 })
