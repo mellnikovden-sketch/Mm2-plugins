@@ -18905,12 +18905,27 @@ do
         end
         return true
     end
-    System.__boot = { stats = function() return tried end }
+    System.__boot = {
+        stats = function() return tried end,
+        -- real input: the game's own client code does the parry, nothing is forged
+        press = function()
+            if not VIM then return false end
+            local ok = pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.F, false, game) end)
+            task.delay(0.04, function()
+                pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.F, false, game) end)
+            end)
+            return ok
+        end,
+    }
 end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    if _bootstrapCapture() then return false end
-    if not fireParryRemote(System.curve.get_cframe()) then return false end  
+    if genv.NoirInputParry ~= false then
+        if not System.__boot.press() then return false end
+    else
+        if _bootstrapCapture() then return false end
+        if not fireParryRemote(System.curve.get_cframe()) then return false end
+    end
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
     task.delay(0.5,function() if System.__properties.__parries > 0 then System.__properties.__parries=System.__properties.__parries-1 end end)  
@@ -18918,8 +18933,12 @@ function System.parry.execute()
 end  
 function System.parry.keypress()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    if _bootstrapCapture() then return false end
-    if not fireParryRemote(System.curve.get_cframe()) then return false end  
+    if genv.NoirInputParry ~= false then
+        if not System.__boot.press() then return false end
+    else
+        if _bootstrapCapture() then return false end
+        if not fireParryRemote(System.curve.get_cframe()) then return false end
+    end
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
     task.delay(0.5,function() if System.__properties.__parries > 0 then System.__properties.__parries=System.__properties.__parries-1 end end)  
@@ -18927,7 +18946,7 @@ function System.parry.keypress()
 end  
 function System.parry.execute_action()  
     local fired = System.parry.execute()
-    if fired then System.animation.play_grab_parry() end
+    if fired and genv.NoirInputParry == false then System.animation.play_grab_parry() end
     return fired  
 end  
 local function linear_predict(a,b,t) return a+(b-a)*t end  
@@ -20519,7 +20538,7 @@ do
                             -- always log sends, then check whether the server answered with ParrySuccessAll
                             local mark = tick()
                             lastSend, confirmed = mark, false
-                            log(string.format("[Parry Watch] %s -> true (packet sent)", name))
+                            log(string.format("[Parry Watch] %s -> true (sent)", name))
                             task.delay(0.7, function()
                                 if lastSend == mark and not confirmed then
                                     log("[Parry Watch] sent, NOT confirmed by server (rejected packet/token, or ball out of window)")
@@ -20586,6 +20605,13 @@ AutoParryGroup:create_button("NOIR_ParryCheck", {
         else
             Notify("Parry Check", res == 0 and "all checks passed" or (res .. " failed, log: " .. System.checker.path), 5)
         end
+    end
+})
+AutoParryGroup:create_toggle("NOIR_ParryInput", {
+    title = "Parry via game input (F)",
+    default = true,
+    callback = function(state)
+        genv.NoirInputParry = state
     end
 })
 AutoParryGroup:create_toggle("NOIR_ParryWatch", {
