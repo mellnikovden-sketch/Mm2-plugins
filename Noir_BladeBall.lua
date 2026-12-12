@@ -18621,6 +18621,8 @@ _PP.tryN, _PP.tryLog, _PP.driving, _PP.driveSaw, _PP.driver = 0, {}, false, fals
 -- so the driver stays OFF. The forged packet is untested: it is allowed only for layout A (arg1 = counter number,
 -- arg2 = 48-char string), where no signature is visible. Layout B (arg1 = 64 hex) and an unknown layout use the F key.
 _PP.ALLOW_DRIVER = false
+-- false = install NO remote hooks at all (F key only, nothing for the game to detect). Remote forging then never learns the layout.
+_PP.HOOKS = true
 _PP.ALLOW_FORGE = true
 function _PP.layoutOf(a)
     if type(a) ~= "table" then return nil end
@@ -18719,7 +18721,7 @@ function _hook(remote)
     end  
     setreadonly(_meta, true)  
 end  
-for _iterator, _remote in pairs(replicated_storage:GetDescendants()) do  
+for _iterator, _remote in pairs(_PP.HOOKS and replicated_storage:GetDescendants() or {}) do  
     if _remote:IsA('RemoteEvent') or _remote:IsA('RemoteFunction') then  
         local hookOk, hookErr = pcall(_hook, _remote)
         if not hookOk and not System.__properties.__hookError then
@@ -18729,7 +18731,7 @@ for _iterator, _remote in pairs(replicated_storage:GetDescendants()) do
     end  
 end  
 -- does the game's per-parry arg[2] come from a server event? remember 48-char [0-9a-z] strings the server sends us
-for _, _r in pairs(replicated_storage:GetDescendants()) do
+for _, _r in pairs(_PP.HOOKS and replicated_storage:GetDescendants() or {}) do
     if _r:IsA('RemoteEvent') then
         pcall(function()
             _r.OnClientEvent:Connect(function(...)
@@ -18747,7 +18749,7 @@ for _, _r in pairs(replicated_storage:GetDescendants()) do
     end
 end
 -- second capture path: remote:FireServer(...) is a namecall and never touches __index
-do
+if _PP.HOOKS then
     local ncOk, ncErr = pcall(function()
         if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
             error("hookmetamethod/getnamecallmethod unavailable")
@@ -18783,7 +18785,7 @@ do
 end
 -- capture path 3: same hook style as parry_spy.lua (which sees the game's parry call even when paths 1 and 2 do not).
 -- The game's call stack is read synchronously (debug.info only); everything else is deferred so the namecall state stays intact.
-do
+if _PP.HOOKS then
     local function seen(remote, p)
         if typeof(remote) ~= "Instance" then return end
         local cn = remote.ClassName
