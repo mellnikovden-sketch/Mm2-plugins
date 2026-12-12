@@ -18573,9 +18573,11 @@ local function _ppBuild(args)
 end
 -- called for every valid (>= 8 args) call that is not ours: follows the game's counter, learns the payload tail,
 -- self-tests the serializer against the game's real arg[3], notes whether arg[2] came from a server event
-function _PP.note(remote, args)
-    if type(checkcaller) == "function" and checkcaller() then return end
-    _PP.grabChain()
+function _PP.note(remote, args, trusted)
+    if not trusted then
+        if type(checkcaller) == "function" and checkcaller() then return end
+        _PP.grabChain()
+    end
     local c = tonumber(args[2])
     if c and c > _PP.lastGame then _PP.lastGame = c end
     if type(args[2]) == "string" and _PP.srvKeys[args[2]] then _PP.arg2Srv = true end
@@ -18759,6 +18761,62 @@ do
     end)
     if not ncOk and not System.__properties.__hookError then
         System.__properties.__hookError = "namecall: " .. tostring(ncErr)
+    end
+end
+-- capture path 3: same hook style as parry_spy.lua (which sees the game's parry call even when paths 1 and 2 do not).
+-- The game's call stack is read synchronously (debug.info only); everything else is deferred so the namecall state stays intact.
+do
+    local function seen(remote, p)
+        if typeof(remote) ~= "Instance" then return end
+        local cn = remote.ClassName
+        if cn ~= "RemoteEvent" and cn ~= "RemoteFunction" then return end
+        _noteSeen(remote, p.n)
+        if p.n >= 8 then
+            pcall(_PP.note, remote, p, true)
+            if not _capturedRemote and not _reverted[remote] then
+                _reverted[remote] = p
+                _captured = { remote = remote, args = p }
+                _capturedRemote = remote
+                _capturedArgs = p
+            end
+        end
+    end
+    local function ours()
+        return type(checkcaller) == "function" and checkcaller()
+    end
+    local p3Ok, p3Err = pcall(function()
+        local oldNc3
+        oldNc3 = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            local method = getnamecallmethod()
+            if method == "FireServer" or method == "InvokeServer" then
+                if _PP.driving and select("#", ...) >= 8 then _PP.driveSaw = true end
+                if not ours() then
+                    local p = table.pack(...)
+                    if p.n >= 8 then _PP.grabChain() end
+                    task.defer(seen, self, p)
+                end
+            end
+            return oldNc3(self, ...)
+        end))
+        local oldIdx3
+        oldIdx3 = hookmetamethod(game, "__index", newcclosure(function(self, key)
+            local real = oldIdx3(self, key)
+            if (key == "FireServer" or key == "InvokeServer") and typeof(self) == "Instance" and type(real) == "function" then
+                return newcclosure(function(s, ...)
+                    if _PP.driving and select("#", ...) >= 8 then _PP.driveSaw = true end
+                    if not ours() then
+                        local p = table.pack(...)
+                        if p.n >= 8 then _PP.grabChain() end
+                        task.defer(seen, s, p)
+                    end
+                    return real(s, ...)
+                end)
+            end
+            return real
+        end))
+    end)
+    if not p3Ok and not System.__properties.__hookError then
+        System.__properties.__hookError = "path3: " .. tostring(p3Err)
     end
 end
 task.wait(5)  
