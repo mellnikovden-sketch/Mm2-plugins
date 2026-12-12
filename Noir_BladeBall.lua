@@ -18836,8 +18836,32 @@ function System.curve.get_cframe()
     return cf  
 end  
 System.parry = {}  
+-- remote + uid only exist once the game itself parries; until then press the game's parry key (F)
+-- so the hook captures them, instead of requiring a manual parry
+local _bootVIM
+do
+    local okV, v = pcall(function() return cloneref(game:GetService("VirtualInputManager")) end)
+    if okV then _bootVIM = v end
+end
+local _lastBoot = 0
+local function _bootstrapCapture()
+    if _capturedRemote then return false end
+    if tick() - _lastBoot < 0.4 then return true end
+    _lastBoot = tick()
+    if _bootVIM then
+        pcall(function() _bootVIM:SendKeyEvent(true, Enum.KeyCode.F, false, game) end)
+        task.delay(0.05, function()
+            pcall(function() _bootVIM:SendKeyEvent(false, Enum.KeyCode.F, false, game) end)
+        end)
+    end
+    if System.checker and System.checker.log then
+        System.checker.log("[Parry Boot] remote not captured, pressed F to let the game parry once" .. (_bootVIM and "" or " (VirtualInputManager unavailable)"))
+    end
+    return true
+end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
+    if _bootstrapCapture() then return false end
     if not fireParryRemote(System.curve.get_cframe()) then return false end  
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
@@ -18846,6 +18870,7 @@ function System.parry.execute()
 end  
 function System.parry.keypress()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
+    if _bootstrapCapture() then return false end
     if not fireParryRemote(System.curve.get_cframe()) then return false end  
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
@@ -20385,7 +20410,8 @@ do
         -- 4. game state
         local char = LocalPlayer.Character
         add(char ~= nil and char.PrimaryPart ~= nil, "character + PrimaryPart")
-        add(Alive ~= nil and Alive:FindFirstChild(LocalPlayer.Name) ~= nil, "you are in Workspace.Alive", "you are in the lobby / dead / spectating: join a match")
+        local aliveOk = Alive ~= nil and Alive:FindFirstChild(LocalPlayer.Name) ~= nil
+        add(aliveOk, "you are in Workspace.Alive", (not aliveOk) and "lobby / dead / spectating: join a match" or nil)
         local balls = Workspace:FindFirstChild("Balls")
         add(balls ~= nil, "Workspace.Balls")
         local _, n = find_real_ball()
