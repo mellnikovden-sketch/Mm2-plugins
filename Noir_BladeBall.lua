@@ -18620,7 +18620,7 @@ _PP.tryN, _PP.tryLog, _PP.driving, _PP.driveSaw, _PP.driver = 0, {}, false, fals
 -- The kick (HSH-P3, error 267) came right after the DRIVER made the game fire from our thread with a fake input table,
 -- so the driver stays OFF. The forged packet is untested: it is allowed only for layout A (arg1 = counter number,
 -- arg2 = 48-char string), where no signature is visible. Layout B (arg1 = 64 hex) and an unknown layout use the F key.
-_PP.ALLOW_DRIVER = false
+_PP.ALLOW_DRIVER = true -- Remote on signed servers (layout B): call the game's own parry code instead of pressing F. Risky: the kick HSH-P3 followed this once.
 -- false = install NO remote hooks at all (F key only, nothing for the game to detect). Remote forging then never learns the layout.
 _PP.HOOKS = true
 _PP.ALLOW_FORGE = true
@@ -19141,7 +19141,21 @@ do
 end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    if not (_PP.ALLOW_FORGE and _PP.layout() == "A") then return System.parry.keypress() end
+    if not (_PP.ALLOW_FORGE and _PP.layout() == "A") then
+        -- signed or unknown layout: no input events; the game builds and signs the packet when we call its parry code.
+        -- until a driver is found (needs one game parry first, which the F key provides) and whenever it fails, F covers the parry.
+        if _PP.ALLOW_DRIVER and _PP.chain and (_PP.driver or _PP.tryN < #_PP.chain * #_PP.variants) then
+            local r = _PP.drive()
+            if r == true then
+                System.__properties.__parries = System.__properties.__parries + 1
+                task.delay(0.5, function()
+                    if System.__properties.__parries > 0 then System.__properties.__parries = System.__properties.__parries - 1 end
+                end)
+                return true
+            end
+        end
+        return System.parry.keypress()
+    end
     if not fireParryRemote(System.curve.get_cframe()) then return false end  
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
@@ -20566,12 +20580,11 @@ do
         end
         if Alive and not Alive:FindFirstChild(LocalPlayer.Name) then
             add("not in Workspace.Alive: lobby / dead / spectating, join a match first")
-            if not _capturedRemote then add("parry remote not captured yet") end
+            if not _capturedRemote then add("parry remote not captured yet (fine: F key works without it)") end
             return why
         end
         if not _tokenFound then add("parry token missing (fireParryRemote returns false)") end
         if _tokenFound and _capturedArgs and not _tokenVerified then add("token fn not verified yet (will try on next parry attempt)") end
-        if not _capturedRemote then add("parry remote not captured: do ONE manual parry") end
         if System.__triggerbot.__enabled then add("triggerbot is ON, autoparry loop returns early") end
         if genv.BallVelocityAbove800 then add("BallVelocityAbove800 set, loop returns early") end
         if genv.PullDetection and genv._ZX_PullActive then add("pull detection active") end
