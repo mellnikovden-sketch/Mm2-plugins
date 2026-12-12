@@ -20553,6 +20553,7 @@ do
 
     -- live: prints blocker changes + the result of every parry attempt
     local watch_on, wrapped = false, {}
+    local watchConn, lastSend, confirmed = nil, 0, false
     function ck.watch(state)
         watch_on = state
         log("[Parry Watch] " .. (state and "started" or "stopped"))
@@ -20564,13 +20565,41 @@ do
                     wrapped[name] = orig
                     System.parry[name] = function(...)
                         local r = orig(...)
-                        if tick() - lastPrint > 0.5 then
+                        if r == true then
+                            -- always log sends, then check whether the server answered with ParrySuccessAll
+                            local mark = tick()
+                            lastSend, confirmed = mark, false
+                            log(string.format("[Parry Watch] %s -> true (packet sent)", name))
+                            task.delay(0.7, function()
+                                if lastSend == mark and not confirmed then
+                                    log("[Parry Watch] sent, NOT confirmed by server (rejected packet/token, or ball out of window)")
+                                end
+                            end)
+                        elseif tick() - lastPrint > 0.5 then
                             lastPrint = tick()
                             log(string.format("[Parry Watch] %s -> %s", name, tostring(r)))
                         end
                         return r
                     end
                 end
+            end
+            local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+            local psa = remotes and remotes:FindFirstChild("ParrySuccessAll")
+            if psa and not watchConn then
+                watchConn = psa.OnClientEvent:Connect(function(...)
+                    local mine = false
+                    for i = 1, select("#", ...) do
+                        if select(i, ...) == LocalPlayer then mine = true end
+                    end
+                    if not mine then return end
+                    local dt = tick() - lastSend
+                    if dt < 0.7 then
+                        confirmed = true
+                        log(string.format("[Parry Watch] SERVER CONFIRMED our parry (%.0f ms after send)", dt * 1000))
+                    else
+                        log("[Parry Watch] server confirmed a parry of yours that was not from our send (manual)")
+                    end
+                end)
             end
             task.spawn(function()
                 local lastKey
@@ -20586,6 +20615,10 @@ do
                 end
             end)
         else
+            if watchConn then
+                watchConn:Disconnect()
+                watchConn = nil
+            end
             for name, orig in pairs(wrapped) do
                 System.parry[name] = orig
                 wrapped[name] = nil
