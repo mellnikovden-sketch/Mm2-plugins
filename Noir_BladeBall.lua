@@ -18578,7 +18578,7 @@ function _PP.note(remote, args, trusted)
         if type(checkcaller) == "function" and checkcaller() then return end
         _PP.grabChain()
     end
-    local c = tonumber(args[2])
+    local c = (type(args[1]) == "number" and args[1]) or (type(args[2]) == "number" and args[2]) or nil
     if c and c > _PP.lastGame then _PP.lastGame = c end
     if type(args[2]) == "string" and _PP.srvKeys[args[2]] then _PP.arg2Srv = true end
     local theirs
@@ -18611,6 +18611,18 @@ end
 -- ===== driver: the 64-hex arg[1] cannot be derived from the visible fields, so Remote mode calls the game's own
 -- parry code (a function from the call chain of the game's FireServer); the game builds and signs the packet itself.
 _PP.tryN, _PP.tryLog, _PP.driving, _PP.driveSaw, _PP.driver = 0, {}, false, false, nil
+-- The kick (HSH-P3, error 267) came right after the DRIVER made the game fire from our thread with a fake input table,
+-- so the driver stays OFF. The forged packet is untested: it is allowed only for layout A (arg1 = counter number,
+-- arg2 = 48-char string), where no signature is visible. Layout B (arg1 = 64 hex) and an unknown layout use the F key.
+_PP.ALLOW_DRIVER = false
+_PP.ALLOW_FORGE = true
+function _PP.layout()
+    local a = _capturedArgs
+    if type(a) ~= "table" then return nil end
+    if type(a[1]) == "number" and type(a[2]) == "string" and #a[2] == 48 and type(a[3]) == "string" then return "A" end
+    if type(a[1]) == "string" and #a[1] == 64 then return "B" end
+    return nil
+end
 local function _ppFakeInput()
     return { KeyCode = Enum.KeyCode.F, UserInputType = Enum.UserInputType.Keyboard, UserInputState = Enum.UserInputState.Begin }
 end
@@ -18829,10 +18841,11 @@ task.spawn(function()
     end  
 end)  
 local function fireParryRemote(curveCF)  
+    if not _PP.ALLOW_FORGE or _PP.layout() ~= "A" then return false end
     if not _capturedRemote or not _capturedArgs then  
         return false  
     end  
-    if _PP.driver or (_PP.chain and _PP.tryN < #_PP.chain * #_PP.variants) then
+    if _PP.ALLOW_DRIVER and (_PP.driver or (_PP.chain and _PP.tryN < #_PP.chain * #_PP.variants)) then
         local r = _PP.drive()
         return r == true
     end
@@ -19120,7 +19133,7 @@ do
 end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    if _bootstrapCapture() then return false end
+    if not (_PP.ALLOW_FORGE and _PP.layout() == "A") then return System.parry.keypress() end
     if not fireParryRemote(System.curve.get_cframe()) then return false end  
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
