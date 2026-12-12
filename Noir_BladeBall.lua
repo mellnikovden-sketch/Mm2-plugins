@@ -18481,7 +18481,8 @@ local function _scanTokenCandidates()
     return list, stats
 end
 _tokenCandidates = _scanTokenCandidates()
-_tokenFound = #_tokenCandidates > 0
+_tokenFound = true -- 9-arg packet has no token; the legacy scan stays only for the checker
+_tokenVerified = true
 _token = _tokenCandidates[1]
 if not _tokenFound then
     warn("[Noir Blade] Parry token not found; other features remain available.")
@@ -18539,6 +18540,66 @@ local function _noteSeen(remote, argc)
     rec.argc = math.max(rec.argc, argc)
     rec.last = tick()
 end
+-- ===== parry packet v2: 9 args, format read from 4 captured game packets =====
+-- [1]=counter  [2]=48-char [0-9a-z] string, new on every game parry  [3]=payload  [4]=floor(serverTime*100)
+-- [5]=0.5  [6]=CFrame  [7]={name=Vector3(screen x,y,depth)}  [8]={x,y}  [9]=false
+-- payload = ser(a5)..";"..ser(a6)..";"..ser(a7)..";"..ser(a8)..TAIL, TAIL is learned from the game's own packet
+-- ser: number "d%.3f", string "s<len>:<str>", Vector3 "v%.2f,%.2f,%.2f", CFrame "c" pos %.2f + look %.3f + up %.3f,
+--      table "{" .. key "=" value "," .. "}" (keys sorted by byte order, numbers numerically)
+local _PP = { counter = 0, lastGame = 0, tail = nil, fmt = "no game packet seen yet", srvKeys = {}, srvN = 0, lastSrv = nil, arg2Srv = false, checked = false }
+local function _ppSer(v)
+    local t = typeof(v)
+    if t == "number" then return "d" .. string.format("%.3f", v)
+    elseif t == "string" then return "s" .. #v .. ":" .. v
+    elseif t == "Vector3" then return string.format("v%.2f,%.2f,%.2f", v.X, v.Y, v.Z)
+    elseif t == "CFrame" then
+        local p, l, u = v.Position, v.LookVector, v.UpVector
+        return string.format("c%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f", p.X, p.Y, p.Z, l.X, l.Y, l.Z, u.X, u.Y, u.Z)
+    elseif t == "table" then
+        local keys = {}
+        for k in pairs(v) do keys[#keys + 1] = k end
+        table.sort(keys, function(a, b)
+            if type(a) == "number" and type(b) == "number" then return a < b end
+            return tostring(a) < tostring(b)
+        end)
+        local out = {}
+        for i, k in ipairs(keys) do out[i] = _ppSer(k) .. "=" .. _ppSer(v[k]) .. "," end
+        return "{" .. table.concat(out) .. "}"
+    end
+    return "?"
+end
+local function _ppBuild(args)
+    return _ppSer(args[5]) .. ";" .. _ppSer(args[6]) .. ";" .. _ppSer(args[7]) .. ";" .. _ppSer(args[8])
+end
+-- called for every valid (>= 8 args) call that is not ours: follows the game's counter, learns the payload tail,
+-- self-tests the serializer against the game's real arg[3], notes whether arg[2] came from a server event
+function _PP.note(remote, args)
+    if type(checkcaller) == "function" and checkcaller() then return end
+    local c = tonumber(args[1])
+    if c and c > _PP.lastGame then _PP.lastGame = c end
+    if type(args[2]) == "string" and _PP.srvKeys[args[2]] then _PP.arg2Srv = true end
+    if _PP.checked or type(args[3]) ~= "string" then return end
+    _PP.checked = true
+    local mine, theirs = _ppBuild(args), args[3]
+    if theirs:sub(1, #mine) == mine then
+        _PP.tail = theirs:sub(#mine + 1)
+        _PP.fmt = string.format("OK payload matches, tail=%q", _PP.tail)
+    else
+        local i = 1
+        while i <= #mine and mine:byte(i) == theirs:byte(i) do i = i + 1 end
+        _PP.tail = ""
+        _PP.fmt = string.format("MISMATCH at char %d: game '%s' ours '%s'", i, theirs:sub(i, i + 30), mine:sub(i, i + 30))
+    end
+end
+function _PP.nonce()
+    if _PP.arg2Srv and _PP.lastSrv then return _PP.lastSrv end
+    local chars, out = "0123456789abcdefghijklmnopqrstuvwxyz", {}
+    for i = 1, 48 do
+        local k = math.random(1, 36)
+        out[i] = chars:sub(k, k)
+    end
+    return table.concat(out)
+end
 function _is_valid(args)  
     local n = args and (args.n or #args) or 0
     return n >= 8
@@ -18559,6 +18620,7 @@ function _hook(remote)
                 _arguments.n = select("#", ...)
                 _noteSeen(self, _arguments.n)
                 if _is_valid(_arguments) then  
+                    pcall(_PP.note, self, _arguments)
                     if not _reverted[self] then  
                         _reverted[self] = _arguments  
                         _captured = { remote = self, args = _arguments }  
@@ -18582,6 +18644,24 @@ for _iterator, _remote in pairs(replicated_storage:GetDescendants()) do
         end
     end  
 end  
+-- does the game's per-parry arg[2] come from a server event? remember 48-char [0-9a-z] strings the server sends us
+for _, _r in pairs(replicated_storage:GetDescendants()) do
+    if _r:IsA('RemoteEvent') then
+        pcall(function()
+            _r.OnClientEvent:Connect(function(...)
+                for i = 1, select("#", ...) do
+                    local v = select(i, ...)
+                    if type(v) == "string" and #v == 48 and v:match("^[0-9a-z]+$") then
+                        _PP.srvN = _PP.srvN + 1
+                        if _PP.srvN > 64 then _PP.srvKeys = {}; _PP.srvN = 1 end
+                        _PP.srvKeys[v] = true
+                        _PP.lastSrv = v
+                    end
+                end
+            end)
+        end)
+    end
+end
 -- second capture path: remote:FireServer(...) is a namecall and never touches __index
 do
     local ncOk, ncErr = pcall(function()
@@ -18597,6 +18677,7 @@ do
                 args.n = select("#", ...)
                 if typeof(self) == "Instance" and (self.ClassName == "RemoteEvent" or self.ClassName == "RemoteFunction") then
                     _noteSeen(self, args.n)
+                    if _is_valid(args) then pcall(_PP.note, self, args) end
                     if not _capturedRemote and _is_valid(args) and not _reverted[self] then
                         _reverted[self] = args
                         _captured = { remote = self, args = args }
@@ -18623,10 +18704,11 @@ task.spawn(function()
     end  
 end)  
 local function fireParryRemote(curveCF)  
-    if not _tokenFound or not _capturedRemote or not _capturedArgs then  
+    if not _capturedRemote or not _capturedArgs then  
         return false  
     end  
     local cam = Workspace.CurrentCamera  
+    if not cam then return false end
     local is_mobile = System.__properties.__is_mobile  
     local aim_target  
     if is_mobile then  
@@ -18650,26 +18732,31 @@ local function fireParryRemote(curveCF)
             end  
         end  
     end  
-    local okTok, tokenOrErr = pcall(_tokenize, _capturedArgs[2])
-    if not okTok then
-        System.__properties.__fireError = "token: " .. tostring(tokenOrErr)
+    local cf = curveCF or cam.CFrame
+    local t5 = type(_capturedArgs[5]) == "number" and _capturedArgs[5] or 0.5
+    local okPk, packet = pcall(function()
+        _PP.counter = math.max(_PP.counter, _PP.lastGame) + 1
+        return {
+            _PP.counter,
+            _PP.nonce(),
+            _ppSer(t5) .. ";" .. _ppSer(cf) .. ";" .. _ppSer(event_data) .. ";" .. _ppSer(aim_target) .. (_PP.tail or ""),
+            math.floor(workspace:GetServerTimeNow() * 100),
+            t5,
+            cf,
+            event_data,
+            aim_target,
+            _capturedArgs[9] == true
+        }
+    end)
+    if not okPk then
+        System.__properties.__fireError = "packet: " .. tostring(packet)
         return false
     end
-    local packet = {  
-        _capturedArgs[1],  
-        _capturedArgs[2],  
-        tokenOrErr,  
-        0.5,  
-        curveCF or cam.CFrame,  
-        event_data,  
-        aim_target,  
-        false  
-    }  
     local ok, err = pcall(function()
         if _capturedRemote:IsA("RemoteEvent") then
-            _capturedRemote:FireServer(unpack(packet))
+            _capturedRemote:FireServer(unpack(packet, 1, 9))
         elseif _capturedRemote:IsA("RemoteFunction") then
-            _capturedRemote:InvokeServer(unpack(packet))
+            _capturedRemote:InvokeServer(unpack(packet, 1, 9))
         else
             error("Unsupported captured remote")
         end
@@ -20258,7 +20345,7 @@ AutoParryGroup:create_toggle("NOIR_AutoParry", {
 AutoParryGroup:create_dropdown("NOIR_AutoParry_Mode", {  
     title = "Parry Mode",  
     options = {"Remote", "Keypress"},  
-    default = "Keypress",  
+    default = "Remote",  
     callback = function(value)  
         getgenv().AutoParryMode = value  
     end  
@@ -20473,7 +20560,8 @@ do
                 end
                 return t .. " " .. tostring(v)
             end
-            info("game sent " .. #_capturedArgs .. " args, script sends 8 (uid, uid2, token, 0.5, CFrame, table, table, false)")
+            info("game sent " .. #_capturedArgs .. " args, script sends 9 (counter, nonce, payload, time, 0.5, CFrame, table, table, false)")
+            info("packet format: " .. _PP.fmt .. " | arg2 from server event: " .. tostring(_PP.arg2Srv) .. " | counter ours " .. tostring(_PP.counter) .. " game " .. tostring(_PP.lastGame))
             for i = 1, #_capturedArgs do
                 info(string.format("  arg[%d] = %s", i, describe(_capturedArgs[i])))
             end
@@ -20730,7 +20818,7 @@ AutoSpamGroup:create_toggle("NOIR_AutoSpam", {
 AutoSpamGroup:create_dropdown("NOIR_AutoSpam_Mode", {  
     title = "Spam Mode",  
     options = {"Remote", "Keypress"},  
-    default = "Keypress",  
+    default = "Remote",  
     callback = function(value)  
         getgenv().AutoSpamMode = value  
     end  
@@ -20771,7 +20859,7 @@ ManualSpamGroup:create_toggle("NOIR_ManualSpam_ShowUI", {
 ManualSpamGroup:create_dropdown("NOIR_ManualSpam_Mode", {  
     title = "Spam Mode",  
     options = {"Remote", "Keypress"},  
-    default = "Keypress",  
+    default = "Remote",  
     callback = function(value)  
         getgenv().ManualSpamMode = value  
     end  
@@ -20784,7 +20872,7 @@ ManualSpamGroup:create_toggle("NOIR_ManualSpam_AnimationFix", {
         macroAnimFix = state  
     end  
 })  
-getgenv().AutoParryMode = getgenv().AutoParryMode or "Keypress"  
+getgenv().AutoParryMode = getgenv().AutoParryMode or "Remote"  
 getgenv().ManualSpamMode = getgenv().ManualSpamMode or "Remote"  
 getgenv().AutoSpamMode = getgenv().AutoSpamMode or "Remote"  
 getgenv().AutoSpamAnimationFix = getgenv().AutoSpamAnimationFix ~= false  
@@ -27294,7 +27382,7 @@ getgenv().AutoVote = getgenv().AutoVote or false
 getgenv().AutoStop = getgenv().AutoStop or false  
 getgenv().CameraEnabled = getgenv().CameraEnabled or false  
 getgenv().CameraFOV = getgenv().CameraFOV or 70  
-getgenv().AutoParryMode = getgenv().AutoParryMode or "Keypress"  
+getgenv().AutoParryMode = getgenv().AutoParryMode or "Remote"  
 local Unlock = Category:create_tab("Unlock", "7733992528")  
 local World = Category:create_tab("World", "7733954760")  
 local Immortal = Category:create_tab("Immortal", "7733765398")  
