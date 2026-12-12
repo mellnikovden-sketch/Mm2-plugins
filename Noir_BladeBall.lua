@@ -18567,6 +18567,35 @@ for _iterator, _remote in pairs(replicated_storage:GetDescendants()) do
         end
     end  
 end  
+-- second capture path: remote:FireServer(...) is a namecall and never touches __index
+do
+    local ncOk, ncErr = pcall(function()
+        if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+            error("hookmetamethod/getnamecallmethod unavailable")
+        end
+        local oldNc
+        local function handler(self, ...)
+            local method = getnamecallmethod() -- must be read first, before any other call
+            if (method == "FireServer" or method == "InvokeServer") and not _capturedRemote
+                and not (type(checkcaller) == "function" and checkcaller()) then
+                local args = { ... }
+                if _is_valid(args) and typeof(self) == "Instance"
+                    and (self.ClassName == "RemoteEvent" or self.ClassName == "RemoteFunction")
+                    and not _reverted[self] then
+                    _reverted[self] = args
+                    _captured = { remote = self, args = args }
+                    _capturedRemote = self
+                    _capturedArgs = args
+                end
+            end
+            return oldNc(self, ...)
+        end
+        oldNc = hookmetamethod(game, "__namecall", type(newcclosure) == "function" and newcclosure(handler) or handler)
+    end)
+    if not ncOk and not System.__properties.__hookError then
+        System.__properties.__hookError = "namecall: " .. tostring(ncErr)
+    end
+end
 task.wait(5)  
 task.spawn(function()  
     while not _capturedRemote do  
@@ -18836,123 +18865,30 @@ function System.curve.get_cframe()
     return cf  
 end  
 System.parry = {}  
--- remote + uid only exist once the game itself parries, so when nothing is captured yet we make the
--- game parry once. Methods rotate each attempt (F key / parry-button connections / mouse tap / touch tap)
--- and every attempt is logged with whether a capture followed, so the log shows which one works.
+-- remote + uid only exist once the game itself parries; until then try the game's parry key (F).
+-- (blind UI-button / screen-tap methods were removed: they hit unrelated buttons)
 local _bootstrapCapture
 do
-    local VIM, GuiSvc
+    local VIM
     pcall(function() VIM = cloneref(game:GetService("VirtualInputManager")) end)
-    pcall(function() GuiSvc = cloneref(game:GetService("GuiService")) end)
-    local methods = { "key", "button", "tap", "touch" }
-    local idx, last, loggedCapture = 0, 0, false
-    local stats = {}
-    for _, m in ipairs(methods) do stats[m] = { tried = 0, captured = 0 } end
-
-    local function say(msg)
-        if System.checker and System.checker.log then System.checker.log(msg) else print(msg) end
-    end
-
-    -- narrow = names we are willing to press; wide = extra candidates for the report only
-    local function find_buttons(wide)
-        local out = {}
-        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if not pg then return out end
-        for _, d in ipairs(pg:GetDescendants()) do
-            if d:IsA("GuiButton") then
-                local label = d.Name
-                if d.Parent then label = label .. " " .. d.Parent.Name end
-                if d:IsA("TextButton") then label = label .. " " .. d.Text end
-                label = label:lower()
-                local hit = label:find("parry", 1, true) or label:find("block", 1, true) or label:find("deflect", 1, true)
-                if wide and not hit then
-                    hit = label:find("mobile", 1, true) or label:find("tap", 1, true) or label:find("action", 1, true)
-                end
-                if hit then table.insert(out, d) end
-            end
-        end
-        return out
-    end
-
-    local function visible_buttons()
-        local vis = {}
-        for _, bt in ipairs(find_buttons(false)) do
-            if bt.Visible and bt.AbsoluteSize.X > 0 then table.insert(vis, bt) end
-        end
-        return vis
-    end
-
-    local function center(btn)
-        local pos, size = btn.AbsolutePosition, btn.AbsoluteSize
-        local sg = btn:FindFirstAncestorOfClass("ScreenGui")
-        local inset = Vector2.zero
-        if GuiSvc and not (sg and sg.IgnoreGuiInset) then inset = GuiSvc:GetGuiInset() end
-        return pos.X + size.X / 2 + inset.X, pos.Y + size.Y / 2 + inset.Y
-    end
-
-    local function trigger(m)
-        if m == "key" then
-            if not VIM then return "VirtualInputManager unavailable" end
-            VIM:SendKeyEvent(true, Enum.KeyCode.F, false, game)
-            task.delay(0.05, function() pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.F, false, game) end) end)
-            return "pressed F"
-        elseif m == "button" then
-            local fired, btns = 0, visible_buttons()
-            if type(getconnections) == "function" then
-                for _, bt in ipairs(btns) do
-                    for _, evName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
-                        local ok, conns = pcall(getconnections, bt[evName])
-                        if ok and type(conns) == "table" then
-                            for _, c in ipairs(conns) do
-                                if pcall(function() c:Fire() end) then fired += 1 end
-                            end
-                        end
-                    end
-                end
-            end
-            return #btns .. " parry-like buttons, " .. fired .. " connections fired"
-        else
-            if not VIM then return "VirtualInputManager unavailable" end
-            local btns = visible_buttons()
-            local x, y
-            if btns[1] then
-                x, y = center(btns[1])
-            else
-                local vp = Workspace.CurrentCamera.ViewportSize
-                x, y = vp.X / 2, vp.Y / 2
-            end
-            if m == "tap" then
-                VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
-                task.delay(0.05, function() pcall(function() VIM:SendMouseButtonEvent(x, y, 0, false, game, 0) end) end)
-            else
-                VIM:SendTouchEvent(1, 0, x, y)
-                task.delay(0.05, function() pcall(function() VIM:SendTouchEvent(1, 2, x, y) end) end)
-            end
-            return string.format("%s at %d,%d%s", m, x, y, btns[1] and (" on " .. btns[1].Name) or " (screen center, no parry button found)")
-        end
-    end
-
+    local last, tried = 0, 0
     _bootstrapCapture = function()
         if _capturedRemote then return false end
         if tick() - last < 0.4 then return true end
         last = tick()
-        idx = idx % #methods + 1
-        local m = methods[idx]
-        stats[m].tried += 1
-        local ok, detail = pcall(trigger, m)
-        say(string.format("[Parry Boot] %s: %s%s", m, ok and "" or "ERROR ", tostring(detail)))
-        task.delay(0.35, function()
-            if _capturedRemote then
-                stats[m].captured += 1
-                if not loggedCapture then
-                    loggedCapture = true
-                    say("[Parry Boot] CAPTURED after method '" .. m .. "'")
-                end
-            end
-        end)
+        tried += 1
+        if VIM then
+            pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.F, false, game) end)
+            task.delay(0.05, function()
+                pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.F, false, game) end)
+            end)
+        end
+        if System.checker and System.checker.log then
+            System.checker.log("[Parry Boot] pressed F" .. (VIM and "" or " (VirtualInputManager unavailable)"))
+        end
         return true
     end
-    System.__boot = { stats = stats, find = find_buttons }
+    System.__boot = { stats = function() return tried end }
 end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
@@ -20481,22 +20417,9 @@ do
         if P.__fireError then add(false, "last send error", P.__fireError) end
         do
             local boot = System.__boot
-            if boot then
-                local parts = {}
-                for _, m in ipairs({ "key", "button", "tap", "touch" }) do
-                    local st = boot.stats[m]
-                    table.insert(parts, string.format("%s tried=%d captured=%d", m, st.tried, st.captured))
-                end
-                info("boot attempts: " .. table.concat(parts, " | "))
-                local UIS = game:GetService("UserInputService")
-                info(string.format("input: touch=%s keyboard=%s mouse=%s", tostring(UIS.TouchEnabled), tostring(UIS.KeyboardEnabled), tostring(UIS.MouseEnabled)))
-                local btns = boot.find(true)
-                info("parry-like buttons in PlayerGui: " .. #btns)
-                for i, bt in ipairs(btns) do
-                    if i > 10 then info("  ... " .. (#btns - 10) .. " more") break end
-                    info(string.format("  %s [%s] visible=%s size=%dx%d", bt:GetFullName(), bt.ClassName, tostring(bt.Visible), bt.AbsoluteSize.X, bt.AbsoluteSize.Y))
-                end
-            end
+            if boot then info("boot: F pressed " .. boot.stats() .. " times without capture, press the game's Block button once") end
+            local UIS = game:GetService("UserInputService")
+            info(string.format("input: touch=%s keyboard=%s mouse=%s", tostring(UIS.TouchEnabled), tostring(UIS.KeyboardEnabled), tostring(UIS.MouseEnabled)))
         end
         if _capturedArgs then
             local function describe(v)
