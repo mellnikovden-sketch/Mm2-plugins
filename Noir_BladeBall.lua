@@ -18836,28 +18836,123 @@ function System.curve.get_cframe()
     return cf  
 end  
 System.parry = {}  
--- remote + uid only exist once the game itself parries; until then press the game's parry key (F)
--- so the hook captures them, instead of requiring a manual parry
-local _bootVIM
+-- remote + uid only exist once the game itself parries, so when nothing is captured yet we make the
+-- game parry once. Methods rotate each attempt (F key / parry-button connections / mouse tap / touch tap)
+-- and every attempt is logged with whether a capture followed, so the log shows which one works.
+local _bootstrapCapture
 do
-    local okV, v = pcall(function() return cloneref(game:GetService("VirtualInputManager")) end)
-    if okV then _bootVIM = v end
-end
-local _lastBoot = 0
-local function _bootstrapCapture()
-    if _capturedRemote then return false end
-    if tick() - _lastBoot < 0.4 then return true end
-    _lastBoot = tick()
-    if _bootVIM then
-        pcall(function() _bootVIM:SendKeyEvent(true, Enum.KeyCode.F, false, game) end)
-        task.delay(0.05, function()
-            pcall(function() _bootVIM:SendKeyEvent(false, Enum.KeyCode.F, false, game) end)
+    local VIM, GuiSvc
+    pcall(function() VIM = cloneref(game:GetService("VirtualInputManager")) end)
+    pcall(function() GuiSvc = cloneref(game:GetService("GuiService")) end)
+    local methods = { "key", "button", "tap", "touch" }
+    local idx, last, loggedCapture = 0, 0, false
+    local stats = {}
+    for _, m in ipairs(methods) do stats[m] = { tried = 0, captured = 0 } end
+
+    local function say(msg)
+        if System.checker and System.checker.log then System.checker.log(msg) else print(msg) end
+    end
+
+    -- narrow = names we are willing to press; wide = extra candidates for the report only
+    local function find_buttons(wide)
+        local out = {}
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not pg then return out end
+        for _, d in ipairs(pg:GetDescendants()) do
+            if d:IsA("GuiButton") then
+                local label = d.Name
+                if d.Parent then label = label .. " " .. d.Parent.Name end
+                if d:IsA("TextButton") then label = label .. " " .. d.Text end
+                label = label:lower()
+                local hit = label:find("parry", 1, true) or label:find("block", 1, true) or label:find("deflect", 1, true)
+                if wide and not hit then
+                    hit = label:find("mobile", 1, true) or label:find("tap", 1, true) or label:find("action", 1, true)
+                end
+                if hit then table.insert(out, d) end
+            end
+        end
+        return out
+    end
+
+    local function visible_buttons()
+        local vis = {}
+        for _, bt in ipairs(find_buttons(false)) do
+            if bt.Visible and bt.AbsoluteSize.X > 0 then table.insert(vis, bt) end
+        end
+        return vis
+    end
+
+    local function center(btn)
+        local pos, size = btn.AbsolutePosition, btn.AbsoluteSize
+        local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+        local inset = Vector2.zero
+        if GuiSvc and not (sg and sg.IgnoreGuiInset) then inset = GuiSvc:GetGuiInset() end
+        return pos.X + size.X / 2 + inset.X, pos.Y + size.Y / 2 + inset.Y
+    end
+
+    local function trigger(m)
+        if m == "key" then
+            if not VIM then return "VirtualInputManager unavailable" end
+            VIM:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+            task.delay(0.05, function() pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.F, false, game) end) end)
+            return "pressed F"
+        elseif m == "button" then
+            local fired, btns = 0, visible_buttons()
+            if type(getconnections) == "function" then
+                for _, bt in ipairs(btns) do
+                    for _, evName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+                        local ok, conns = pcall(getconnections, bt[evName])
+                        if ok and type(conns) == "table" then
+                            for _, c in ipairs(conns) do
+                                if pcall(function() c:Fire() end) then fired += 1 end
+                            end
+                        end
+                    end
+                end
+            end
+            return #btns .. " parry-like buttons, " .. fired .. " connections fired"
+        else
+            if not VIM then return "VirtualInputManager unavailable" end
+            local btns = visible_buttons()
+            local x, y
+            if btns[1] then
+                x, y = center(btns[1])
+            else
+                local vp = Workspace.CurrentCamera.ViewportSize
+                x, y = vp.X / 2, vp.Y / 2
+            end
+            if m == "tap" then
+                VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
+                task.delay(0.05, function() pcall(function() VIM:SendMouseButtonEvent(x, y, 0, false, game, 0) end) end)
+            else
+                VIM:SendTouchEvent(1, 0, x, y)
+                task.delay(0.05, function() pcall(function() VIM:SendTouchEvent(1, 2, x, y) end) end)
+            end
+            return string.format("%s at %d,%d%s", m, x, y, btns[1] and (" on " .. btns[1].Name) or " (screen center, no parry button found)")
+        end
+    end
+
+    _bootstrapCapture = function()
+        if _capturedRemote then return false end
+        if tick() - last < 0.4 then return true end
+        last = tick()
+        idx = idx % #methods + 1
+        local m = methods[idx]
+        stats[m].tried += 1
+        local ok, detail = pcall(trigger, m)
+        say(string.format("[Parry Boot] %s: %s%s", m, ok and "" or "ERROR ", tostring(detail)))
+        task.delay(0.35, function()
+            if _capturedRemote then
+                stats[m].captured += 1
+                if not loggedCapture then
+                    loggedCapture = true
+                    say("[Parry Boot] CAPTURED after method '" .. m .. "'")
+                end
+            end
         end)
+        return true
     end
-    if System.checker and System.checker.log then
-        System.checker.log("[Parry Boot] remote not captured, pressed F to let the game parry once" .. (_bootVIM and "" or " (VirtualInputManager unavailable)"))
-    end
-    return true
+    System.__boot = { stats = stats, find = find_buttons }
 end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
@@ -20384,6 +20479,25 @@ do
             _capturedRemote and (_capturedRemote:GetFullName() .. " args=" .. tostring(_capturedArgs and #_capturedArgs))
             or "do one MANUAL parry in a round; if it still never captures, the hook is not seeing the game's calls")
         if P.__fireError then add(false, "last send error", P.__fireError) end
+        do
+            local boot = System.__boot
+            if boot then
+                local parts = {}
+                for _, m in ipairs({ "key", "button", "tap", "touch" }) do
+                    local st = boot.stats[m]
+                    table.insert(parts, string.format("%s tried=%d captured=%d", m, st.tried, st.captured))
+                end
+                info("boot attempts: " .. table.concat(parts, " | "))
+                local UIS = game:GetService("UserInputService")
+                info(string.format("input: touch=%s keyboard=%s mouse=%s", tostring(UIS.TouchEnabled), tostring(UIS.KeyboardEnabled), tostring(UIS.MouseEnabled)))
+                local btns = boot.find(true)
+                info("parry-like buttons in PlayerGui: " .. #btns)
+                for i, bt in ipairs(btns) do
+                    if i > 10 then info("  ... " .. (#btns - 10) .. " more") break end
+                    info(string.format("  %s [%s] visible=%s size=%dx%d", bt:GetFullName(), bt.ClassName, tostring(bt.Visible), bt.AbsoluteSize.X, bt.AbsoluteSize.Y))
+                end
+            end
+        end
         if _capturedArgs then
             local function describe(v)
                 local t = typeof(v)
