@@ -20251,6 +20251,11 @@ do
             add("no character / PrimaryPart")
             return why
         end
+        if Alive and not Alive:FindFirstChild(LocalPlayer.Name) then
+            add("not in Workspace.Alive: lobby / dead / spectating, join a match first")
+            if not _capturedRemote then add("parry remote not captured yet") end
+            return why
+        end
         if not _tokenFound then add("parry token missing (fireParryRemote returns false)") end
         if _tokenFound and _capturedArgs and not _tokenVerified then add("token fn not verified yet (will try on next parry attempt)") end
         if not _capturedRemote then add("parry remote not captured: do ONE manual parry") end
@@ -20354,11 +20359,33 @@ do
             _capturedRemote and (_capturedRemote:GetFullName() .. " args=" .. tostring(_capturedArgs and #_capturedArgs))
             or "do one MANUAL parry in a round; if it still never captures, the hook is not seeing the game's calls")
         if P.__fireError then add(false, "last send error", P.__fireError) end
+        if _capturedArgs then
+            local function describe(v)
+                local t = typeof(v)
+                if t == "string" then
+                    return string.format("string len=%d '%s'", #v, (v:sub(1, 10):gsub("[^%w%p ]", "?")))
+                elseif t == "table" then
+                    local n, keys = 0, {}
+                    for k in pairs(v) do
+                        n += 1
+                        if #keys < 4 then table.insert(keys, tostring(k)) end
+                    end
+                    return string.format("table n=%d keys={%s}", n, table.concat(keys, ","))
+                elseif t == "Instance" then
+                    return "Instance " .. v:GetFullName()
+                end
+                return t .. " " .. tostring(v)
+            end
+            info("game sent " .. #_capturedArgs .. " args, script sends 8 (uid, uid2, token, 0.5, CFrame, table, table, false)")
+            for i = 1, #_capturedArgs do
+                info(string.format("  arg[%d] = %s", i, describe(_capturedArgs[i])))
+            end
+        end
 
         -- 4. game state
         local char = LocalPlayer.Character
         add(char ~= nil and char.PrimaryPart ~= nil, "character + PrimaryPart")
-        add(Alive ~= nil and Alive:FindFirstChild(LocalPlayer.Name) ~= nil, "you are in Workspace.Alive", "dead/spectating means no parry")
+        add(Alive ~= nil and Alive:FindFirstChild(LocalPlayer.Name) ~= nil, "you are in Workspace.Alive", "you are in the lobby / dead / spectating: join a match")
         local balls = Workspace:FindFirstChild("Balls")
         add(balls ~= nil, "Workspace.Balls")
         local _, n = find_real_ball()
