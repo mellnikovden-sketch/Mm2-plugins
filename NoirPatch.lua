@@ -1,4 +1,4 @@
---[[ NoirPatch v2 — zero-wire refresh layer for the Blade Ball block/parry packet.
+--[[ NoirPatch v3 — zero-wire refresh layer for the Blade Ball block/parry packet.
 
      Что делает:
        - сам хукает __namecall у game и смотрит все FireServer/InvokeServer
@@ -17,7 +17,9 @@
        NoirPatch.send(remote)     -- ручная отправка свежего пакета
 ]]
 
-local NoirPatch = (function()
+local NoirPatch = {}
+
+do
 	local Players = game:GetService("Players")
 	local Workspace = game:GetService("Workspace")
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -295,10 +297,11 @@ local NoirPatch = (function()
 
 		local wrap = (typeof(newcclosure) == "function") and newcclosure
 			or function(fn) return fn end
-		local method = getnamecallmethod or function() return nil end
+		local getMethod = getnamecallmethod or function() return nil end
 
 		local function onNamecall(self, ...)
-			if method() ~= "FireServer" and method() ~= "InvokeServer" then
+			local m = getMethod()
+			if m ~= "FireServer" and m ~= "InvokeServer" then
 				return old(self, ...)
 			end
 
@@ -392,6 +395,7 @@ local NoirPatch = (function()
 			log("[FAIL]", "traceChain: нужна функция из __namecall-хука")
 			return
 		end
+		local gu = getupvalues or function() return {} end
 		local seen, queue, visited = {}, { { node = seed, depth = 0 } }, 0
 		while #queue > 0 and visited < k.TraceLimit do
 			local item = table.remove(queue, 1)
@@ -400,7 +404,7 @@ local NoirPatch = (function()
 				seen[node] = true
 				visited = visited + 1
 				local source, line, name = debug.info(node, "sln")
-				local ups, kinds, driver = getupvalues(node), {}, nil
+				local ups, kinds, driver = gu(node), {}, nil
 				for i = 1, #ups do
 					local v = ups[i]
 					kinds[i] = type(v) == "table" and ("table#" .. tostring(#v)) or type(v)
@@ -424,8 +428,7 @@ local NoirPatch = (function()
 	end
 
 	NoirPatch.config = k
-	return NoirPatch
-end)()
+end
 
 NoirPatch.install()
 
