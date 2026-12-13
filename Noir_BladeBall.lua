@@ -18659,7 +18659,18 @@ do
     end
 
     -- called from the remote hooks for every call; only real parry packets (argc >= 8) matter
+    local firedArgc = {}
     function N.learn(remote, args)
+        -- log every remote the game fires once (again if its argc grows): shows what Block really sends
+        local prev = firedArgc[remote]
+        if prev == nil or args.n > prev then
+            firedArgc[remote] = args.n
+            local argc = args.n
+            task.defer(function()
+                local okName, name = pcall(function() return remote:GetFullName() .. " [" .. remote.ClassName .. "]" end)
+                N.flog("[Parry Forge] remote fired: " .. (okName and name or "?") .. " argc=" .. argc)
+            end)
+        end
         if not _is_valid(args) then return end
         local s = { n = args.n }
         for i = 1, args.n do s[i] = args[i] end
@@ -18727,7 +18738,7 @@ do
                 and not (type(checkcaller) == "function" and checkcaller()) then
                 local args = { ... }
                 args.n = select("#", ...)
-                if typeof(self) == "Instance" and (self.ClassName == "RemoteEvent" or self.ClassName == "RemoteFunction") then
+                if typeof(self) == "Instance" and (self.ClassName == "RemoteEvent" or self.ClassName == "RemoteFunction" or self.ClassName == "UnreliableRemoteEvent") then
                     _noteSeen(self, args.n)
                     System.native.learn(self, args)
                     if not _capturedRemote and _is_valid(args) and not _reverted[self] then
@@ -18882,7 +18893,8 @@ end
 local function fireParryRemote(curveCF)
     local N = System.native
     if not _capturedRemote then
-        N.why("parry remote not captured: do ONE manual parry")
+        N.why("parry remote not captured: do ONE manual parry (Block press that sends a 8+ arg remote)"
+            .. (System.__properties.__hookError and (" | hook error: " .. tostring(System.__properties.__hookError)) or ""))
         return false
     end
     if not N.forge_ready() then
