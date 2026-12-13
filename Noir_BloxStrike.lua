@@ -1706,19 +1706,28 @@ task.spawn(function()
 end)
 
  
--- weapon.shoot/scope call require() inside game code; from an executor thread with a RobloxScript identity that throws
+-- weapon.shoot/scope run game code that may call require(); from an executor thread with a RobloxScript identity that throws
 -- "Cannot require a non-RobloxScript module from a RobloxScript". state.callGame runs the call at identity 2 and restores it.
--- VERIFY: needs getthreadidentity/setthreadidentity (or aliases); without them it is a plain pcall.
+-- On failure the error carries a traceback and the identity switch result, so the console shows which module and line threw.
+-- VERIFY: needs getthreadidentity/setthreadidentity (or aliases); without them it is a plain call and the note says so.
 do
     local identityGet = getthreadidentity or getidentity or get_thread_identity or (syn and syn.get_thread_identity)
     local identitySet = setthreadidentity or setidentity or set_thread_identity or (syn and syn.set_thread_identity)
+    local function withTrace(err) return debug.traceback(tostring(err), 2) end
     function state.callGame(fn, ...)
-        if not (identityGet and identitySet) then return pcall(fn, ...) end
-        local okId, old = pcall(identityGet)
-        if not okId or type(old) ~= "number" then return pcall(fn, ...) end
-        pcall(identitySet, 2)
-        local result = table.pack(pcall(fn, ...))
-        pcall(identitySet, old)
+        local note, old = "identity functions missing", nil
+        if identityGet and identitySet then
+            local okId, value = pcall(identityGet)
+            if okId and type(value) == "number" then
+                old = value
+                local okSet = pcall(identitySet, 2)
+                local okNow, now = pcall(identityGet)
+                note = string.format("identity %s -> %s, set ok=%s", tostring(old), tostring(okNow and now), tostring(okSet))
+            end
+        end
+        local result = table.pack(xpcall(fn, withTrace, ...))
+        if old then pcall(identitySet, old) end
+        if not result[1] then result[2] = tostring(result[2]) .. "\n[" .. note .. "]" end
         return table.unpack(result, 1, result.n)
     end
 end
