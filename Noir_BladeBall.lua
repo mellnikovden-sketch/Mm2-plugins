@@ -18560,6 +18560,12 @@ System.native = {
         sample = nil, tail = nil, trailing = false,
         ok = 0, bad = 0, state = "waiting for a real parry packet",
         last_send = 0, confirmed = false, confirmed_total = 0, unconf = 0, demoted = false,
+        -- BUG FIX: every forged send used to resend the exact uid (s[1]) and 48-char nonce (s[2]) from the ONE
+        -- real packet first captured, forever, on every parry. That is a byte-identical replay of the same
+        -- identifiers across many distinct game events, which is exactly what an anti-cheat checks for -> HSH-8.
+        -- Fix: track the game's own running counter and mint a fresh nonce (or a server-issued one, if seen) per send.
+        counter = 0, lastSeenCounter = 0,
+        srvNonces = {}, srvOrder = {}, lastSrvNonce = nil,
     },
 }
 do
@@ -18584,6 +18590,51 @@ do
             out[i] = "s" .. #k .. ":" .. k .. "=" .. N.ser_vec(t[k])
         end
         return "{" .. table.concat(out, ",") .. (trailing and #out > 0 and "," or "") .. "}"
+    end
+
+    local NONCE_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz"
+    function N.fresh_nonce()
+        local F = N.forge
+        if F.lastSrvNonce then return F.lastSrvNonce end -- prefer a real nonce the server itself sent us
+        local out = {}
+        for i = 1, 48 do
+            local k = math.random(1, #NONCE_CHARS)
+            out[i] = NONCE_CHARS:sub(k, k)
+        end
+        return table.concat(out)
+    end
+    function N.next_counter()
+        local F = N.forge
+        F.counter = math.max(F.counter, F.lastSeenCounter) + 1
+        return F.counter
+    end
+    -- listen for any 48-char [0-9a-z] string any RemoteEvent sends us: on some servers the nonce is server-issued
+    do
+        local okHook = pcall(function()
+            for _, r in pairs(replicated_storage:GetDescendants()) do
+                if r:IsA("RemoteEvent") then
+                    pcall(function()
+                        r.OnClientEvent:Connect(function(...)
+                            local F = N.forge
+                            for i = 1, select("#", ...) do
+                                local v = select(i, ...)
+                                if type(v) == "string" and #v == 48 and v:match("^[0-9a-z]+$") then
+                                    if not F.srvNonces[v] then
+                                        F.srvNonces[v] = true
+                                        F.srvOrder[#F.srvOrder + 1] = v
+                                        if #F.srvOrder > 64 then
+                                            F.srvNonces[table.remove(F.srvOrder, 1)] = nil
+                                        end
+                                    end
+                                    F.lastSrvNonce = v
+                                end
+                            end
+                        end)
+                    end)
+                end
+            end
+        end)
+        if not okHook then N.flog("[Parry Forge] nonce listener failed, forging will use random nonces") end
     end
 
     function N.set_state(s)
@@ -18637,6 +18688,7 @@ do
     -- re-serialize a real packet and compare with the game's own token
     function N.selftest(s)
         local F = N.forge
+        if type(s[1]) == "number" and s[1] > F.lastSeenCounter then F.lastSeenCounter = s[1] end
         local T, cf, ev = s[3], s[6], s[7]
         if type(T) ~= "string" or type(s[5]) ~= "number" or typeof(cf) ~= "CFrame" or type(ev) ~= "table" then
             N.set_state("unexpected packet shape: " .. N.shape(s))
@@ -18834,10 +18886,11 @@ do
         local ok, err = pcall(function()
             local token = N.ser_num(s[5]) .. ";" .. N.ser_cf(cf) .. ";" .. N.ser_dict(ev, F.trailing) .. F.tail
             local now = math.floor(workspace:GetServerTimeNow() * 100)
+            local uid, uid2 = N.next_counter(), N.fresh_nonce() -- fixed: was the frozen s[1]/s[2], a byte-identical replay every send
             if _capturedRemote:IsA("RemoteFunction") then
-                _capturedRemote:InvokeServer(s[1], s[2], token, now, s[5], cf, ev, s[8], s[9])
+                _capturedRemote:InvokeServer(uid, uid2, token, now, s[5], cf, ev, s[8], s[9])
             else
-                _capturedRemote:FireServer(s[1], s[2], token, now, s[5], cf, ev, s[8], s[9])
+                _capturedRemote:FireServer(uid, uid2, token, now, s[5], cf, ev, s[8], s[9])
             end
         end)
         if not ok then
