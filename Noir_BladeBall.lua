@@ -18483,7 +18483,7 @@ end
 _tokenCandidates = _scanTokenCandidates()
 _tokenFound = #_tokenCandidates > 0
 _token = _tokenCandidates[1]
--- legacy token scan is kept for the checker only; native parry does not need it
+-- legacy token scan is kept for the checker only; the parry token is now built by System.native
 -- the first candidate is often NOT the token fn (errors like 'create'/'bxor' expected number),
 -- so verify against the captured remote uid: must return a non-empty string, same value twice
 local function _pickToken(uid, force)
@@ -18540,38 +18540,96 @@ function _is_valid(args)
     local n = args and (args.n or #args) or 0
     return n >= 8
 end  
--- ===== native parry =====
--- The game now builds a 9-arg packet (arg[4] = server time*100) with a ~294 char token ("d0.500;c-4...")
--- instead of the old 8-arg packet + 13 byte XOR token, so forged packets were sent but never confirmed.
--- Fix: the script presses the game's own Block key and lets the game build + sign the packet.
--- The hooks below only observe it (and, if rewrite_cf is on, swap its CFrame for the Parry_Type curve).
+-- ===== native parry + token forge =====
+-- New game format: 9 args, arg[4] = floor(serverTime*100), arg[3] = a plain typed serialization of the args:
+--   d<num> ; c<pos xyz, look xyz, up xyz> ; {s<len>:<name>=v<x,y,z>,...} ; <tail>
+-- (d = number, c = CFrame, v = Vector3, s<len>: = string, {} = table with sorted keys).
+-- The tail (aim table + flag) is learned verbatim from the game's own packet, and the whole format is
+-- self-tested against every real packet. Verified -> we forge (curves work). Not verified -> we press the
+-- game's Block key and the game sends its own packet. Forged packets never confirmed -> fall back to the key.
 System.native = {
-    key           = Enum.KeyCode.F, -- the game's Block key
-    route         = "vim",          -- "vim" = VirtualInputManager | "handlers" = call the game's InputBegan handlers
-    rewrite_cf    = false,          -- true: put the Parry_Type curve CFrame into the game's packet (token may reject it)
-    gap           = 0.016,          -- min seconds between simulated presses
-    cf_window     = 0.35,           -- how long a pending curve CFrame stays valid
-    handler_src   = "PRY",          -- "handlers" route: only InputBegan handlers whose script path contains this
-    pending_cf    = nil,
-    pending_until = 0,
-    last_press    = 0,
+    use_forge   = true,           -- false = always press the key
+    key         = Enum.KeyCode.F, -- the game's Block key
+    route       = "vim",          -- key route: "vim" = VirtualInputManager | "handlers" = call the game's InputBegan handlers
+    gap         = 0.016,          -- min seconds between simulated key presses
+    handler_src = "PRY",          -- "handlers" route: only InputBegan handlers whose script path contains this
+    max_unconf  = 3,              -- demote forge after this many unconfirmed forged sends if none was ever confirmed
+    last_press  = 0,
+    last_route  = "none",
+    forge = {
+        sample = nil, tail = nil, trailing = false,
+        ok = 0, bad = 0, state = "waiting for a real parry packet",
+        last_send = 0, confirmed = false, confirmed_total = 0, unconf = 0, demoted = false,
+    },
 }
-function System.native.rewrite(remote, args)
+do
     local N = System.native
-    if not N.rewrite_cf or not N.pending_cf or remote ~= _capturedRemote then return false end
-    if tick() > N.pending_until then
-        N.pending_cf = nil
-        return false
+
+    function N.flog(s)
+        if System.checker and System.checker.log then System.checker.log(s) else print(s) end
     end
-    if not args or (args.n or 0) < 8 then return false end
-    for i = 1, args.n do
-        if typeof(args[i]) == "CFrame" then
-            args[i] = N.pending_cf
-            N.pending_cf = nil
-            return true
+
+    function N.ser_num(n) return string.format("d%.3f", n) end
+    function N.ser_vec(v) return string.format("v%.2f,%.2f,%.2f", v.X, v.Y, v.Z) end
+    function N.ser_cf(cf)
+        local p, l, u = cf.Position, cf.LookVector, cf.UpVector
+        return string.format("c%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f", p.X, p.Y, p.Z, l.X, l.Y, l.Z, u.X, u.Y, u.Z)
+    end
+    function N.ser_dict(t, trailing)
+        local keys = {}
+        for k in pairs(t) do keys[#keys + 1] = k end
+        table.sort(keys)
+        local out = {}
+        for i, k in ipairs(keys) do
+            out[i] = "s" .. #k .. ":" .. k .. "=" .. N.ser_vec(t[k])
         end
+        return "{" .. table.concat(out, ",") .. (trailing and #out > 0 and "," or "") .. "}"
     end
-    return false
+
+    function N.dump_mismatch(T, ours)
+        local n = 0
+        while n < #T and n < #ours and T:byte(n + 1) == ours:byte(n + 1) do n = n + 1 end
+        N.flog(string.format("[Parry Forge] token mismatch: first %d chars equal, game len=%d, our head len=%d", n, #T, #ours))
+        N.flog("[Parry Forge] game @" .. n .. ": " .. T:sub(math.max(1, n - 15), n + 60))
+        N.flog("[Parry Forge] ours @" .. n .. ": " .. ours:sub(math.max(1, n - 15), n + 60))
+        for i = 1, #T, 110 do N.flog("[Parry Forge] full token [" .. i .. "]: " .. T:sub(i, i + 109)) end
+    end
+
+    -- re-serialize a real packet and compare with the game's own token
+    function N.selftest(s)
+        local F = N.forge
+        local T, cf, ev = s[3], s[6], s[7]
+        if type(T) ~= "string" or type(s[5]) ~= "number" or typeof(cf) ~= "CFrame" or type(ev) ~= "table" then
+            F.state = "unexpected packet shape"
+            return
+        end
+        local pre = N.ser_num(s[5]) .. ";" .. N.ser_cf(cf) .. ";"
+        for _, trailing in ipairs({ false, true }) do
+            local head = pre .. N.ser_dict(ev, trailing)
+            if T:sub(1, #head) == head then
+                F.tail, F.trailing, F.sample = T:sub(#head + 1), trailing, s
+                F.ok = F.ok + 1
+                F.state = "verified"
+                if F.ok == 1 then N.flog("[Parry Forge] token format verified, tail = '" .. F.tail .. "'") end
+                return
+            end
+        end
+        F.bad = F.bad + 1
+        F.state = F.tail and "verified (last packet mismatched)" or "format mismatch"
+        if F.bad <= 2 then N.dump_mismatch(T, pre .. N.ser_dict(ev, false)) end
+    end
+
+    -- called from the remote hooks for every call; only real parry packets (argc >= 8) matter
+    function N.learn(remote, args)
+        if not _is_valid(args) then return end
+        local s = { n = args.n }
+        for i = 1, args.n do s[i] = args[i] end
+        task.defer(function()
+            if remote ~= _capturedRemote then return end -- set right after the first capture
+            local ok, err = pcall(N.selftest, s)
+            if not ok then N.forge.state = "selftest error: " .. tostring(err) end
+        end)
+    end
 end
 function _hook(remote)  
     if not remote then return end  
@@ -18588,7 +18646,7 @@ function _hook(remote)
                 local _arguments = {...}  
                 _arguments.n = select("#", ...)
                 _noteSeen(self, _arguments.n)
-                System.native.rewrite(self, _arguments)
+                System.native.learn(self, _arguments)
                 if _is_valid(_arguments) then  
                     if not _reverted[self] then  
                         _reverted[self] = _arguments  
@@ -18628,10 +18686,7 @@ do
                 args.n = select("#", ...)
                 if typeof(self) == "Instance" and (self.ClassName == "RemoteEvent" or self.ClassName == "RemoteFunction") then
                     _noteSeen(self, args.n)
-                    if System.native.rewrite(self, args) then
-                        if type(setnamecallmethod) == "function" then setnamecallmethod(method) end
-                        return oldNc(self, unpack(args, 1, args.n))
-                    end
+                    System.native.learn(self, args)
                     if not _capturedRemote and _is_valid(args) and not _reverted[self] then
                         _reverted[self] = args
                         _captured = { remote = self, args = args }
@@ -18673,7 +18728,7 @@ do
         end)
     end
 
-    -- fallback when VirtualInputManager is missing: call the game's own InputBegan handlers with a fake F press
+    -- fallback when VirtualInputManager is missing: call the game's own InputBegan handlers with a fake key press
     function N.press_handlers()
         if type(getconnections) ~= "function" then return false end
         if not conns or tick() - connsAt > 2 then
@@ -18698,22 +18753,90 @@ do
         end
         return sent
     end
+
+    function N.forge_ready()
+        local F = N.forge
+        return N.use_forge and F.tail ~= nil and F.sample ~= nil and not F.demoted
+    end
+
+    -- builds the same 9-arg packet the game builds: uid/uid2/flags from the last verified real packet,
+    -- fresh time, camera or curve CFrame, fresh screen points, token serialized from exactly those values
+    function N.forge_send(curveCF)
+        local F = N.forge
+        local s = F.sample
+        local cam = Workspace.CurrentCamera
+        if not s or not cam then return false end
+        local cf = curveCF or cam.CFrame
+        local ev = {}
+        if Alive then
+            for _, entity in ipairs(Alive:GetChildren()) do
+                local pp = entity.PrimaryPart
+                if pp then
+                    local ok, sp = pcall(function() return (cam:WorldToScreenPoint(pp.Position)) end)
+                    if ok and typeof(sp) == "Vector3" then ev[entity.Name] = sp end
+                end
+            end
+        end
+        local ok, err = pcall(function()
+            local token = N.ser_num(s[5]) .. ";" .. N.ser_cf(cf) .. ";" .. N.ser_dict(ev, F.trailing) .. F.tail
+            local now = math.floor(workspace:GetServerTimeNow() * 100)
+            if _capturedRemote:IsA("RemoteFunction") then
+                _capturedRemote:InvokeServer(s[1], s[2], token, now, s[5], cf, ev, s[8], s[9])
+            else
+                _capturedRemote:FireServer(s[1], s[2], token, now, s[5], cf, ev, s[8], s[9])
+            end
+        end)
+        if not ok then
+            System.__properties.__fireError = "forge: " .. tostring(err)
+            return false
+        end
+        local mark = tick()
+        F.last_send, F.confirmed = mark, false
+        task.delay(0.7, function()
+            if F.last_send ~= mark or F.confirmed then return end
+            F.unconf = F.unconf + 1
+            if F.confirmed_total == 0 and F.unconf >= N.max_unconf and not F.demoted then
+                F.demoted = true
+                N.flog("[Parry Forge] " .. F.unconf .. " forged packets never confirmed, falling back to the key press")
+            end
+        end)
+        return true
+    end
+
+    task.spawn(function()
+        local remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
+        local psa = remotes and remotes:WaitForChild("ParrySuccessAll", 30)
+        if not psa then return end
+        psa.OnClientEvent:Connect(function(...)
+            local F = N.forge
+            if F.last_send == 0 or tick() - F.last_send > 0.7 then return end
+            for i = 1, select("#", ...) do
+                if select(i, ...) == LocalPlayer then
+                    F.confirmed, F.unconf = true, 0
+                    F.confirmed_total = F.confirmed_total + 1
+                    return
+                end
+            end
+        end)
+    end)
 end
 local function fireParryRemote(curveCF)
     local N = System.native
     if not _capturedRemote then return false end
+    if N.forge_ready() and N.forge_send(curveCF) then
+        N.last_route = "forge"
+        return true
+    end
     local now = tick()
     if now - N.last_press < N.gap then return false end
     N.last_press = now
-    if N.rewrite_cf and curveCF then
-        N.pending_cf, N.pending_until = curveCF, now + N.cf_window
-    end
     local sent = false
     if N.route ~= "handlers" then sent = N.press_vim() == true end
     if not sent then sent = N.press_handlers() == true end
     if not sent and not System.__properties.__fireError then
         System.__properties.__fireError = "no input route worked (VirtualInputManager / getconnections)"
     end
+    N.last_route = "key"
     return sent
 end
 System.animation = {}  
@@ -20435,8 +20558,8 @@ do
                 _tokenFound = true
             end
         end
-        info("token candidates (legacy, unused by native parry): " .. #_tokenCandidates)
-        info("token fn: not used anymore, the game builds and signs its own parry packet")
+        info("token candidates (legacy, unused): " .. #_tokenCandidates)
+        info("token fn: legacy, unused. the token is a plain serialization of the args, see System.native")
 
         -- 3. remote hook / capture
         local hooked = 0
@@ -20452,7 +20575,8 @@ do
             local boot = System.__boot
             if boot then info("boot: F pressed " .. boot.stats() .. " times without capture, press the game's Block button once") end
             local UIS = game:GetService("UserInputService")
-            info(string.format("native: route=%s key=%s rewrite_cf=%s VIM=%s getconnections=%s", tostring(System.native.route), tostring(System.native.key), tostring(System.native.rewrite_cf), tostring((pcall(game.GetService, game, "VirtualInputManager"))), tostring(type(getconnections) == "function")))
+            info(string.format("native: route=%s key=%s VIM=%s getconnections=%s last_route=%s", tostring(System.native.route), tostring(System.native.key), tostring((pcall(game.GetService, game, "VirtualInputManager"))), tostring(type(getconnections) == "function"), tostring(System.native.last_route)))
+            do local F = System.native.forge; info(string.format("forge: use=%s state=%s verified=%d mismatched=%d confirmed=%d unconfirmed_streak=%d demoted=%s tail=%s", tostring(System.native.use_forge), tostring(F.state), F.ok, F.bad, F.confirmed_total, F.unconf, tostring(F.demoted), tostring(F.tail))) end
             info(string.format("input: touch=%s keyboard=%s mouse=%s", tostring(UIS.TouchEnabled), tostring(UIS.KeyboardEnabled), tostring(UIS.MouseEnabled)))
         end
         do
@@ -20469,7 +20593,7 @@ do
             local function describe(v)
                 local t = typeof(v)
                 if t == "string" then
-                    return string.format("string len=%d '%s'", #v, (v:sub(1, #v > 100 and 200 or 10):gsub("[^%w%p ]", "?")))
+                    return string.format("string len=%d '%s'", #v, (v:sub(1, #v > 100 and 400 or 10):gsub("[^%w%p ]", "?")))
                 elseif t == "table" then
                     local n, keys = 0, {}
                     for k in pairs(v) do
@@ -20482,7 +20606,7 @@ do
                 end
                 return t .. " " .. tostring(v)
             end
-            info("game sent " .. #_capturedArgs .. " args (native: script presses the game's Block key, the game builds and signs this packet)")
+            info("game sent " .. #_capturedArgs .. " args (first capture; token below is the game's own)")
             for i = 1, #_capturedArgs do
                 info(string.format("  arg[%d] = %s", i, describe(_capturedArgs[i])))
             end
@@ -20536,10 +20660,10 @@ do
                             -- always log sends, then check whether the server answered with ParrySuccessAll
                             local mark = tick()
                             lastSend, confirmed = mark, false
-                            log(string.format("[Parry Watch] %s -> true (parry key sent)", name))
+                            log(string.format("[Parry Watch] %s -> true (via %s)", name, tostring(System.native.last_route)))
                             task.delay(0.7, function()
                                 if lastSend == mark and not confirmed then
-                                    log("[Parry Watch] key sent, NOT confirmed by server (game ignored it: cooldown / key not bound / ball out of window)")
+                                    log("[Parry Watch] sent via " .. tostring(System.native.last_route) .. ", NOT confirmed by server (rejected / cooldown / ball out of window)")
                                 end
                             end)
                         elseif tick() - lastPrint > 0.5 then
