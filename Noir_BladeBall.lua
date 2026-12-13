@@ -18437,80 +18437,34 @@ task.spawn(function()
 end)  
 local replicated_storage = cloneref(game:GetService('ReplicatedStorage'))  
 local workspace = cloneref(game:GetService('Workspace'))  
-local _token
-local _tokenFound = false
-local _tokenVerified = false
-local _tokenCandidates = {}
-local _lastPick = 0
--- every non-C upvalue function of every 'PRY'-sourced function; the real token fn is one of them
-local function _scanTokenCandidates()
-    local list, seen = {}, {}
-    local stats = { gc = 0, pry = 0 }
-    local ok, values = pcall(function()
-        if type(getgc) ~= "function" then error("getgc unavailable") end
-        return getgc(true)
-    end)
-    if not ok or type(values) ~= "table" then
-        stats.err = tostring(values)
-        return list, stats
-    end
-    stats.gc = #values
-    local getUps = getupvalues or (debug and debug.getupvalues)
-    for _, fn in pairs(values) do
+local _token  
+local _tokenFound = false  
+local __scanOk, __scanValues = pcall(function()
+    if type(getgc) ~= "function" then error("getgc unavailable") end
+    return getgc(true)
+end)
+if __scanOk and type(__scanValues) == "table" then
+    for _, fn in pairs(__scanValues) do
         if type(fn) == "function" then
             local infoOk, source = pcall(debug.info, fn, "s")
             if infoOk and type(source) == "string" and source:find("PRY", 1, true) then
-                stats.pry += 1
-                if type(getUps) == "function" then
-                    local upOk, up = pcall(getUps, fn)
-                    if upOk and type(up) == "table" then
-                        for _, value in pairs(up) do
-                            if type(value) == "function" and not seen[value] then
-                                seen[value] = true
-                                local srcOk, vsrc = pcall(debug.info, value, "s")
-                                if srcOk and type(vsrc) == "string" and vsrc ~= "[C]" and vsrc ~= "=[C]" then
-                                    table.insert(list, value)
-                                end
-                            end
-                        end
+                local getUps = getupvalues or (debug and debug.getupvalues)
+                local upOk, up = pcall(function() return type(getUps) == "function" and getUps(fn) or nil end)
+                if upOk and type(up) == "table" then
+                    for _, value in pairs(up) do
+                        if type(value) == "function" then _token = value; _tokenFound = true; break end
                     end
                 end
+                if _tokenFound then break end
             end
         end
     end
-    return list, stats
 end
-_tokenCandidates = _scanTokenCandidates()
-_tokenFound = true -- 9-arg packet has no token; the legacy scan stays only for the checker
-_tokenVerified = true
-_token = _tokenCandidates[1]
 if not _tokenFound then
     warn("[Noir Blade] Parry token not found; other features remain available.")
     Notify("Noir", "Parry token not found; combat features may not work.", 6)
 end
--- the first candidate is often NOT the token fn (errors like 'create'/'bxor' expected number),
--- so verify against the captured remote uid: must return a non-empty string, same value twice
-local function _pickToken(uid, force)
-    if _tokenVerified then return true end
-    if not force and tick() - _lastPick < 2 then return false end
-    _lastPick = tick()
-    for _, cand in ipairs(_tokenCandidates) do
-        local ok1, r1 = pcall(cand, uid, 'TIME')
-        if ok1 and type(r1) == "string" and #r1 > 0 then
-            local ok2, r2 = pcall(cand, uid, 'TIME')
-            if ok2 and r1 == r2 then
-                _token = cand
-                _tokenVerified = true
-                return true
-            end
-        end
-    end
-    return false
-end
 function _tokenize(_remote_uid)  
-    if not _pickToken(_remote_uid) then
-        error("no valid token function among " .. #_tokenCandidates .. " candidates")
-    end
     local time = tostring(math.floor(workspace:GetServerTimeNow() * 100))  
     local key = _token(_remote_uid, 'TIME')  
     local characters = table.create(#time)  
@@ -18527,216 +18481,9 @@ local _original = {}
 local _captured = nil  
 local _capturedRemote = nil  
 local _capturedArgs = nil  
-local _seen, _seenOrder = {}, {}
-local function _noteSeen(remote, argc)
-    if typeof(remote) ~= "Instance" then return end
-    local rec = _seen[remote]
-    if not rec then
-        rec = { remote = remote, count = 0, argc = 0 }
-        _seen[remote] = rec
-        table.insert(_seenOrder, rec)
-    end
-    rec.count += 1
-    rec.argc = math.max(rec.argc, argc)
-    rec.last = tick()
-end
--- ===== parry packet v2: 9 args, format read from 4 captured game packets =====
--- [1]=counter  [2]=48-char [0-9a-z] string, new on every game parry  [3]=payload  [4]=floor(serverTime*100)
--- [5]=0.5  [6]=CFrame  [7]={name=Vector3(screen x,y,depth)}  [8]={x,y}  [9]=false
--- payload = ser(a5)..";"..ser(a6)..";"..ser(a7)..";"..ser(a8)..TAIL, TAIL is learned from the game's own packet
--- ser: number "d%.3f", string "s<len>:<str>", Vector3 "v%.2f,%.2f,%.2f", CFrame "c" pos %.2f + look %.3f + up %.3f,
---      table "{" .. key "=" value "," .. "}" (keys sorted by byte order, numbers numerically)
-local _PP = {
-    counter  = 0,
-    lastGame = 0,
-    lastSeen = 0,
-    seen     = false,
-    confirm  = 0,
-    sent     = {},
-    tail     = nil,
-    fmt      = "no game packet seen yet",
-    srvKeys  = {},
-    srvN     = 0,
-    lastSrv  = nil,
-    arg2Srv  = false,
-    checked  = false,
-    remote   = nil,
-}
-local function _ppSer(v)
-    local t = typeof(v)
-    if t == "number" then return "d" .. string.format("%.3f", v)
-    elseif t == "string" then return "s" .. #v .. ":" .. v
-    elseif t == "Vector3" then return string.format("v%.2f,%.2f,%.2f", v.X, v.Y, v.Z)
-    elseif t == "CFrame" then
-        local p, l, u = v.Position, v.LookVector, v.UpVector
-        return string.format("c%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f", p.X, p.Y, p.Z, l.X, l.Y, l.Z, u.X, u.Y, u.Z)
-    elseif t == "table" then
-        local keys = {}
-        for k in pairs(v) do keys[#keys + 1] = k end
-        table.sort(keys, function(a, b)
-            if type(a) == "number" and type(b) == "number" then return a < b end
-            return tostring(a) < tostring(b)
-        end)
-        local out = {}
-        for i, k in ipairs(keys) do out[i] = _ppSer(k) .. "=" .. _ppSer(v[k]) .. "," end
-        return "{" .. table.concat(out) .. "}"
-    end
-    return "?"
-end
-local function _ppBuild(args)
-    return _ppSer(args[5]) .. ";" .. _ppSer(args[6]) .. ";" .. _ppSer(args[7]) .. ";" .. _ppSer(args[8])
-end
--- called for every valid (>= 8 args) call that is not ours: follows the game's counter, learns the payload tail,
--- self-tests the serializer against the game's real arg[3], notes whether arg[2] came from a server event
-function _PP.note(remote, args, trusted)
-    if not trusted then
-        if type(checkcaller) == "function" and checkcaller() then return end
-        _PP.grabChain()
-    end
-    local c = (type(args[1]) == "number" and args[1]) or (type(args[2]) == "number" and args[2]) or nil
-    if c and c > _PP.lastGame then _PP.lastGame = c end
-    if type(args[2]) == "string" and _PP.srvKeys[args[2]] then _PP.arg2Srv = true end
-    local theirs
-    for i = 1, 4 do -- the first 4 args are reordered between game versions: the payload is the string starting "d<num>;c"
-        if type(args[i]) == "string" and args[i]:match("^d[%d%.%-]+;c") then theirs = args[i] break end
-    end
-    if _PP.checked or not theirs then return end
-    _PP.checked = true
-    local lay = _PP.layoutOf(args)
-    if lay == "B" then
-        pcall(Notify, "Noir", "This server signs parry packets (layout B): Remote can't be forged, using the F key. Rejoin another server to try layout A.", 7)
-    elseif lay == "A" then
-        pcall(Notify, "Noir", "Layout A: forged Remote is active.", 4)
-    end
-    local mine = _ppBuild(args)
-    if theirs:sub(1, #mine) == mine then
-        _PP.tail = theirs:sub(#mine + 1)
-        _PP.fmt = string.format("OK payload matches, tail=%q", _PP.tail)
-    else
-        local i = 1
-        while i <= #mine and mine:byte(i) == theirs:byte(i) do i = i + 1 end
-        _PP.tail = ""
-        _PP.fmt = string.format("MISMATCH at char %d: game '%s' ours '%s'", i, theirs:sub(i, i + 30), mine:sub(i, i + 30))
-    end
-end
-function _PP.nonce()
-    if _PP.arg2Srv and _PP.lastSrv then return _PP.lastSrv end
-    local chars, out = "0123456789abcdefghijklmnopqrstuvwxyz", {}
-    for i = 1, 48 do
-        local k = math.random(1, 36)
-        out[i] = chars:sub(k, k)
-    end
-    return table.concat(out)
-end
-
-local function _ppNow() return os.clock() end
-
-function _PP.observe(args)
-    if type(args) ~= "table" or #args < 8 then return end
-    _PP.seen = true
-    _PP.lastSeen = _ppNow()
-    local c = tonumber(args[1])
-    if c and c > _PP.lastGame then _PP.lastGame = c end
-end
-
-function _PP.nextCounter()
-    _PP.counter = math.max(_PP.counter, _PP.lastGame) + 1
-    return _PP.counter
-end
-
-function _PP.audit()
-    if _PP.confirm >= (_PP.sent.at or 0) then return "confirmed" end
-    local dt = _ppNow() - (_PP.sent.at or 0)
-    if dt < 0.25 then return "pending" end
-    local skew = math.floor(workspace:GetServerTimeNow() * 100) - (_PP.sent.stamp or 0)
-    return string.format("rejected ctr=%d age=%dms skew=%d",
-        _PP.sent.counter or -1, math.floor(dt * 1000), skew)
-end
-
--- ParrySuccessAll -> confirm timestamp
-do
-    local ok, ev = pcall(function()
-        return game:GetService("ReplicatedStorage").Remotes.ParrySuccessAll
-    end)
-    if ok and ev then
-        ev.OnClientEvent:Connect(function() _PP.confirm = _ppNow() end)
-    end
-end
-
--- ===== driver: the 64-hex arg[1] cannot be derived from the visible fields, so Remote mode calls the game's own
--- parry code (a function from the call chain of the game's FireServer); the game builds and signs the packet itself.
-_PP.tryN, _PP.tryLog, _PP.driving, _PP.driveSaw, _PP.driver = 0, {}, false, false, nil
--- The kick (HSH-P3, error 267) came right after the DRIVER made the game fire from our thread with a fake input table,
--- so the driver stays OFF. The forged packet is untested: it is allowed only for layout A (arg1 = counter number,
--- arg2 = 48-char string), where no signature is visible. Layout B (arg1 = 64 hex) and an unknown layout use the F key.
-_PP.ALLOW_DRIVER = true -- Remote on signed servers (layout B): call the game's own parry code instead of pressing F. Risky: the kick HSH-P3 followed this once.
--- false = install NO remote hooks at all (F key only, nothing for the game to detect). Remote forging then never learns the layout.
-_PP.HOOKS = true
-_PP.ALLOW_FORGE = true
-function _PP.layoutOf(a)
-    if type(a) ~= "table" then return nil end
-    if type(a[1]) == "number" and type(a[2]) == "string" and #a[2] == 48 and type(a[3]) == "string" then return "A" end
-    if type(a[1]) == "string" and #a[1] == 64 and type(a[2]) == "number" then return "B" end
-    return nil
-end
-function _PP.layout() return _PP.layoutOf(_capturedArgs) end
-local function _ppFakeInput()
-    return { KeyCode = Enum.KeyCode.F, UserInputType = Enum.UserInputType.Keyboard, UserInputState = Enum.UserInputState.Begin }
-end
-_PP.variants = {
-    function(f) return f() end,
-    function(f) return f(_ppFakeInput(), false) end,
-    function(f) return f("Block", Enum.UserInputState.Begin, _ppFakeInput()) end,
-}
--- record the Lua functions on the stack of a game parry call (innermost first), skipping our own chunk and C frames
-function _PP.grabChain()
-    pcall(function()
-        local mySrc = debug.info(_PP.note, "s") -- OK: debug.info confirmed in check log
-        local chain = {}
-        for lvl = 1, 14 do
-            local src, fn = debug.info(lvl, "sf")
-            if src == nil then break end
-            if type(fn) == "function" and src ~= "[C]" and src ~= "=[C]" and src ~= mySrc then
-                chain[#chain + 1] = fn
-            end
-        end
-        if #chain > 0 then _PP.chain = chain end
-    end)
-end
--- true = the game fired its parry packet because of our call. unknown drivers are tried one per call, then remembered
-function _PP.drive()
-    local chain = _PP.chain
-    if _PP.driver then
-        local d = _PP.driver
-        _PP.driving, _PP.driveSaw = true, false
-        local ok = pcall(_PP.variants[d.v], d.fn)
-        task.wait()
-        _PP.driving = false
-        return ok and _PP.driveSaw
-    end
-    if not chain or #chain == 0 then return false, "no chain" end
-    local total = #chain * #_PP.variants
-    if _PP.tryN >= total then return false, "exhausted" end
-    local idx = _PP.tryN
-    _PP.tryN = _PP.tryN + 1
-    local fi = math.floor(idx / #_PP.variants) + 1
-    local vi = idx % #_PP.variants + 1
-    _PP.driving, _PP.driveSaw = true, false
-    local ok, err = pcall(_PP.variants[vi], chain[fi])
-    task.wait() -- the game may fire from a spawned thread
-    _PP.driving = false
-    if _PP.driveSaw then
-        _PP.driver = { fn = chain[fi], v = vi, fi = fi }
-        return true
-    end
-    if #_PP.tryLog < 12 then
-        _PP.tryLog[#_PP.tryLog + 1] = string.format("chain[%d] v%d: %s", fi, vi, ok and "no packet" or tostring(err):sub(1, 70))
-    end
-    return false, "trying"
-end
 function _is_valid(args)  
-    local n = args and (args.n or #args) or 0
-    return n >= 8
+    if not args or #args < 8 then return false end  
+    return true  
 end  
 function _hook(remote)  
     if not remote then return end  
@@ -18751,11 +18498,7 @@ function _hook(remote)
            (key == 'InvokeServer' and self:IsA('RemoteFunction')) then  
             return function(_, ...)  
                 local _arguments = {...}  
-                _arguments.n = select("#", ...)
-                if _PP.driving and _arguments.n >= 8 then _PP.driveSaw = true end
-                _noteSeen(self, _arguments.n)
                 if _is_valid(_arguments) then  
-                    pcall(_PP.note, self, _arguments); pcall(_PP.observe, _arguments)
                     if not _reverted[self] then  
                         _reverted[self] = _arguments  
                         _captured = { remote = self, args = _arguments }  
@@ -18763,14 +18506,14 @@ function _hook(remote)
                         _capturedArgs = _arguments  
                     end  
                 end  
-                return _old(self, key)(_, unpack(_arguments, 1, _arguments.n))  
+                return _old(self, key)(_, unpack(_arguments))  
             end  
         end  
         return _old(self, key)  
     end  
     setreadonly(_meta, true)  
 end  
-for _iterator, _remote in pairs(_PP.HOOKS and replicated_storage:GetDescendants() or {}) do  
+for _iterator, _remote in pairs(replicated_storage:GetDescendants()) do  
     if _remote:IsA('RemoteEvent') or _remote:IsA('RemoteFunction') then  
         local hookOk, hookErr = pcall(_hook, _remote)
         if not hookOk and not System.__properties.__hookError then
@@ -18779,115 +18522,6 @@ for _iterator, _remote in pairs(_PP.HOOKS and replicated_storage:GetDescendants(
         end
     end  
 end  
--- does the game's per-parry arg[2] come from a server event? remember 48-char [0-9a-z] strings the server sends us
-for _, _r in pairs(_PP.HOOKS and replicated_storage:GetDescendants() or {}) do
-    if _r:IsA('RemoteEvent') then
-        pcall(function()
-            _r.OnClientEvent:Connect(function(...)
-                for i = 1, select("#", ...) do
-                    local v = select(i, ...)
-                    if type(v) == "string" and #v == 48 and v:match("^[0-9a-z]+$") then
-                        _PP.srvN = _PP.srvN + 1
-                        if _PP.srvN > 64 then _PP.srvKeys = {}; _PP.srvN = 1 end
-                        _PP.srvKeys[v] = true
-                        _PP.lastSrv = v
-                    end
-                end
-            end)
-        end)
-    end
-end
--- second capture path: remote:FireServer(...) is a namecall and never touches __index
-if _PP.HOOKS then
-    local ncOk, ncErr = pcall(function()
-        if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
-            error("hookmetamethod/getnamecallmethod unavailable")
-        end
-        local oldNc
-        local function handler(self, ...)
-            local method = getnamecallmethod() -- must be read first, before any other call
-            if _PP.driving and (method == "FireServer" or method == "InvokeServer") and select("#", ...) >= 8 then
-                _PP.driveSaw = true
-            end
-            if (method == "FireServer" or method == "InvokeServer")
-                and not (type(checkcaller) == "function" and checkcaller()) then
-                local args = { ... }
-                args.n = select("#", ...)
-                if typeof(self) == "Instance" and (self.ClassName == "RemoteEvent" or self.ClassName == "RemoteFunction") then
-                    _noteSeen(self, args.n)
-                    if _is_valid(args) then pcall(_PP.note, self, args) end
-                    if not _capturedRemote and _is_valid(args) and not _reverted[self] then
-                        _reverted[self] = args
-                        _captured = { remote = self, args = args }
-                        _capturedRemote = self
-                        _capturedArgs = args
-                    end
-                end
-            end
-            return oldNc(self, ...)
-        end
-        oldNc = hookmetamethod(game, "__namecall", type(newcclosure) == "function" and newcclosure(handler) or handler)
-    end)
-    if not ncOk and not System.__properties.__hookError then
-        System.__properties.__hookError = "namecall: " .. tostring(ncErr)
-    end
-end
--- capture path 3: same hook style as parry_spy.lua (which sees the game's parry call even when paths 1 and 2 do not).
--- The game's call stack is read synchronously (debug.info only); everything else is deferred so the namecall state stays intact.
-if _PP.HOOKS then
-    local function seen(remote, p)
-        if typeof(remote) ~= "Instance" then return end
-        local cn = remote.ClassName
-        if cn ~= "RemoteEvent" and cn ~= "RemoteFunction" then return end
-        _noteSeen(remote, p.n)
-        if p.n >= 8 then
-            pcall(_PP.note, remote, p, true); pcall(_PP.observe, p)
-            if not _capturedRemote and not _reverted[remote] then
-                _reverted[remote] = p
-                _captured = { remote = remote, args = p }
-                _capturedRemote = remote
-                _capturedArgs = p
-            end
-        end
-    end
-    local function ours()
-        return type(checkcaller) == "function" and checkcaller()
-    end
-    local p3Ok, p3Err = pcall(function()
-        local oldNc3
-        oldNc3 = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-            local method = getnamecallmethod()
-            if method == "FireServer" or method == "InvokeServer" then
-                if _PP.driving and select("#", ...) >= 8 then _PP.driveSaw = true end
-                if not ours() then
-                    local p = table.pack(...)
-                    if p.n >= 8 then _PP.grabChain() end
-                    task.defer(seen, self, p)
-                end
-            end
-            return oldNc3(self, ...)
-        end))
-        local oldIdx3
-        oldIdx3 = hookmetamethod(game, "__index", newcclosure(function(self, key)
-            local real = oldIdx3(self, key)
-            if (key == "FireServer" or key == "InvokeServer") and typeof(self) == "Instance" and type(real) == "function" then
-                return newcclosure(function(s, ...)
-                    if _PP.driving and select("#", ...) >= 8 then _PP.driveSaw = true end
-                    if not ours() then
-                        local p = table.pack(...)
-                        if p.n >= 8 then _PP.grabChain() end
-                        task.defer(seen, s, p)
-                    end
-                    return real(s, ...)
-                end)
-            end
-            return real
-        end))
-    end)
-    if not p3Ok and not System.__properties.__hookError then
-        System.__properties.__hookError = "path3: " .. tostring(p3Err)
-    end
-end
 task.wait(5)  
 task.spawn(function()  
     while not _capturedRemote do  
@@ -18897,80 +18531,49 @@ task.spawn(function()
         Notify("Noir", "Parry remote captured", 3)  
     end  
 end)  
-local function fireParryRemote(curveCF)
-    -- v3: refuse until we have seen a real game frame
-    if not _PP.seen then
-        return false
-    end
-    if (_ppNow() - _PP.lastSeen) > 0.25 then
-        return false
-    end
-    if not _PP.ALLOW_FORGE or _PP.layout() ~= "A" then return false end
-    if not _capturedRemote then
-        return false
-    end
-    _PP.remote = _capturedRemote
-
-    if _PP.ALLOW_DRIVER and (_PP.driver or (_PP.chain and _PP.tryN < #_PP.chain * #_PP.variants)) then
-        local r = _PP.drive()
-        return r == true
-    end
-
-    local cam = Workspace.CurrentCamera
-    if not cam then return false end
-
-    local aim_target
-    if System.__properties.__is_mobile then
-        local vp = cam.ViewportSize
-        aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}
-    else
-        local ok, mouse = pcall(function() return UserInputService:GetMouseLocation() end)
-        if ok and mouse then
-            aim_target = {math.floor(mouse.X), math.floor(mouse.Y)}
-        else
-            local vp = cam.ViewportSize
-            aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}
-        end
-    end
-
-    local event_data = {}
-    if Alive then
-        for _, entity in pairs(Alive:GetChildren()) do
-            if entity.PrimaryPart then
-                local ok, sp = pcall(function() return cam:WorldToScreenPoint(entity.PrimaryPart.Position) end)
-                if ok then event_data[entity.Name] = sp end
-            end
-        end
-    end
-
-    local cf = curveCF or (System.curve and System.curve.get_cframe and System.curve.get_cframe()) or cam.CFrame
-    local t5 = 0.5
-
-    local okPk, packet = pcall(function()
-        return {
-            _PP.nextCounter(),
-            _PP.nonce(),
-            _ppSer(t5) .. ";" .. _ppSer(cf) .. ";" .. _ppSer(event_data) .. ";" .. _ppSer(aim_target) .. (_PP.tail or ""),
-            math.floor(workspace:GetServerTimeNow() * 100),
-            t5,
-            cf,
-            event_data,
-            aim_target,
-            false,
-        }
-    end)
-    if not okPk then
-        System.__properties.__fireError = "packet: " .. tostring(packet)
-        return false
-    end
-
-    _PP.sent = { counter = packet[1], stamp = packet[4], at = _ppNow() }
-
+local function fireParryRemote(curveCF)  
+    if not _tokenFound or not _capturedRemote or not _capturedArgs then  
+        return false  
+    end  
+    local cam = Workspace.CurrentCamera  
+    local is_mobile = System.__properties.__is_mobile  
+    local aim_target  
+    if is_mobile then  
+        local vp = cam.ViewportSize  
+        aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}  
+    else  
+        local ok, mouse = pcall(function() return UserInputService:GetMouseLocation() end)  
+        if ok and mouse then  
+            aim_target = {math.floor(mouse.X), math.floor(mouse.Y)}  
+        else  
+            local vp = cam.ViewportSize  
+            aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}  
+        end  
+    end  
+    local event_data = {}  
+    if Alive then  
+        for _, entity in pairs(Alive:GetChildren()) do  
+            if entity.PrimaryPart then  
+                local ok, sp = pcall(function() return cam:WorldToScreenPoint(entity.PrimaryPart.Position) end)  
+                if ok then event_data[entity.Name] = sp end  
+            end  
+        end  
+    end  
+    local packet = {  
+        _capturedArgs[1],  
+        _capturedArgs[2],  
+        _tokenize(_capturedArgs[2]),  
+        0.5,  
+        curveCF or cam.CFrame,  
+        event_data,  
+        aim_target,  
+        false  
+    }  
     local ok, err = pcall(function()
         if _capturedRemote:IsA("RemoteEvent") then
-            _capturedRemote:FireServer(unpack(packet, 1, 9))
+            _capturedRemote:FireServer(unpack(packet))
         elseif _capturedRemote:IsA("RemoteFunction") then
-            _capturedRemote:InvokeServer(unpack(packet, 1, 9))
+            _capturedRemote:InvokeServer(unpack(packet))
         else
             error("Unsupported captured remote")
         end
@@ -19183,66 +18786,22 @@ function System.curve.get_cframe()
     return cf  
 end  
 System.parry = {}  
--- Remote mode needs the game's own parry packet once (remote + counter + tail). Until one is captured we do NOT
--- press F (the virtual F press does not produce the 9-arg packet); we ask for ONE manual parry with the Block button.
-local _bootstrapCapture
-do
-    local last, lastNote = 0, 0
-    _bootstrapCapture = function()
-        if _capturedRemote then return false end
-        if tick() - last < 0.4 then return true end
-        last = tick()
-        if tick() - lastNote > 8 then
-            lastNote = tick()
-            pcall(Notify, "Noir", "Parry remote not captured: do ONE manual parry with the Block button", 4)
-            if System.checker and System.checker.log then
-                System.checker.log("[Parry Boot] waiting for one manual parry (no F press in Remote mode)")
-            end
-        end
-        return true
-    end
-    System.__boot = { stats = function() return 0 end }
-end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    if not (_PP.ALLOW_FORGE and _PP.layout() == "A") then
-        -- signed or unknown layout: no input events; the game builds and signs the packet when we call its parry code.
-        -- until a driver is found (needs one game parry first, which the F key provides) and whenever it fails, F covers the parry.
-        if _PP.ALLOW_DRIVER and _PP.chain and (_PP.driver or _PP.tryN < #_PP.chain * #_PP.variants) then
-            local r = _PP.drive()
-            if r == true then
-                System.__properties.__parries = System.__properties.__parries + 1
-                task.delay(0.5, function()
-                    if System.__properties.__parries > 0 then System.__properties.__parries = System.__properties.__parries - 1 end
-                end)
-                return true
-            end
-        end
-        return System.parry.keypress()
-    end
     if not fireParryRemote(System.curve.get_cframe()) then return false end  
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
     task.delay(0.5,function() if System.__properties.__parries > 0 then System.__properties.__parries=System.__properties.__parries-1 end end)  
     return true
 end  
--- Keypress mode: the game builds its own parry packet (format changed to 9 args, our 8-arg remote send is rejected)
-local _vimKP
-pcall(function() _vimKP = cloneref(game:GetService("VirtualInputManager")) end) -- OK: same call as _bootstrapCapture
-function System.parry.keypress()
-    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return false end
-    if not _vimKP then return false end
-    local ok = pcall(function() _vimKP:SendKeyEvent(true, Enum.KeyCode.F, false, game) end) -- VERIFY: F triggers Block on Delta mobile
-    if not ok then return false end
-    task.delay(0.05, function()
-        pcall(function() _vimKP:SendKeyEvent(false, Enum.KeyCode.F, false, game) end)
-    end)
-    System.__properties.__parries = System.__properties.__parries + 1
-    task.delay(0.5, function()
-        if System.__properties.__parries > 0 then System.__properties.__parries = System.__properties.__parries - 1 end
-    end)
+function System.parry.keypress()  
+    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
+    if not fireParryRemote(System.curve.get_cframe()) then return false end  
+    if System.__properties.__parries > 10000 then return false end  
+    System.__properties.__parries=System.__properties.__parries+1  
+    task.delay(0.5,function() if System.__properties.__parries > 0 then System.__properties.__parries=System.__properties.__parries-1 end end)  
     return true
-end
+end  
 function System.parry.execute_action()  
     local fired = System.parry.execute()
     if fired then System.animation.play_grab_parry() end
@@ -20573,349 +20132,6 @@ AutoParryGroup:create_dropdown("NOIR_AutoParry_Mode", {
         getgenv().AutoParryMode = value  
     end  
 })  
--- ===== Auto Parry Checker =====
-do
-    local ck = {}
-    System.checker = ck
-
-    -- everything goes to console AND to a file in the executor workspace folder
-    local LOG_PATH = "NoirParryCheck.txt"
-    ck.path = LOG_PATH
-    local buffer = {}
-    local can_write = type(writefile) == "function"
-    if can_write then pcall(writefile, LOG_PATH, "") end -- fresh log per execution
-    local function log(line)
-        print(line)
-        if not can_write then return end
-        local stamped = os.date("%H:%M:%S") .. " " .. line
-        if type(appendfile) == "function" then
-            pcall(appendfile, LOG_PATH, stamped .. "\n")
-        else
-            table.insert(buffer, stamped)
-            if #buffer > 3000 then table.remove(buffer, 1) end
-            pcall(writefile, LOG_PATH, table.concat(buffer, "\n") .. "\n")
-        end
-    end
-    ck.log = log
-
-    local function find_real_ball()
-        local balls = Workspace:FindFirstChild("Balls")
-        if not balls then return nil, 0 end
-        local first, n = nil, 0
-        for _, b in ipairs(balls:GetChildren()) do
-            if b:GetAttribute("realBall") then
-                n += 1
-                first = first or b
-            end
-        end
-        return first, n
-    end
-
-    -- same range math as System.autoparry, read-only
-    local function range_info(ball)
-        local zoomies = ball:FindFirstChild("zoomies")
-        local char = LocalPlayer.Character
-        if not (zoomies and char and char.PrimaryPart) then return nil end
-        local ping = Stats.Network.ServerStatsItem["Data Ping"]:GetValue() / 10
-        local ping_threshold = math.clamp(ping / 10, 5, 17)
-        local speed = zoomies.VectorVelocity.Magnitude
-        local capped = math.min(math.max(speed - 9.5, 0), 650)
-        local divisor = (2.4 + capped * 0.002) * System.__properties.__divisor_multiplier
-        local acc = ping_threshold + math.max(speed / divisor, 9.5)
-        local dist = (char.PrimaryPart.Position - ball.Position).Magnitude
-        return dist, acc, speed
-    end
-
-    -- every gate the autoparry loop / fireParryRemote checks, in order
-    function ck.blockers()
-        local why = {}
-        local P = System.__properties
-        local function add(s) table.insert(why, s) end
-
-        if not P.__autoparry_enabled then add("auto parry toggle is OFF") end
-        local conn = P.__connections.__autoparry
-        if P.__autoparry_enabled and not (conn and conn.Connected) then
-            add("autoparry loop not connected (toggle off/on)")
-        end
-        local char = LocalPlayer.Character
-        if not char or not char.PrimaryPart then
-            add("no character / PrimaryPart")
-            return why
-        end
-        if Alive and not Alive:FindFirstChild(LocalPlayer.Name) then
-            add("not in Workspace.Alive: lobby / dead / spectating, join a match first")
-            if not _capturedRemote then add("parry remote not captured yet (fine: F key works without it)") end
-            return why
-        end
-        if not _tokenFound then add("parry token missing (fireParryRemote returns false)") end
-        if _tokenFound and _capturedArgs and not _tokenVerified then add("token fn not verified yet (will try on next parry attempt)") end
-        if System.__triggerbot.__enabled then add("triggerbot is ON, autoparry loop returns early") end
-        if genv.BallVelocityAbove800 then add("BallVelocityAbove800 set, loop returns early") end
-        if genv.PullDetection and genv._ZX_PullActive then add("pull detection active") end
-        if P.__parried then add("__parried latched (clears on target change or after 1s)") end
-
-        local ball = find_real_ball()
-        if not ball then
-            add("no realBall in Workspace.Balls (no round / ball not spawned)")
-            return why
-        end
-        if not ball:FindFirstChild("zoomies") then
-            add("real ball has no zoomies child")
-            return why
-        end
-        local target = ball:GetAttribute("target")
-        if target ~= LocalPlayer.Name then add("ball target is " .. tostring(target) .. ", not you") end
-        local ok, dist, acc, speed = pcall(range_info, ball)
-        if not ok then
-            add("range calc error: " .. tostring(dist))
-        elseif dist and dist > acc then
-            add(string.format("out of range: dist %.1f > threshold %.1f (speed %.0f)", dist, acc, speed))
-        end
-        if ball:FindFirstChild("ComboCounter") then add("ball has ComboCounter (skipped)") end
-        if Runtime:FindFirstChild("Tornado") then add("Tornado active (may skip)") end
-        local d = System.__config.__detections
-        if d.__infinity and P.__infinity_active then add("infinity detection active") end
-        if d.__deathslash and P.__deathslash_active then add("deathslash detection active") end
-        if d.__timehole and P.__timehole_active then add("timehole detection active") end
-        if d.__slashesoffury and P.__slashesoffury_active then add("slashes of fury detection active") end
-        return why
-    end
-
-    function ck.run()
-        local lines, fails = {}, 0
-        local P = System.__properties
-        local function add(ok, label, detail)
-            if not ok then fails += 1 end
-            table.insert(lines, string.format("[%s] %s%s", ok and "OK" or "FAIL", label, detail and (" - " .. tostring(detail)) or ""))
-        end
-        local function info(s) table.insert(lines, "[..] " .. s) end
-
-        -- 1. executor
-        local required = {
-            { "getgc", getgc },
-            { "getupvalues", getupvalues or (debug and debug.getupvalues) },
-            { "debug.info", debug and debug.info },
-            { "getrawmetatable", getrawmetatable },
-            { "setreadonly", setreadonly },
-            { "cloneref", cloneref },
-        }
-        for _, e in ipairs(required) do
-            add(type(e[2]) == "function", "executor api " .. e[1])
-        end
-        info(string.format("optional: hookmetamethod=%s getnamecallmethod=%s newcclosure=%s",
-            tostring(type(hookmetamethod) == "function"),
-            tostring(type(getnamecallmethod) == "function"),
-            tostring(type(newcclosure) == "function")))
-
-        -- 2. token candidates + verification against the captured remote uid
-        local list, st = _scanTokenCandidates()
-        if st.err then
-            add(false, "getgc scan", st.err)
-        else
-            info(string.format("getgc: %d entries, %d fn with 'PRY' source, %d candidate upvalue fns", st.gc, st.pry, #list))
-            if #list > #_tokenCandidates then
-                _tokenCandidates = list
-                _tokenFound = true
-            end
-        end
-        add(#_tokenCandidates > 0, "token candidates", #_tokenCandidates)
-        if _capturedArgs then
-            _pickToken(_capturedArgs[2], true)
-            local idx
-            for i, cand in ipairs(_tokenCandidates) do
-                if cand == _token then idx = i break end
-            end
-            add(_tokenVerified, "token function verified",
-                _tokenVerified and ("candidate " .. tostring(idx) .. "/" .. #_tokenCandidates)
-                or "no candidate returned a stable string for the captured uid, per-candidate results below")
-            if not _tokenVerified then
-                for i, cand in ipairs(_tokenCandidates) do
-                    if i > 25 then info("... " .. (#_tokenCandidates - 25) .. " more") break end
-                    local ok, r = pcall(cand, _capturedArgs[2], 'TIME')
-                    info(string.format("cand %d: %s %s", i, ok and "ok" or "err", tostring(r):sub(1, 70)))
-                end
-            end
-        else
-            info("token verification needs the remote captured first (one manual parry)")
-        end
-
-        -- 3. remote hook / capture
-        local hooked = 0
-        for _ in pairs(_original) do hooked += 1 end
-        local hookDetail
-        if hooked == 0 then hookDetail = tostring(P.__hookError or "hook never ran") end
-        add(hooked > 0, "remote metatable hooked", hookDetail)
-        add(_capturedRemote ~= nil, "parry remote captured",
-            _capturedRemote and (_capturedRemote:GetFullName() .. " args=" .. tostring(_capturedArgs and #_capturedArgs))
-            or "do one MANUAL parry in a round; if it still never captures, the hook is not seeing the game's calls")
-        if P.__fireError then add(false, "last send error", P.__fireError) end
-        do
-            local boot = System.__boot
-            if boot then info("boot: F pressed " .. boot.stats() .. " times without capture, press the game's Block button once") end
-            local UIS = game:GetService("UserInputService")
-            info(string.format("input: touch=%s keyboard=%s mouse=%s", tostring(UIS.TouchEnabled), tostring(UIS.KeyboardEnabled), tostring(UIS.MouseEnabled)))
-        end
-        do
-            local list = {}
-            for _, rec in ipairs(_seenOrder) do table.insert(list, rec) end
-            table.sort(list, function(x, y) return (x.last or 0) > (y.last or 0) end)
-            info("remotes seen via FireServer/InvokeServer: " .. #list .. " (newest first, parry call has argc>=8)")
-            for i, rec in ipairs(list) do
-                if i > 12 then info("  ... " .. (#list - 12) .. " more") break end
-                info(string.format("  %s argc=%d x%d", rec.remote:GetFullName(), rec.argc, rec.count))
-            end
-        end
-        if _capturedArgs then
-            local function describe(v)
-                local t = typeof(v)
-                if t == "string" then
-                    return string.format("string len=%d '%s'", #v, (v:sub(1, 320):gsub("[^%w%p ]", "?")))
-                elseif t == "table" then
-                    local n, keys = 0, {}
-                    for k in pairs(v) do
-                        n += 1
-                        if #keys < 4 then table.insert(keys, tostring(k)) end
-                    end
-                    return string.format("table n=%d keys={%s}", n, table.concat(keys, ","))
-                elseif t == "Instance" then
-                    return "Instance " .. v:GetFullName()
-                end
-                return t .. " " .. tostring(v)
-            end
-            info("game sent " .. #_capturedArgs .. " args, script sends 9 (counter, nonce, payload, time, 0.5, CFrame, table, table, false)")
-            info("layout: " .. tostring(_PP.layout()) .. " (A = forged Remote allowed, B = signed, F key is used)")
-            info("packet format: " .. _PP.fmt .. " | arg2 from server event: " .. tostring(_PP.arg2Srv) .. " | counter ours " .. tostring(_PP.counter) .. " game " .. tostring(_PP.lastGame))
-            info("driver: " .. (_PP.driver and string.format("FOUND chain[%d] variant %d", _PP.driver.fi, _PP.driver.v) or string.format("not found, tried %d of %d", _PP.tryN, #(_PP.chain or {}) * #_PP.variants)) .. " | chain size " .. tostring(#(_PP.chain or {})))
-            for _, l in ipairs(_PP.tryLog) do info("  driver try " .. l) end
-            for i = 1, #_capturedArgs do
-                info(string.format("  arg[%d] = %s", i, describe(_capturedArgs[i])))
-            end
-        end
-
-        -- 4. game state
-        local char = LocalPlayer.Character
-        add(char ~= nil and char.PrimaryPart ~= nil, "character + PrimaryPart")
-        local aliveOk = Alive ~= nil and Alive:FindFirstChild(LocalPlayer.Name) ~= nil
-        add(aliveOk, "you are in Workspace.Alive", (not aliveOk) and "lobby / dead / spectating: join a match" or nil)
-        local balls = Workspace:FindFirstChild("Balls")
-        add(balls ~= nil, "Workspace.Balls")
-        local _, n = find_real_ball()
-        info("realBall count: " .. n)
-        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-        add(remotes ~= nil and remotes:FindFirstChild("ParrySuccessAll") ~= nil, "Remotes.ParrySuccessAll")
-
-        -- 5. settings + live blockers
-        info(string.format("mode=%s accuracy=%s divisor=%.2f autoparry=%s",
-            tostring(genv.AutoParryMode or "Remote"), tostring(P.__accuracy), P.__divisor_multiplier, tostring(P.__autoparry_enabled)))
-        local why = ck.blockers()
-        local hard = {}
-        for _, w in ipairs(why) do
-            if not w:find("ball target is", 1, true) and not w:find("out of range", 1, true) then
-                table.insert(hard, w)
-            end
-        end
-        add(#hard == 0, "no hard blockers right now", #why > 0 and table.concat(why, " | ") or nil)
-
-        log("[Parry Check] ---- run, " .. fails .. " failed ----")
-        for _, l in ipairs(lines) do log("[Parry Check] " .. l) end
-        if type(setclipboard) == "function" then pcall(setclipboard, table.concat(lines, "\n")) end
-        return fails
-    end
-
-    -- live: prints blocker changes + the result of every parry attempt
-    local watch_on, wrapped = false, {}
-    local watchConn, lastSend, confirmed = nil, 0, false
-    function ck.watch(state)
-        watch_on = state
-        log("[Parry Watch] " .. (state and "started" or "stopped"))
-        if state then
-            local lastPrint = 0
-            for _, name in ipairs({ "execute_action", "keypress" }) do
-                local orig = System.parry[name]
-                if orig and not wrapped[name] then
-                    wrapped[name] = orig
-                    System.parry[name] = function(...)
-                        local r = orig(...)
-                        if r == true then
-                            -- always log sends, then check whether the server answered with ParrySuccessAll
-                            local mark = tick()
-                            lastSend, confirmed = mark, false
-                            log(string.format("[Parry Watch] %s -> true (packet sent)", name))
-                            task.delay(0.7, function()
-                                if lastSend == mark and not confirmed then
-                                    log("[Parry Watch] sent, NOT confirmed by server (rejected packet/token, or ball out of window)")
-                                end
-                            end)
-                        elseif tick() - lastPrint > 0.5 then
-                            lastPrint = tick()
-                            log(string.format("[Parry Watch] %s -> %s", name, tostring(r)))
-                        end
-                        return r
-                    end
-                end
-            end
-            local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-            local psa = remotes and remotes:FindFirstChild("ParrySuccessAll")
-            if psa and not watchConn then
-                watchConn = psa.OnClientEvent:Connect(function(...)
-                    local mine = false
-                    for i = 1, select("#", ...) do
-                        if select(i, ...) == LocalPlayer then mine = true end
-                    end
-                    if not mine then return end
-                    local dt = tick() - lastSend
-                    if dt < 0.7 then
-                        confirmed = true
-                        log(string.format("[Parry Watch] SERVER CONFIRMED our parry (%.0f ms after send)", dt * 1000))
-                    else
-                        log("[Parry Watch] server confirmed a parry of yours that was not from our send (manual)")
-                    end
-                end)
-            end
-            task.spawn(function()
-                local lastKey
-                while watch_on do
-                    local why = ck.blockers()
-                    local msg = #why == 0 and "clear (waiting for ball to target you / enter range)" or table.concat(why, " | ")
-                    local key = (msg:gsub("[%d%.]+", "#"))
-                    if key ~= lastKey then
-                        lastKey = key
-                        log("[Parry Watch] " .. msg)
-                    end
-                    task.wait(0.25)
-                end
-            end)
-        else
-            if watchConn then
-                watchConn:Disconnect()
-                watchConn = nil
-            end
-            for name, orig in pairs(wrapped) do
-                System.parry[name] = orig
-                wrapped[name] = nil
-            end
-        end
-    end
-end
-AutoParryGroup:create_button("NOIR_ParryCheck", {
-    title = "Run Parry Check",
-    callback = function()
-        local ok, res = pcall(System.checker.run)
-        if not ok then
-            System.checker.log("[Parry Check] checker error: " .. tostring(res))
-            Notify("Parry Check", "checker error, see console", 5)
-        else
-            Notify("Parry Check", res == 0 and "all checks passed" or (res .. " failed, log: " .. System.checker.path), 5)
-        end
-    end
-})
-AutoParryGroup:create_toggle("NOIR_ParryWatch", {
-    title = "Parry Watch (console)",
-    default = false,
-    callback = function(state)
-        System.checker.watch(state)
-    end
-})
 local CurveUIGroup = CombatTab:create_group("Curve UI", "right")  
 CurveUIGroup:create_toggle("NOIR_CurveUI", {  
     title = "Curve UI",  
