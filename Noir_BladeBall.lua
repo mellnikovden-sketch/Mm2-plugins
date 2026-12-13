@@ -18586,6 +18586,45 @@ do
         return "{" .. table.concat(out, ",") .. (trailing and #out > 0 and "," or "") .. "}"
     end
 
+    function N.set_state(s)
+        local F = N.forge
+        if F.state ~= s then
+            F.state = s
+            N.flog("[Parry Forge] " .. s)
+        end
+    end
+
+    -- throttled "why Remote did nothing" line
+    local lastWhy, lastWhyAt = nil, 0
+    function N.why(msg)
+        local now = tick()
+        if msg ~= lastWhy or now - lastWhyAt > 3 then
+            lastWhy, lastWhyAt = msg, now
+            N.flog("[Parry Forge] Remote idle: " .. msg)
+        end
+    end
+
+    -- "number,string(48),string(328),...,table{Vector3 x6}" for the first real packet
+    function N.shape(s)
+        local out = {}
+        for i = 1, s.n do
+            local v = s[i]
+            local t = typeof(v)
+            if t == "string" then
+                t = "string(" .. #v .. ")"
+            elseif t == "table" then
+                local n, ft, fk = 0, nil, nil
+                for k, x in pairs(v) do
+                    n = n + 1
+                    if not ft then ft, fk = typeof(x), typeof(k) end
+                end
+                t = "table{" .. n .. " x " .. tostring(fk) .. "->" .. tostring(ft) .. "}"
+            end
+            out[i] = t
+        end
+        return table.concat(out, ",")
+    end
+
     function N.dump_mismatch(T, ours)
         local n = 0
         while n < #T and n < #ours and T:byte(n + 1) == ours:byte(n + 1) do n = n + 1 end
@@ -18600,7 +18639,7 @@ do
         local F = N.forge
         local T, cf, ev = s[3], s[6], s[7]
         if type(T) ~= "string" or type(s[5]) ~= "number" or typeof(cf) ~= "CFrame" or type(ev) ~= "table" then
-            F.state = "unexpected packet shape"
+            N.set_state("unexpected packet shape: " .. N.shape(s))
             return
         end
         local pre = N.ser_num(s[5]) .. ";" .. N.ser_cf(cf) .. ";"
@@ -18609,13 +18648,13 @@ do
             if T:sub(1, #head) == head then
                 F.tail, F.trailing, F.sample = T:sub(#head + 1), trailing, s
                 F.ok = F.ok + 1
-                F.state = "verified"
                 if F.ok == 1 then N.flog("[Parry Forge] token format verified, tail = '" .. F.tail .. "'") end
+                F.state = "verified"
                 return
             end
         end
         F.bad = F.bad + 1
-        F.state = F.tail and "verified (last packet mismatched)" or "format mismatch"
+        N.set_state(F.tail and "verified (last packet mismatched)" or "format mismatch")
         if F.bad <= 2 then N.dump_mismatch(T, pre .. N.ser_dict(ev, false)) end
     end
 
@@ -18626,8 +18665,12 @@ do
         for i = 1, args.n do s[i] = args[i] end
         task.defer(function()
             if remote ~= _capturedRemote then return end -- set right after the first capture
+            if not N.forge.seen then
+                N.forge.seen = true
+                N.flog("[Parry Forge] first real parry packet: " .. N.shape(s))
+            end
             local ok, err = pcall(N.selftest, s)
-            if not ok then N.forge.state = "selftest error: " .. tostring(err) end
+            if not ok then N.set_state("selftest error: " .. tostring(err)) end
         end)
     end
 end
@@ -18820,13 +18863,9 @@ do
         end)
     end)
 end
-local function fireParryRemote(curveCF)
+-- Keypress mode: press the game's Block key, the game sends its own packet
+function System.native.press_key()
     local N = System.native
-    if not _capturedRemote then return false end
-    if N.forge_ready() and N.forge_send(curveCF) then
-        N.last_route = "forge"
-        return true
-    end
     local now = tick()
     if now - N.last_press < N.gap then return false end
     N.last_press = now
@@ -18838,6 +18877,23 @@ local function fireParryRemote(curveCF)
     end
     N.last_route = "key"
     return sent
+end
+-- Remote mode: forged packet only, never presses a key
+local function fireParryRemote(curveCF)
+    local N = System.native
+    if not _capturedRemote then
+        N.why("parry remote not captured: do ONE manual parry")
+        return false
+    end
+    if not N.forge_ready() then
+        N.why("forge not ready, " .. tostring(N.forge.state) .. (N.use_forge and "" or " (use_forge is off)"))
+        return false
+    end
+    if N.forge_send(curveCF) then
+        N.last_route = "forge"
+        return true
+    end
+    return false
 end
 System.animation = {}  
 local SwordAPI = ReplicatedStorage:WaitForChild("Shared"):WaitForChild("SwordAPI")  
@@ -19068,7 +19124,6 @@ do
 end
 function System.parry.execute()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    if _bootstrapCapture() then return false end
     if not fireParryRemote(System.curve.get_cframe()) then return false end  
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
@@ -19077,8 +19132,7 @@ function System.parry.execute()
 end  
 function System.parry.keypress()  
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    if _bootstrapCapture() then return false end
-    if not fireParryRemote(System.curve.get_cframe()) then return false end  
+    if not System.native.press_key() then return false end  
     if System.__properties.__parries > 10000 then return false end  
     System.__properties.__parries=System.__properties.__parries+1  
     task.delay(0.5,function() if System.__properties.__parries > 0 then System.__properties.__parries=System.__properties.__parries-1 end end)  
