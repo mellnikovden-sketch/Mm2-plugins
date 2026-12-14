@@ -1,4 +1,3 @@
-warn("[Noir] build 5 loaded")
  
  
  
@@ -1751,63 +1750,55 @@ do
     end
     warn("[Noir] build 4: hook anchor + callGame (identity " .. tostring(identityGet and select(2, pcall(identityGet))) .. ")")
 end
--- Shoot identity fix. Same logic as the standalone NoirShootFix that cured the Auto Shoot require error: weapon.shoot/scope are
--- wrapped at class level, so executor threads (identity 8) run them at identity 2 while game threads (already 2) pass straight through.
--- A failing call gets a traceback and the identity switch result appended, so the console shows what threw.
--- VERIFY: needs getthreadidentity/setthreadidentity (or aliases); the console line "[Noir] shoot fix: ..." shows the result.
+-- Build 5: class-level identity hook (port of NoirShootFix). Lowers the thread identity inside
+-- Weapon.shoot / Weapon.scope themselves, so EVERY caller (auto shoot, scope requests, game
+-- internals, other hooks' originals) runs the require()-heavy game code at identity 2.
 do
-    local getId = getthreadidentity or getidentity or get_thread_identity or (syn and syn.get_thread_identity)
-    local setId = setthreadidentity or setidentity or set_thread_identity or (syn and syn.set_thread_identity)
-    local hook = state.hookfn or hookfunction or replaceclosure
-    local box = environment.NoirShootFixBox
-    if type(box) == "table" then
-        box.on = true
-    elseif type(getId) == "function" and type(setId) == "function" and type(hook) == "function" then
-        box = {on = true, lowered = 0}
-        environment.NoirShootFixBox = box
-        local function lowerAround(fn, name)
-            if type(fn) ~= "function" then return false end
-            local old
-            local function wrapper(...)
-                local okId, current = pcall(getId)
-                if not box.on or not okId or type(current) ~= "number" or current <= 2 then return old(...) end
-                local okSet = pcall(setId, 2)
-                local okNow, now = pcall(getId)
-                local result = table.pack(xpcall(old, function(err) return debug.traceback(tostring(err), 2) end, ...))
-                pcall(setId, current)
-                box.lowered += 1
-                if not result[1] then
-                    error(tostring(result[2]) .. string.format("\n[Noir shoot fix %s: identity %s -> %s, set ok=%s]",
-                        name, tostring(current), tostring(okNow and now), tostring(okSet)), 0)
-                end
-                return table.unpack(result, 2, result.n)
+    local identityGet = getthreadidentity or getidentity or get_thread_identity or (syn and syn.get_thread_identity)
+    local identitySet = setthreadidentity or setidentity or set_thread_identity or (syn and syn.set_thread_identity)
+    local rawHookFn = state.hookfn or (hookfunction or replaceclosure)
+    local function lowerAround(fn, name)
+        if type(fn) ~= "function" then return false end
+        local old
+        local function wrapper(...)
+            local current = nil
+            if identityGet then
+                local okId, v = pcall(identityGet)
+                if okId and type(v) == "number" then current = v end
             end
-            local okHook, previous = pcall(hook, fn, wrapper)
-            if not okHook or type(previous) ~= "function" then return false end
-            old = previous
-            return true
+            if current == nil or current <= 2 then return old(...) end
+            pcall(identitySet, 2)
+            local result = table.pack(xpcall(old, function(err) return debug.traceback(tostring(err), 2) end, ...))
+            pcall(identitySet, current)
+            if not result[1] then
+                error(tostring(result[2]) .. " [Noir build5 " .. name .. " identity " .. tostring(current) .. "]", 0)
+            end
+            return table.unpack(result, 2, result.n)
         end
-        -- the game may still be loading when the script starts, so look for the Weapon module for up to a minute
+        if type(rawHookFn) ~= "function" then return false end
+        local okHook, previous = pcall(rawHookFn, fn, wrapper)
+        if not okHook or type(previous) ~= "function" then return false end
+        old = previous
+        return true
+    end
+    local function tryInstall()
+        local okPath, components = pcall(function() return ReplicatedStorage.Components end)
+        if not okPath or type(components) ~= "table" then return false end
+        local okClass, weaponClass = pcall(function() return require(components.Weapon) end)
+        if not okClass or type(weaponClass) ~= "table" then return false end
+        local okShoot = lowerAround(weaponClass.shoot, "shoot")
+        local okScope = lowerAround(weaponClass.scope, "scope")
+        warn("[Noir] build 5: class identity hook shoot=" .. tostring(okShoot) .. " scope=" .. tostring(okScope))
+        return okShoot or okScope
+    end
+    if not tryInstall() then
         task.spawn(function()
-            for _ = 1, 60 do
-                local components = ReplicatedStorage:FindFirstChild("Components")
-                local weaponModule = components and components:FindFirstChild("Weapon")
-                if weaponModule then
-                    local okClass, weaponClass = pcall(require, weaponModule)
-                    if okClass and type(weaponClass) == "table" then
-                        local okShoot = lowerAround(weaponClass.shoot, "shoot")
-                        local okScope = lowerAround(weaponClass.scope, "scope")
-                        local _, identity = pcall(getId)
-                        warn(string.format("[Noir] shoot fix: shoot=%s scope=%s identity=%s", tostring(okShoot), tostring(okScope), tostring(identity)))
-                        return
-                    end
-                end
+            for _ = 1, 30 do
                 task.wait(1)
+                if tryInstall() then return end
             end
-            warn("[Noir] shoot fix: Components.Weapon not found")
+            warn("[Noir] build 5: Components.Weapon identity hook not installed")
         end)
-    else
-        warn("[Noir] shoot fix unavailable: getId=" .. type(getId) .. " setId=" .. type(setId) .. " hook=" .. type(hook))
     end
 end
 local scopeGuard={RequireAim=false,Status="off"};state.scopeGuard=scopeGuard
