@@ -22,7 +22,6 @@ local kRoundGrace    = 4                -- seconds after a new round starts when
 local kMurdLostSec   = 3                -- murderer dead or gone this long = round over
 local kFleeRadius    = 22               -- murderer closer than this -> run away
 local kFleeHyst      = 8                -- keep fleeing until this much farther than kFleeRadius
-local kSafeRadius    = 30               -- never pick coins this close to murderer
 local kPathDanger    = 14               -- reject a route that passes this close to murderer
 local kReachDist     = 3.5
 local kCountDist     = 7                -- a vanished coin counts only if I was this close
@@ -284,18 +283,15 @@ local function getContainer()
 end
 
 -- mPos is a Vector3 (murderer position) or nil
-local function pickCoin(cont, myPos, mPos)
+-- ALWAYS the nearest coin: pure distance, tiny jitter so picks look human.
+-- Murderer safety is handled by flee (he close to me) and route rejection (kPathDanger),
+-- not by banning coins near him -- that made the bot skip the coin at its feet.
+local function pickCoin(cont, myPos)
 	local best, bestScore
 	local now = os.clock()
 	for _, c in ipairs(cont:GetChildren()) do
 		if c.Name == kCoinName and c:IsA("BasePart") and not done[c] and not (skip[c] and skip[c] > now) then
-			local score = (c.Position - myPos).Magnitude
-			if mPos then
-				local md = (c.Position - mPos).Magnitude
-				if md < kSafeRadius then continue end
-				score -= md * 0.35 -- prefer coins away from murderer
-			end
-			score += rng:NextNumber(0, 2) -- human-ish imperfection
+			local score = (c.Position - myPos).Magnitude + rng:NextNumber(0, 1)
 			if not bestScore or score < bestScore then
 				best, bestScore = c, score
 			end
@@ -775,7 +771,7 @@ task.spawn(function()
 			hum:MoveTo(r.Position) -- idle till round ends
 		else
 			fleeing = false
-			local coin = pickCoin(cont, r.Position, mr and mr.Position)
+			local coin = pickCoin(cont, r.Position)
 			if coin then
 				setStatus(string.format("farming %d/%d", collected, kBagSize))
 				task.wait(rng:NextNumber(0.05, 0.3))
