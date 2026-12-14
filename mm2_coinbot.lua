@@ -19,15 +19,15 @@ local kCoinName      = "Coin_Server"    -- FILL: Dex, name of the coin parts ins
 local kBagSize       = 40               -- FILL: coin cap per round (elite = more)
 local kEndTexts      = { "VICTORY!", "DEFEAT!", "VICTORY", "DEFEAT" } -- FILL: exact text of the end-of-round banner (Dex -> PlayerGui)
 local kRoundGrace    = 4                -- seconds after a new round starts when the end banner is ignored
-local kMurdLostSec   = 1.5              -- murderer dead or gone this long = round over
+local kMurdLostSec   = 3                -- murderer dead or gone this long = round over
 local kFleeRadius    = 22               -- murderer closer than this -> run away
 local kFleeHyst      = 8                -- keep fleeing until this much farther than kFleeRadius
 local kSafeRadius    = 30               -- never pick coins this close to murderer
 local kPathDanger    = 14               -- reject a route that passes this close to murderer
 local kReachDist     = 3.5
 local kCountDist     = 7                -- a vanished coin counts only if I was this close
-local kConfirmSec    = 0.8              -- how long to wait for the coin to vanish after touching it
-local kGhostLimit    = 3                -- this many touched-but-not-vanished coins in a row = bag full
+local kConfirmSec    = 1.5              -- how long to wait for the coin to vanish after touching it
+local kGhostLimit    = 5                -- this many touched-but-not-vanished coins in a row = bag full
 local kStuckSec      = 1.0
 local kAgentRadius   = 3.5              -- bigger = path stays further from walls (falls back to 2)
 local kWallProbe     = 7                -- how far to look for walls around a point
@@ -53,6 +53,7 @@ local enabled = false
 local collected = 0
 local done, strikes, skip = {}, {}, {}
 local ghosts = 0
+local lastGhostAt = 0
 local bagFull = false
 local roundOver = false
 local roundStart = os.clock()
@@ -251,14 +252,19 @@ local function bannerShown()
 end
 
 task.spawn(function()
+	local bannerHits = 0
 	while alive do
 		task.wait(0.6)
 		if enabled and not roundOver and os.clock() - roundStart > kRoundGrace then
 			local ok, banner = pcall(bannerShown)
 			if ok and banner then
-				roundOver = true
-			elseif lostSince and os.clock() - lostSince > kMurdLostSec then
-				roundOver = true
+				bannerHits += 1
+				if bannerHits >= 2 then roundOver = true end
+			else
+				bannerHits = 0
+				if lostSince and os.clock() - lostSince > kMurdLostSec then
+					roundOver = true
+				end
 			end
 			if roundOver and kDebug then print("[bot] round over") end
 		end
@@ -294,7 +300,7 @@ local function pickCoin(cont, myPos, mPos)
 				if md < kSafeRadius then continue end
 				score -= md * 0.35 -- prefer coins away from murderer
 			end
-			score += rng:NextNumber(0, 6) -- human-ish imperfection
+			score += rng:NextNumber(0, 2) -- human-ish imperfection
 			if not bestScore or score < bestScore then
 				best, bestScore = c, score
 			end
@@ -428,25 +434,50 @@ end
 local function touch(coin)
 	local t0 = os.clock()
 	local lastD = math.huge
+	pcall(function() coin.CanCollide = false end)
+	local lastPos, lastPosT = nil, os.clock()
 	while coin.Parent and os.clock() - t0 < kConfirmSec do
 		local _, h, r = me()
 		if not h then return "off" end
 		lastD = (r.Position - coin.Position).Magnitude
 		h:MoveTo(coin.Position)
+		if lastPos and (r.Position - lastPos).Magnitude < 0.2 and os.clock() - lastPosT > 0.4 then
+			h.Jump = true
+			lastPosT = os.clock()
+		end
+		if not lastPos or (r.Position - lastPos).Magnitude >= 0.2 then
+			lastPos, lastPosT = r.Position, os.clock()
+		end
 		task.wait(0.05)
 		if not enabled or not alive or roundOver then return "off" end
 	end
-	done[coin] = true
 	if not coin.Parent and lastD <= kCountDist then
 		collected += 1
 		ghosts = 0
+		done[coin] = true
 		return "got"
 	end
 	if coin.Parent then
-		ghosts += 1
-		if ghosts >= kGhostLimit then bagFull = true end
-		return "ghost"
+		if lastD <= kReachDist + 1.5 then
+			ghosts += 1
+			lastGhostAt = os.clock()
+			strikes[coin] = (strikes[coin] or 0) + 1
+			if strikes[coin] >= 3 then
+				done[coin] = true
+			else
+				skip[coin] = os.clock() + 3
+			end
+			if kDebug then print(string.format("[bot] ghost #%d at %.1f studs (strike %d)", ghosts, lastD, strikes[coin] or 0)) end
+			if ghosts >= kGhostLimit then
+				bagFull = true
+				if kDebug then print("[bot] bagFull after " .. ghosts .. " ghosts in a row") end
+			end
+			return "ghost"
+		end
+		skip[coin] = os.clock() + 2 -- never got close: not a ghost, retry later
+		return "gone"
 	end
+	done[coin] = true
 	return "got"
 end
 
@@ -467,7 +498,14 @@ local function walkTo(coin, iAmMurd)
 			pts[i], acts[i] = pos, wp.Action
 		end
 	else
-		pts[1], acts[1] = coin.Position, Enum.PathWaypointAction.Walk
+		local from = r.Position
+		local delta = coin.Position - from
+		local blocked = workspace:Raycast(from + Vector3.new(0, 2, 0), delta, rp)
+		if flat(delta).Magnitude < 35 and not blocked then
+			pts[1], acts[1] = coin.Position, Enum.PathWaypointAction.Walk
+		else
+			return "nopath"
+		end
 	end
 
 	-- reject routes that run past the murderer
@@ -743,13 +781,19 @@ task.spawn(function()
 		end
 
 		if roundOver then
-			setStatus("round over")
+			setStatus(string.format("over n=%d", collected))
 			trace = nil
 			if not stopped then
 				hum:MoveTo(r.Position)
 				stopped = true
 			end
 			continue
+		end
+
+		if bagFull and os.clock() - lastGhostAt > 12 then
+			bagFull = false
+			ghosts = 0
+			if kDebug then print("[bot] bagFull reset: no fresh ghosts for 12s") end
 		end
 
 		local iAmMurd = isMurd(lp)
@@ -776,7 +820,7 @@ task.spawn(function()
 			pcall(fleeStep, mr, cont)
 		elseif bagFull or collected >= kBagSize then
 			fleeing = false
-			setStatus("bag full")
+			setStatus(string.format("bag full n=%d g%d", collected, ghosts))
 			trace = nil
 			hum:MoveTo(r.Position) -- idle till round ends
 		else
@@ -793,6 +837,8 @@ task.spawn(function()
 					if strikes[coin] >= 2 then done[coin] = true end -- unreachable, skip
 				elseif res == "danger" then
 					skip[coin] = os.clock() + 4 -- retry later when murderer moved
+				elseif res == "nopath" then
+					skip[coin] = os.clock() + 3 -- no route and no line of sight: retry later
 				end
 				trace = nil
 			else
