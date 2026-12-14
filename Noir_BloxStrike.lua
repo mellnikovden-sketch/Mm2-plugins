@@ -1724,11 +1724,37 @@ do
         end
     end
 end
+-- weapon.shoot/scope run game code that calls require(); from an executor thread with a RobloxScript identity that throws
+-- "Cannot require a non-RobloxScript module from a RobloxScript". state.callGame runs the call at identity 2 and restores it.
+-- On failure the error carries a traceback and the identity switch result, so the console shows what threw.
+-- VERIFY: needs getthreadidentity/setthreadidentity (or aliases); without them it is a plain call and the note says so.
+do
+    local identityGet = getthreadidentity or getidentity or get_thread_identity or (syn and syn.get_thread_identity)
+    local identitySet = setthreadidentity or setidentity or set_thread_identity or (syn and syn.set_thread_identity)
+    local function withTrace(err) return debug.traceback(tostring(err), 2) end
+    function state.callGame(fn, ...)
+        local note, old = "identity functions missing", nil
+        if identityGet and identitySet then
+            local okId, value = pcall(identityGet)
+            if okId and type(value) == "number" then
+                old = value
+                local okSet = pcall(identitySet, 2)
+                local okNow, now = pcall(identityGet)
+                note = string.format("identity %s -> %s, set ok=%s", tostring(old), tostring(okNow and now), tostring(okSet))
+            end
+        end
+        local result = table.pack(xpcall(fn, withTrace, ...))
+        if old then pcall(identitySet, old) end
+        if not result[1] then result[2] = tostring(result[2]) .. "\n[" .. note .. "]" end
+        return table.unpack(result, 1, result.n)
+    end
+    warn("[Noir] build 4: hook anchor + callGame (identity " .. tostring(identityGet and select(2, pcall(identityGet))) .. ")")
+end
 local scopeGuard={RequireAim=false,Status="off"};state.scopeGuard=scopeGuard
 local function requestScope(weapon, now)
     if state.scopeLastWeapon==weapon and now-(state.scopeLastCall or -math.huge)<0.35 then return nil end
     state.scopeLastWeapon=weapon;state.scopeLastCall=now
-    local ok,result=pcall(weapon.scope,weapon,true)
+    local ok,result=state.callGame(weapon.scope,weapon,true)
     return ok and result~=false
 end
 local function clearScopeWait()
@@ -1799,7 +1825,7 @@ RunService.Heartbeat:Connect(function()
         or tonumber(type(properties) == "table" and properties.FireRate) or 0.12
     if state.rapid.enabled then delay = 1 / state.rapid.shotsPerSecond else delay = math.max(delay, autoCfg.minInterval) end
     nextAutoAttempt = now + math.clamp(delay, 1 / 19, 2)
-    local fired, err = pcall(weapon.shoot, weapon, "Primary")
+    local fired, err = state.callGame(weapon.shoot, weapon, "Primary")
     if not fired and now - lastAutoWarning > 3 then
         lastAutoWarning = now
         warn("[Auto Shoot] Ошибка выстрела: " .. tostring(err))
@@ -3145,7 +3171,7 @@ do
         local part = safeHitInstance(hit)
         if not part or not collection:HasTag(part,"PlantArea") or part:GetAttribute("Site")==nil then return end
         plantNext=now+0.7
-        pcall(weapon.shoot,weapon)
+        state.callGame(weapon.shoot, weapon)
     end
     local defuse = {phase="idle", session=0, lastStart=0, lastFinish=0}
     local function stopDefuse(send)
@@ -5940,7 +5966,7 @@ do
         local modes=props.FireModes;local primary=type(modes)=="table" and modes.Primary
         local fireRate=tonumber(type(primary)=="table" and primary.FireRate) or tonumber(props.FireRate) or 0.12
         lastShot=now+math.max(0,math.clamp(fireRate,1/19,2)-q.TriggerDelay)
-        local fired,err=pcall(weapon.shoot,weapon,"Primary")
+        local fired,err=state.callGame(weapon.shoot, weapon,"Primary")
         if not fired and now-lastWarn>5 then lastWarn=now;warn("[NOIR / Triggerbot] "..tostring(err)) end
     end
 
@@ -7335,7 +7361,7 @@ do
          
         task.delay(0.15,finish)
         local ok,err
-        if isKnife then ok,err=pcall(weapon.shoot,weapon,heavy) else ok,err=pcall(weapon.shoot,weapon) end
+        if isKnife then ok,err=state.callGame(weapon.shoot, weapon,heavy) else ok,err=state.callGame(weapon.shoot, weapon) end
         finish()
         if not ok and os.clock()-lastWarn>5 then lastWarn=os.clock();warn("[NOIR / Close range] "..tostring(err)) end
     end
