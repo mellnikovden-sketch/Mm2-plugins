@@ -26,8 +26,6 @@ local kSafeRadius    = 30               -- never pick coins this close to murder
 local kPathDanger    = 14               -- reject a route that passes this close to murderer
 local kReachDist     = 3.5
 local kCountDist     = 7                -- a vanished coin counts only if I was this close
-local kConfirmSec    = 1.5              -- how long to wait for the coin to vanish after touching it
-local kGhostLimit    = 5                -- this many touched-but-not-vanished coins in a row = bag full
 local kStuckSec      = 1.0
 local kAgentRadius   = 3.5              -- bigger = path stays further from walls (falls back to 2)
 local kWallProbe     = 7                -- how far to look for walls around a point
@@ -52,9 +50,6 @@ if env.__mm2bot_cleanup then pcall(env.__mm2bot_cleanup) end
 local enabled = false
 local collected = 0
 local done, strikes, skip = {}, {}, {}
-local ghosts = 0
-local lastGhostAt = 0
-local bagFull = false
 local roundOver = false
 local roundStart = os.clock()
 local sticky, lostSince = nil, nil
@@ -273,8 +268,8 @@ end)
 
 local function resetRound()
 	done, strikes, skip = {}, {}, {}
-	collected, ghosts = 0, 0
-	bagFull, roundOver = false, false
+	collected = 0
+	roundOver = false
 	roundStart = os.clock()
 	sticky, lostSince = nil, nil
 	murdCache.t = 0
@@ -431,57 +426,7 @@ end
 
 -- stand on the coin and wait for the server to remove it. Counts only a coin that really vanished.
 -- returns "got" | "ghost" | "off"
-local function touch(coin)
-	local t0 = os.clock()
-	local lastD = math.huge
-	pcall(function() coin.CanCollide = false end)
-	local lastPos, lastPosT = nil, os.clock()
-	while coin.Parent and os.clock() - t0 < kConfirmSec do
-		local _, h, r = me()
-		if not h then return "off" end
-		lastD = (r.Position - coin.Position).Magnitude
-		h:MoveTo(coin.Position)
-		if lastPos and (r.Position - lastPos).Magnitude < 0.2 and os.clock() - lastPosT > 0.4 then
-			h.Jump = true
-			lastPosT = os.clock()
-		end
-		if not lastPos or (r.Position - lastPos).Magnitude >= 0.2 then
-			lastPos, lastPosT = r.Position, os.clock()
-		end
-		task.wait(0.05)
-		if not enabled or not alive or roundOver then return "off" end
-	end
-	if not coin.Parent and lastD <= kCountDist then
-		collected += 1
-		ghosts = 0
-		done[coin] = true
-		return "got"
-	end
-	if coin.Parent then
-		if lastD <= kReachDist + 1.5 then
-			ghosts += 1
-			lastGhostAt = os.clock()
-			strikes[coin] = (strikes[coin] or 0) + 1
-			if strikes[coin] >= 3 then
-				done[coin] = true
-			else
-				skip[coin] = os.clock() + 3
-			end
-			if kDebug then print(string.format("[bot] ghost #%d at %.1f studs (strike %d)", ghosts, lastD, strikes[coin] or 0)) end
-			if ghosts >= kGhostLimit then
-				bagFull = true
-				if kDebug then print("[bot] bagFull after " .. ghosts .. " ghosts in a row") end
-			end
-			return "ghost"
-		end
-		skip[coin] = os.clock() + 2 -- never got close: not a ghost, retry later
-		return "gone"
-	end
-	done[coin] = true
-	return "got"
-end
-
--- returns: "got" | "gone" | "ghost" | "flee" | "stuck" | "danger" | "off"
+-- returns: "got" | "gone" | "flee" | "stuck" | "danger" | "nopath" | "off"
 local function walkTo(coin, iAmMurd)
 	local _, hum, r = me()
 	if not hum then return "off" end
@@ -540,7 +485,6 @@ local function walkTo(coin, iAmMurd)
 				-- vanished: mine only if I was right next to it
 				if lastDist <= kCountDist then
 					collected += 1
-					ghosts = 0
 					done[coin] = true
 					return "got"
 				end
@@ -549,7 +493,10 @@ local function walkTo(coin, iAmMurd)
 			lastDist = (r.Position - coin.Position).Magnitude
 
 			if lastDist < kReachDist then
-				return touch(coin)
+				-- v2 counting: proximity = picked up, count immediately
+				done[coin] = true
+				collected += 1
+				return "got"
 			end
 
 			if not iAmMurd then
@@ -569,9 +516,18 @@ local function walkTo(coin, iAmMurd)
 		end
 	end
 
-	-- last waypoint reached but the coin is still not touched (e.g. elevated): press into it
-	if coin.Parent then return touch(coin) end
-	return "gone"
+	-- last waypoint reached: count if standing on it, else strike out unreachable coins
+	if coin.Parent then
+		local _, _, r2 = me()
+		if r2 and (r2.Position - coin.Position).Magnitude < kReachDist + 1 then
+			done[coin] = true
+			collected += 1
+			return "got"
+		end
+		strikes[coin] = (strikes[coin] or 0) + 1
+		if strikes[coin] >= 2 then done[coin] = true end
+	end
+	return "got"
 end
 
 -- UI: small draggable pill (tap = toggle, drag = move)
@@ -790,12 +746,6 @@ task.spawn(function()
 			continue
 		end
 
-		if bagFull and os.clock() - lastGhostAt > 12 then
-			bagFull = false
-			ghosts = 0
-			if kDebug then print("[bot] bagFull reset: no fresh ghosts for 12s") end
-		end
-
 		local iAmMurd = isMurd(lp)
 		local mp, mr
 		if not iAmMurd then
@@ -818,9 +768,9 @@ task.spawn(function()
 			setStatus("dodging")
 			trace = nil
 			pcall(fleeStep, mr, cont)
-		elseif bagFull or collected >= kBagSize then
+		elseif collected >= kBagSize then
 			fleeing = false
-			setStatus(string.format("bag full n=%d g%d", collected, ghosts))
+			setStatus(string.format("bag full n=%d", collected))
 			trace = nil
 			hum:MoveTo(r.Position) -- idle till round ends
 		else
