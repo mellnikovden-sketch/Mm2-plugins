@@ -23,7 +23,7 @@ local kMurdLostSec   = 3                -- murderer dead or gone this long = rou
 local kFleeRadius    = 22               -- murderer closer than this -> run away
 local kFleeHyst      = 8                -- keep fleeing until this much farther than kFleeRadius
 local kPathDanger    = 14               -- reject a route that passes this close to murderer
-local kReachDist     = 3.5
+local kReachDist     = 5
 local kCountDist     = 7                -- a vanished coin counts only if I was this close
 local kStuckSec      = 1.0
 local kAgentRadius   = 3.5              -- bigger = path stays further from walls (falls back to 2)
@@ -31,6 +31,8 @@ local kWallProbe     = 7                -- how far to look for walls around a po
 local kMaxNudge      = 4                -- max sideways shift of a waypoint away from a wall
 local kDrawPath      = true
 local kMurdHighlight = true
+local kCoinHighlight = true             -- yellow highlight on every live coin
+local kFarmSpeed     = 17               -- walk speed while farming/fleeing (16 = normal)
 local kSnapEdge      = false            -- button snaps to nearest screen edge after dragging
 local kDebug         = true
 
@@ -371,6 +373,43 @@ local function fireTouch(coin)
 	end
 end
 
+local coinHLs = {}
+local function clearCoinHL()
+	for _, h in pairs(coinHLs) do
+		if h and h.Parent then pcall(function() h:Destroy() end) end
+	end
+	coinHLs = {}
+end
+
+local function refreshCoinHL(cont)
+	for _, c in ipairs(cont:GetChildren()) do
+		if c.Name == kCoinName and c:IsA("BasePart") then
+			local alive = coinAlive(c) and not done[c]
+			local h = coinHLs[c]
+			if alive and not h then
+				h = Instance.new("Highlight")
+				h.Name = "mm2bot_coinhl"
+				h.FillColor = Color3.fromRGB(255, 210, 60)
+				h.OutlineColor = Color3.fromRGB(255, 255, 255)
+				h.FillTransparency = 0.55
+				h.OutlineTransparency = 0.15
+				h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				h.Parent = c
+				coinHLs[c] = h
+			elseif not alive and h then
+				pcall(function() h:Destroy() end)
+				coinHLs[c] = nil
+			end
+		end
+	end
+	for c, h in pairs(coinHLs) do
+		if not c.Parent or not h.Parent then
+			coinHLs[c] = nil
+			if h and h.Parent then pcall(function() h:Destroy() end) end
+		end
+	end
+end
+
 -- mPos is a Vector3 (murderer position) or nil
 -- ALWAYS the nearest coin: pure distance, tiny jitter so picks look human.
 -- Murderer safety is handled by flee (he close to me) and route rejection (kPathDanger),
@@ -515,6 +554,7 @@ end
 local function walkTo(coin, iAmMurd)
 	local _, hum, r = me()
 	if not hum then return "off" end
+	local lastFire = 0
 
 	refreshFilter()
 	local wps = computePath(r.Position, coin.Position)
@@ -576,6 +616,11 @@ local function walkTo(coin, iAmMurd)
 				return "gone"
 			end
 			lastDist = (r.Position - coin.Position).Magnitude
+
+			if lastDist < 9 and os.clock() - lastFire > 0.15 then
+				lastFire = os.clock()
+				fireTouch(coin) -- hub aura style: force pickup while approaching
+			end
 
 			if lastDist < kReachDist then
 				-- v2 counting: proximity = picked up; hub-style forced touch guarantees it
@@ -728,8 +773,12 @@ function toggle()
 	else
 		setStatus("off")
 		if hl then hl:Destroy() hl = nil end
+		clearCoinHL()
 		local _, hum, r = me()
-		if hum then hum:MoveTo(r.Position) end -- stop walking
+		if hum then
+			hum:MoveTo(r.Position) -- stop walking
+			hum.WalkSpeed = 16
+		end
 	end
 	refreshUI()
 end
@@ -806,6 +855,7 @@ refreshUI()
 -- main loop
 task.spawn(function()
 	local lastCont, lastMurd
+	local lastHL = 0
 	local stopped, fleeing = false, false
 	while alive do
 		task.wait(0.1)
@@ -825,6 +875,7 @@ task.spawn(function()
 
 		if roundOver then
 			setStatus(string.format("over n=%d", collected))
+			hum.WalkSpeed = 16
 			trace = nil
 			if not stopped then
 				hum:MoveTo(r.Position)
@@ -854,14 +905,22 @@ task.spawn(function()
 			if kDebug and mp then print("[bot] murderer: " .. mp.Name) end
 		end
 
+		local nowHL = os.clock()
+		if kCoinHighlight and cont and nowHL - lastHL > 0.5 then
+			lastHL = nowHL
+			pcall(refreshCoinHL, cont)
+		end
+
 		local md = mr and (mr.Position - r.Position).Magnitude
 		if mr and (md < kFleeRadius or (fleeing and md < kFleeRadius + kFleeHyst)) then
 			fleeing = true
+			hum.WalkSpeed = kFarmSpeed
 			setStatus("dodging")
 			trace = nil
 			pcall(fleeStep, mr, cont)
 		elseif collected >= kBagSize or bagsFullGUI() then
 			fleeing = false
+			hum.WalkSpeed = 16
 			setStatus(string.format("bag full n=%d", collected))
 			trace = nil
 			hum:MoveTo(r.Position) -- idle till round ends
@@ -870,7 +929,8 @@ task.spawn(function()
 			local coin = pickCoin(cont, r.Position)
 			if coin then
 				setStatus(string.format("farming %d/%d", collected, kBagSize))
-				task.wait(rng:NextNumber(0.05, 0.3))
+				hum.WalkSpeed = kFarmSpeed
+				task.wait(rng:NextNumber(0, 0.1))
 				local ok, res = pcall(walkTo, coin, iAmMurd)
 				if not ok then
 					done[coin] = true
@@ -885,6 +945,7 @@ task.spawn(function()
 				trace = nil
 			else
 				setStatus("no coins")
+				hum.WalkSpeed = 16
 				trace = nil
 				hum:MoveTo(r.Position)
 			end
@@ -895,6 +956,7 @@ end)
 env.__mm2bot_cleanup = function()
 	alive = false
 	enabled = false
+	clearCoinHL()
 	for _, c in ipairs(conns) do c:Disconnect() end
 	if gui then gui:Destroy() end
 	if lineFolder then lineFolder:Destroy() end
