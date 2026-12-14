@@ -31,7 +31,7 @@ local kWallProbe     = 7                -- how far to look for walls around a po
 local kMaxNudge      = 4                -- max sideways shift of a waypoint away from a wall
 local kDrawPath      = true
 local kMurdHighlight = true
-local kCoinHighlight = true             -- green floating marker above every live coin
+local kCoinHighlight = true             -- green glow highlight on every live coin
 local kFarmSpeed     = 17               -- walk speed while farming/fleeing (16 = normal)
 local kSnapEdge      = false            -- button snaps to nearest screen edge after dragging
 local kDebug         = true
@@ -398,30 +398,24 @@ local function clearCoinHL()
 end
 
 local function refreshCoinHL(cont)
+	local hasVisual = false
 	for _, c in ipairs(cont:GetChildren()) do
-		if c.Name == kCoinName and c:IsA("BasePart") then
+		if c:IsA("BasePart") and c.Name ~= kCoinName and string.find(c.Name, "Coin") == 1 then
+			hasVisual = true
+			break
+		end
+	end
+	for _, c in ipairs(cont:GetChildren()) do
+		if c:IsA("BasePart") and string.find(c.Name, "Coin") == 1 and not (hasVisual and c.Name == kCoinName) then
 			local alive = coinAlive(c) and not done[c]
 			local h = coinHLs[c]
 			if alive and not h then
-				h = Instance.new("BillboardGui")
-				h.Name = "mm2bot_coinmark"
-				h.Size = UDim2.fromOffset(18, 18)
-				h.StudsOffsetWorldSpace = Vector3.new(0, 2.5, 0)
-				h.AlwaysOnTop = true
-				h.MaxDistance = 400
-				local f = Instance.new("Frame")
-				f.Size = UDim2.new(1, 0, 1, 0)
-				f.BackgroundColor3 = Color3.fromRGB(60, 255, 120)
-				f.BackgroundTransparency = 0.1
-				f.BorderSizePixel = 0
-				local uc = Instance.new("UICorner")
-				uc.CornerRadius = UDim.new(1, 0)
-				uc.Parent = f
-				local st = Instance.new("UIStroke")
-				st.Color = Color3.fromRGB(255, 255, 255)
-				st.Thickness = 2
-				st.Parent = f
-				f.Parent = h
+				h = Instance.new("Highlight")
+				h.Name = "mm2bot_coinhl"
+				h.FillColor = Color3.fromRGB(60, 255, 120)
+				h.OutlineColor = Color3.fromRGB(255, 255, 255)
+				h.FillTransparency = 0.25
+				h.OutlineTransparency = 0
 				h.Parent = c
 				coinHLs[c] = h
 			elseif not alive and h then
@@ -588,6 +582,13 @@ local function walkTo(coin, iAmMurd)
 
 	refreshFilter()
 	local function buildPts(from)
+		local delta0 = coin.Position - from
+		if flat(delta0).Magnitude < 40 then
+			local blocked0 = workspace:Raycast(from + Vector3.new(0, 2, 0), delta0, rp)
+			if not blocked0 then
+				return { coin.Position }, { Enum.PathWaypointAction.Walk }
+			end
+		end
 		local wps = computePath(from, coin.Position)
 		local p, a = {}, {}
 		if wps then
@@ -599,13 +600,7 @@ local function walkTo(coin, iAmMurd)
 				p[i], a[i] = pos, wp.Action
 			end
 		else
-			local delta = coin.Position - from
-			local blocked = workspace:Raycast(from + Vector3.new(0, 2, 0), delta, rp)
-			if flat(delta).Magnitude < 35 and not blocked then
-				p[1], a[1] = coin.Position, Enum.PathWaypointAction.Walk
-			else
-				return nil
-			end
+			return nil
 		end
 		return p, a
 	end
@@ -669,11 +664,11 @@ local function walkTo(coin, iAmMurd)
 					if retries > 3 then return "stuck"
 					end
 					hum.Jump = true
-					task.wait(0.15)
+					task.wait(0.1)
 					local side = Vector3.new(-(pos.Z - r.Position.Z), 0, pos.X - r.Position.X)
 					if side.Magnitude > 0.1 then
 						hum:MoveTo(r.Position + side.Unit * 3)
-						task.wait(0.35)
+						task.wait(0.25)
 					end
 					local np, na = buildPts(r.Position)
 					if np and #np > 0 then
@@ -972,6 +967,16 @@ task.spawn(function()
 		else
 			fleeing = false
 			local coin = pickCoin(cont, r.Position)
+			if not coin then
+				-- alive coins exist but all on cooldown: wipe cooldowns and keep moving
+				for _, c in ipairs(cont:GetChildren()) do
+					if c.Name == kCoinName and c:IsA("BasePart") and coinAlive(c) and not done[c] then
+						skip = {}
+						coin = pickCoin(cont, r.Position)
+						break
+					end
+				end
+			end
 			if coin then
 				setStatus(string.format("farming %d/%d", collected, kBagSize))
 				hum.WalkSpeed = kFarmSpeed
@@ -981,10 +986,10 @@ task.spawn(function()
 					done[coin] = true
 				elseif res == "stuck" then
 					strikes[coin] = (strikes[coin] or 0) + 1
-					skip[coin] = os.clock() + 4
+					skip[coin] = os.clock() + 2
 					if strikes[coin] >= 2 then done[coin] = true end -- unreachable, skip
 				elseif res == "nopath" then
-					skip[coin] = os.clock() + 3
+					skip[coin] = os.clock() + 2
 					strikes[coin] = (strikes[coin] or 0) + 1
 					if strikes[coin] >= 2 then done[coin] = true end -- truly unreachable this round
 				end
