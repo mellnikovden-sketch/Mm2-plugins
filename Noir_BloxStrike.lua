@@ -1706,36 +1706,29 @@ task.spawn(function()
 end)
 
  
--- weapon.shoot/scope run game code that may call require(); from an executor thread with a RobloxScript identity that throws
--- "Cannot require a non-RobloxScript module from a RobloxScript". state.callGame runs the call at identity 2 and restores it.
--- On failure the error carries a traceback and the identity switch result, so the console shows which module and line threw.
--- VERIFY: needs getthreadidentity/setthreadidentity (or aliases); without them it is a plain call and the note says so.
+-- Hook anchoring. Some executors keep only a raw pointer to the replacement closure passed to hookfunction. When nothing else
+-- references that closure the GC frees it, and the hooked game function later runs whatever closure reuses that memory
+-- (symptom: game calls landing in UI functions like render/settleTo with the game's arguments). state.hookfn keeps every
+-- replacement referenced for the whole session; all hook sites below use it instead of hookfunction/replaceclosure directly.
 do
-    local identityGet = getthreadidentity or getidentity or get_thread_identity or (syn and syn.get_thread_identity)
-    local identitySet = setthreadidentity or setidentity or set_thread_identity or (syn and syn.set_thread_identity)
-    local function withTrace(err) return debug.traceback(tostring(err), 2) end
-    function state.callGame(fn, ...)
-        local note, old = "identity functions missing", nil
-        if identityGet and identitySet then
-            local okId, value = pcall(identityGet)
-            if okId and type(value) == "number" then
-                old = value
-                local okSet = pcall(identitySet, 2)
-                local okNow, now = pcall(identityGet)
-                note = string.format("identity %s -> %s, set ok=%s", tostring(old), tostring(okNow and now), tostring(okSet))
-            end
+    local rawHook = hookfunction or replaceclosure
+    if type(rawHook) == "function" then
+        local keep = environment.NoirHookKeep
+        if type(keep) ~= "table" then
+            keep = {}
+            environment.NoirHookKeep = keep
         end
-        local result = table.pack(xpcall(fn, withTrace, ...))
-        if old then pcall(identitySet, old) end
-        if not result[1] then result[2] = tostring(result[2]) .. "\n[" .. note .. "]" end
-        return table.unpack(result, 1, result.n)
+        state.hookfn = function(target, replacement)
+            keep[#keep + 1] = replacement
+            return rawHook(target, replacement)
+        end
     end
 end
 local scopeGuard={RequireAim=false,Status="off"};state.scopeGuard=scopeGuard
 local function requestScope(weapon, now)
     if state.scopeLastWeapon==weapon and now-(state.scopeLastCall or -math.huge)<0.35 then return nil end
     state.scopeLastWeapon=weapon;state.scopeLastCall=now
-    local ok,result=state.callGame(weapon.scope,weapon,true)
+    local ok,result=pcall(weapon.scope,weapon,true)
     return ok and result~=false
 end
 local function clearScopeWait()
@@ -1806,7 +1799,7 @@ RunService.Heartbeat:Connect(function()
         or tonumber(type(properties) == "table" and properties.FireRate) or 0.12
     if state.rapid.enabled then delay = 1 / state.rapid.shotsPerSecond else delay = math.max(delay, autoCfg.minInterval) end
     nextAutoAttempt = now + math.clamp(delay, 1 / 19, 2)
-    local fired, err = state.callGame(weapon.shoot, weapon, "Primary")
+    local fired, err = pcall(weapon.shoot, weapon, "Primary")
     if not fired and now - lastAutoWarning > 3 then
         lastAutoWarning = now
         warn("[Auto Shoot] Ошибка выстрела: " .. tostring(err))
@@ -2633,7 +2626,7 @@ do
             movement.hookClass=class;movement.hookOriginal=original;movement.hookWrapper=replacement
             movement.hookActive=true;movement.hookKind="field";movement.hookReason=nil;return true
         end
-        local hookFn=hookfunction or replaceclosure
+        local hookFn=state.hookfn
         if type(hookFn)~="function" or type(clonefunction)~="function" then
             movement.hookReason="field readonly; safe hookfunction/clonefunction unavailable";return false
         end
@@ -3152,7 +3145,7 @@ do
         local part = safeHitInstance(hit)
         if not part or not collection:HasTag(part,"PlantArea") or part:GetAttribute("Site")==nil then return end
         plantNext=now+0.7
-        state.callGame(weapon.shoot, weapon)
+        pcall(weapon.shoot,weapon)
     end
     local defuse = {phase="idle", session=0, lastStart=0, lastFinish=0}
     local function stopDefuse(send)
@@ -3287,7 +3280,7 @@ local function installEffect(module, method, flag, blockedReturn)
     local fn = module and module[method]
     if type(fn) ~= "function" then return false end
      
-    local hookFn = hookfunction or replaceclosure
+    local hookFn = state.hookfn
     if type(hookFn) == "function" then
         local previous
         local ok, result = pcall(function()
@@ -3374,7 +3367,7 @@ local function installReload(class)
      
     local changed = pcall(function() class.reload = wrapped end)
     if changed and class.reload == wrapped then return true end
-    local hookReload = hookfunction or replaceclosure
+    local hookReload = state.hookfn
     if type(hookReload) ~= "function" then return false end
     local old
     local ok, result = pcall(function()
@@ -3555,7 +3548,7 @@ end
 
 
 state.gunMods={NoSpread=false,NoRecoil=false,SpreadReady=false,RecoilReady=false}
-local hook = hookfunction or replaceclosure
+local hook = state.hookfn
 if type(hook) ~= "function" or type(getgc) ~= "function" then
     state.message = "Нет hookfunction/getgc"
     refreshButton()
@@ -5947,7 +5940,7 @@ do
         local modes=props.FireModes;local primary=type(modes)=="table" and modes.Primary
         local fireRate=tonumber(type(primary)=="table" and primary.FireRate) or tonumber(props.FireRate) or 0.12
         lastShot=now+math.max(0,math.clamp(fireRate,1/19,2)-q.TriggerDelay)
-        local fired,err=state.callGame(weapon.shoot, weapon,"Primary")
+        local fired,err=pcall(weapon.shoot,weapon,"Primary")
         if not fired and now-lastWarn>5 then lastWarn=now;warn("[NOIR / Triggerbot] "..tostring(err)) end
     end
 
@@ -7342,7 +7335,7 @@ do
          
         task.delay(0.15,finish)
         local ok,err
-        if isKnife then ok,err=state.callGame(weapon.shoot, weapon,heavy) else ok,err=state.callGame(weapon.shoot, weapon) end
+        if isKnife then ok,err=pcall(weapon.shoot,weapon,heavy) else ok,err=pcall(weapon.shoot,weapon) end
         finish()
         if not ok and os.clock()-lastWarn>5 then lastWarn=os.clock();warn("[NOIR / Close range] "..tostring(err)) end
     end
@@ -7863,7 +7856,7 @@ do
             hooks[#hooks+1]={tab=tab,name=name,wrapper=wrapper,original=original,mode="field"};return true
         end
         if q.GuardFatal then return false end
-        local hook=hookfunction or replaceclosure
+        local hook=state.hookfn
         if type(hook)~="function" or type(clonefunction)~="function" then return false end
         local ok,backup=pcall(clonefunction,original)
         if not ok or type(backup)~="function" or backup==original then return false end
@@ -8763,7 +8756,7 @@ do
      
      
     local function installRuntimeDetour(target)
-        local hookFn=hookfunction or replaceclosure
+        local hookFn=state.hookfn
         if type(hookFn)~="function" then return false,"hookfunction unavailable" end
         if type(clonefunction)~="function" then return false,"clonefunction unavailable; safe detour disabled" end
         local clonedOk,backup=pcall(clonefunction,target)
