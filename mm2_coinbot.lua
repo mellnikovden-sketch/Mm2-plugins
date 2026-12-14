@@ -220,6 +220,34 @@ local function getMurd()
 	return p, r
 end
 
+local roundMod
+local function getRoundData()
+	if not roundMod then
+		local ok, m = pcall(function()
+			return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("CurrentRoundClient"))
+		end)
+		if ok and type(m) == "table" then roundMod = m end
+	end
+	return roundMod and roundMod.PlayerData
+end
+
+-- returns murderer player, his root, and whether I am the murderer (nil-safe)
+local function murdFromRound()
+	local d = getRoundData()
+	if type(d) ~= "table" then return nil, nil, nil end
+	local mine = d[lp.Name]
+	local iAm = type(mine) == "table" and mine.Role == "Murderer" or nil
+	for name, info in pairs(d) do
+		if type(info) == "table" and info.Role == "Murderer" and not info.Dead and name ~= lp.Name then
+			local pl = Players:FindFirstChild(name)
+			local char = pl and pl.Character
+			local h = char and char:FindFirstChild("HumanoidRootPart")
+			if h then return pl, h, iAm end
+		end
+	end
+	return nil, nil, iAm
+end
+
 -- round over detection: end banner visible, or the murderer died / left
 local function isShown(o)
 	local cur = o
@@ -265,6 +293,24 @@ task.spawn(function()
 	end
 end)
 
+local function bagsFullGUI()
+	local pg = lp:FindFirstChild("PlayerGui")
+	local main = pg and pg:FindFirstChild("MainGUI")
+	local gg = main and main:FindFirstChild("Game")
+	local bags = gg and gg:FindFirstChild("CoinBags")
+	local container = bags and bags:FindFirstChild("Container")
+	if not container then return false end
+	local any = false
+	for _, v in ipairs(container:GetChildren()) do
+		if v:IsA("Frame") and v.Visible then
+			any = true
+			local full = v:FindFirstChild("Full")
+			if not (full and full.Visible) then return false end
+		end
+	end
+	return any
+end
+
 local function resetRound()
 	done, strikes, skip = {}, {}, {}
 	collected = 0
@@ -275,10 +321,53 @@ local function resetRound()
 	murdCache.p, murdCache.r = nil, nil
 end
 
+task.spawn(function()
+	local ok, remote = pcall(function()
+		return ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Gameplay"):WaitForChild("CoinsStarted", 15)
+	end)
+	if ok and remote then
+		remote.OnClientEvent:Connect(function()
+			resetRound()
+			if kDebug then print("[bot] CoinsStarted: progress reset") end
+		end)
+	end
+end)
+
 local function getContainer()
 	for _, m in ipairs(workspace:GetChildren()) do
 		local c = m:FindFirstChild(kContainerName)
 		if c then return c end
+	end
+end
+
+-- the game marks picked coins with attributes; the instance can stay in the container
+local function coinAlive(c)
+	return c.Parent ~= nil and not c:GetAttribute("Collected") and not c:GetAttribute("Delete")
+end
+
+-- force the pickup the way the hub autofarm does: fire touch on TouchTransmitter parts
+local function fireTouch(coin)
+	if type(firetouchinterest) ~= "function" then return end
+	local _, _, r = me()
+	if not r then return end
+	local list, seen = {}, {}
+	local function add(p)
+		if p and not seen[p] and p:IsA("BasePart") and p:FindFirstChildOfClass("TouchTransmitter") then
+			seen[p] = true
+			list[#list + 1] = p
+		end
+	end
+	add(coin)
+	for _, v in ipairs(coin:GetChildren()) do add(v) end
+	local par = coin.Parent
+	if par then
+		if par:IsA("BasePart") then add(par) end
+		for _, v in ipairs(par:GetChildren()) do add(v) end
+	end
+	if #list == 0 then list[1] = coin end
+	for _, p in ipairs(list) do
+		pcall(firetouchinterest, r, p, 0)
+		pcall(firetouchinterest, r, p, 1)
 	end
 end
 
@@ -290,7 +379,7 @@ local function pickCoin(cont, myPos)
 	local best, bestScore
 	local now = os.clock()
 	for _, c in ipairs(cont:GetChildren()) do
-		if c.Name == kCoinName and c:IsA("BasePart") and not done[c] and not (skip[c] and skip[c] > now) then
+		if c.Name == kCoinName and c:IsA("BasePart") and not done[c] and not (skip[c] and skip[c] > now) and coinAlive(c) then
 			local score = (c.Position - myPos).Magnitude + rng:NextNumber(0, 1)
 			if not bestScore or score < bestScore then
 				best, bestScore = c, score
@@ -477,8 +566,8 @@ local function walkTo(coin, iAmMurd)
 			if not h2 then return "off" end
 			r = r2
 
-			if not coin.Parent then
-				-- vanished: mine only if I was right next to it
+			if not coin.Parent or coin:GetAttribute("Collected") or coin:GetAttribute("Delete") then
+				-- vanished / marked collected: mine only if I was right next to it
 				if lastDist <= kCountDist then
 					collected += 1
 					done[coin] = true
@@ -489,7 +578,8 @@ local function walkTo(coin, iAmMurd)
 			lastDist = (r.Position - coin.Position).Magnitude
 
 			if lastDist < kReachDist then
-				-- v2 counting: proximity = picked up, count immediately
+				-- v2 counting: proximity = picked up; hub-style forced touch guarantees it
+				fireTouch(coin)
 				done[coin] = true
 				collected += 1
 				return "got"
@@ -513,9 +603,10 @@ local function walkTo(coin, iAmMurd)
 	end
 
 	-- last waypoint reached: count if standing on it, else strike out unreachable coins
-	if coin.Parent then
+	if coin.Parent and not coin:GetAttribute("Collected") then
 		local _, _, r2 = me()
 		if r2 and (r2.Position - coin.Position).Magnitude < kReachDist + 1 then
+			fireTouch(coin)
 			done[coin] = true
 			collected += 1
 			return "got"
@@ -742,10 +833,15 @@ task.spawn(function()
 			continue
 		end
 
-		local iAmMurd = isMurd(lp)
+		local rmp, rmr, rIAm = murdFromRound()
+		local iAmMurd = (rIAm == true) or isMurd(lp)
 		local mp, mr
 		if not iAmMurd then
-			mp, mr = getMurd()
+			if rmp then
+				mp, mr = rmp, rmr
+			else
+				mp, mr = getMurd()
+			end
 		end
 		if mp then
 			markMurderer(mp)
@@ -764,7 +860,7 @@ task.spawn(function()
 			setStatus("dodging")
 			trace = nil
 			pcall(fleeStep, mr, cont)
-		elseif collected >= kBagSize then
+		elseif collected >= kBagSize or bagsFullGUI() then
 			fleeing = false
 			setStatus(string.format("bag full n=%d", collected))
 			trace = nil
