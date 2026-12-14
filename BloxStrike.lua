@@ -1,3 +1,4 @@
+warn("[Noir] build 6 loaded")
  
  
  
@@ -1706,106 +1707,11 @@ task.spawn(function()
 end)
 
  
--- Hook anchoring. Some executors keep only a raw pointer to the replacement closure passed to hookfunction. When nothing else
--- references that closure the GC frees it, and the hooked game function later runs whatever closure reuses that memory
--- (symptom: game calls landing in UI functions like render/settleTo with the game's arguments). state.hookfn keeps every
--- replacement referenced for the whole session; all hook sites below use it instead of hookfunction/replaceclosure directly.
-do
-    local rawHook = hookfunction or replaceclosure
-    if type(rawHook) == "function" then
-        local keep = environment.NoirHookKeep
-        if type(keep) ~= "table" then
-            keep = {}
-            environment.NoirHookKeep = keep
-        end
-        state.hookfn = function(target, replacement)
-            keep[#keep + 1] = replacement
-            return rawHook(target, replacement)
-        end
-    end
-end
--- weapon.shoot/scope run game code that calls require(); from an executor thread with a RobloxScript identity that throws
--- "Cannot require a non-RobloxScript module from a RobloxScript". state.callGame runs the call at identity 2 and restores it.
--- On failure the error carries a traceback and the identity switch result, so the console shows what threw.
--- VERIFY: needs getthreadidentity/setthreadidentity (or aliases); without them it is a plain call and the note says so.
-do
-    local identityGet = getthreadidentity or getidentity or get_thread_identity or (syn and syn.get_thread_identity)
-    local identitySet = setthreadidentity or setidentity or set_thread_identity or (syn and syn.set_thread_identity)
-    local function withTrace(err) return debug.traceback(tostring(err), 2) end
-    function state.callGame(fn, ...)
-        local note, old = "identity functions missing", nil
-        if identityGet and identitySet then
-            local okId, value = pcall(identityGet)
-            if okId and type(value) == "number" then
-                old = value
-                local okSet = pcall(identitySet, 2)
-                local okNow, now = pcall(identityGet)
-                note = string.format("identity %s -> %s, set ok=%s", tostring(old), tostring(okNow and now), tostring(okSet))
-            end
-        end
-        local result = table.pack(xpcall(fn, withTrace, ...))
-        if old then pcall(identitySet, old) end
-        if not result[1] then result[2] = tostring(result[2]) .. "\n[" .. note .. "]" end
-        return table.unpack(result, 1, result.n)
-    end
-    warn("[Noir] build 4: hook anchor + callGame (identity " .. tostring(identityGet and select(2, pcall(identityGet))) .. ")")
-end
--- Build 5: class-level identity hook (port of NoirShootFix). Lowers the thread identity inside
--- Weapon.shoot / Weapon.scope themselves, so EVERY caller (auto shoot, scope requests, game
--- internals, other hooks' originals) runs the require()-heavy game code at identity 2.
-do
-    local identityGet = getthreadidentity or getidentity or get_thread_identity or (syn and syn.get_thread_identity)
-    local identitySet = setthreadidentity or setidentity or set_thread_identity or (syn and syn.set_thread_identity)
-    local rawHookFn = state.hookfn or (hookfunction or replaceclosure)
-    local function lowerAround(fn, name)
-        if type(fn) ~= "function" then return false end
-        local old
-        local function wrapper(...)
-            local current = nil
-            if identityGet then
-                local okId, v = pcall(identityGet)
-                if okId and type(v) == "number" then current = v end
-            end
-            if current == nil or current <= 2 then return old(...) end
-            pcall(identitySet, 2)
-            local result = table.pack(xpcall(old, function(err) return debug.traceback(tostring(err), 2) end, ...))
-            pcall(identitySet, current)
-            if not result[1] then
-                error(tostring(result[2]) .. " [Noir build5 " .. name .. " identity " .. tostring(current) .. "]", 0)
-            end
-            return table.unpack(result, 2, result.n)
-        end
-        if type(rawHookFn) ~= "function" then return false end
-        local okHook, previous = pcall(rawHookFn, fn, wrapper)
-        if not okHook or type(previous) ~= "function" then return false end
-        old = previous
-        return true
-    end
-    local function tryInstall()
-        local okPath, components = pcall(function() return ReplicatedStorage.Components end)
-        if not okPath or type(components) ~= "table" then return false end
-        local okClass, weaponClass = pcall(function() return require(components.Weapon) end)
-        if not okClass or type(weaponClass) ~= "table" then return false end
-        local okShoot = lowerAround(weaponClass.shoot, "shoot")
-        local okScope = lowerAround(weaponClass.scope, "scope")
-        warn("[Noir] build 5: class identity hook shoot=" .. tostring(okShoot) .. " scope=" .. tostring(okScope))
-        return okShoot or okScope
-    end
-    if not tryInstall() then
-        task.spawn(function()
-            for _ = 1, 30 do
-                task.wait(1)
-                if tryInstall() then return end
-            end
-            warn("[Noir] build 5: Components.Weapon identity hook not installed")
-        end)
-    end
-end
 local scopeGuard={RequireAim=false,Status="off"};state.scopeGuard=scopeGuard
 local function requestScope(weapon, now)
     if state.scopeLastWeapon==weapon and now-(state.scopeLastCall or -math.huge)<0.35 then return nil end
     state.scopeLastWeapon=weapon;state.scopeLastCall=now
-    local ok,result=state.callGame(weapon.scope,weapon,true)
+    local ok,result=pcall(weapon.scope,weapon,true)
     return ok and result~=false
 end
 local function clearScopeWait()
@@ -1876,7 +1782,7 @@ RunService.Heartbeat:Connect(function()
         or tonumber(type(properties) == "table" and properties.FireRate) or 0.12
     if state.rapid.enabled then delay = 1 / state.rapid.shotsPerSecond else delay = math.max(delay, autoCfg.minInterval) end
     nextAutoAttempt = now + math.clamp(delay, 1 / 19, 2)
-    local fired, err = state.callGame(weapon.shoot, weapon, "Primary")
+    local fired, err = pcall(weapon.shoot, weapon, "Primary")
     if not fired and now - lastAutoWarning > 3 then
         lastAutoWarning = now
         warn("[Auto Shoot] Ошибка выстрела: " .. tostring(err))
@@ -2703,7 +2609,7 @@ do
             movement.hookClass=class;movement.hookOriginal=original;movement.hookWrapper=replacement
             movement.hookActive=true;movement.hookKind="field";movement.hookReason=nil;return true
         end
-        local hookFn=state.hookfn
+        local hookFn=hookfunction or replaceclosure
         if type(hookFn)~="function" or type(clonefunction)~="function" then
             movement.hookReason="field readonly; safe hookfunction/clonefunction unavailable";return false
         end
@@ -3222,7 +3128,7 @@ do
         local part = safeHitInstance(hit)
         if not part or not collection:HasTag(part,"PlantArea") or part:GetAttribute("Site")==nil then return end
         plantNext=now+0.7
-        state.callGame(weapon.shoot, weapon)
+        pcall(weapon.shoot,weapon)
     end
     local defuse = {phase="idle", session=0, lastStart=0, lastFinish=0}
     local function stopDefuse(send)
@@ -3357,7 +3263,7 @@ local function installEffect(module, method, flag, blockedReturn)
     local fn = module and module[method]
     if type(fn) ~= "function" then return false end
      
-    local hookFn = state.hookfn
+    local hookFn = hookfunction or replaceclosure
     if type(hookFn) == "function" then
         local previous
         local ok, result = pcall(function()
@@ -3444,7 +3350,7 @@ local function installReload(class)
      
     local changed = pcall(function() class.reload = wrapped end)
     if changed and class.reload == wrapped then return true end
-    local hookReload = state.hookfn
+    local hookReload = hookfunction or replaceclosure
     if type(hookReload) ~= "function" then return false end
     local old
     local ok, result = pcall(function()
@@ -3625,7 +3531,7 @@ end
 
 
 state.gunMods={NoSpread=false,NoRecoil=false,SpreadReady=false,RecoilReady=false}
-local hook = state.hookfn
+local hook = hookfunction or replaceclosure
 if type(hook) ~= "function" or type(getgc) ~= "function" then
     state.message = "Нет hookfunction/getgc"
     refreshButton()
@@ -3869,6 +3775,60 @@ local function saLog(...)
     state.saLogAt=now
     warn("[SA]",...)
 end
+-- Shoot identity fix: the standalone NoirShootFix that made Auto Shoot work, built in. Like the standalone it is installed a few
+-- seconds AFTER the silent aim hooks are ready, with the raw hookfunction. weapon.shoot/scope are wrapped at class level: executor
+-- threads (identity 8) run them at identity 2, game threads (already 2) pass straight through. A failing call gets a traceback and
+-- the identity switch result appended. VERIFY: needs getthreadidentity/setthreadidentity (or aliases).
+function state.installShootFix()
+    local getId = getthreadidentity or getidentity or get_thread_identity or (syn and syn.get_thread_identity)
+    local setId = setthreadidentity or setidentity or set_thread_identity or (syn and syn.set_thread_identity)
+    local rawHook = hookfunction or replaceclosure
+    local box = environment.NoirShootFixBox
+    if type(box) == "table" then
+        box.on = true
+        return
+    end
+    if type(getId) ~= "function" or type(setId) ~= "function" or type(rawHook) ~= "function" then
+        warn("[Noir] shoot fix unavailable: getId=" .. type(getId) .. " setId=" .. type(setId) .. " hook=" .. type(rawHook))
+        return
+    end
+    local components = ReplicatedStorage:FindFirstChild("Components")
+    local weaponModule = components and components:FindFirstChild("Weapon")
+    local okClass, weaponClass = pcall(function() return require(weaponModule) end)
+    if not okClass or type(weaponClass) ~= "table" then
+        warn("[Noir] shoot fix: Components.Weapon not found")
+        return
+    end
+    box = {on = true, lowered = 0}
+    environment.NoirShootFixBox = box
+    local function lowerAround(fn, name)
+        if type(fn) ~= "function" then return false end
+        local old
+        local function wrapper(...)
+            local okId, current = pcall(getId)
+            if not box.on or not okId or type(current) ~= "number" or current <= 2 then return old(...) end
+            local okSet = pcall(setId, 2)
+            local okNow, now = pcall(getId)
+            local result = table.pack(xpcall(old, function(err) return debug.traceback(tostring(err), 2) end, ...))
+            pcall(setId, current)
+            box.lowered += 1
+            if not result[1] then
+                error(tostring(result[2]) .. string.format("\n[Noir shoot fix %s: identity %s -> %s, set ok=%s]",
+                    name, tostring(current), tostring(okNow and now), tostring(okSet)), 0)
+            end
+            return table.unpack(result, 2, result.n)
+        end
+        local okHook, previous = pcall(rawHook, fn, wrapper)
+        if not okHook or type(previous) ~= "function" then return false end
+        old = previous
+        return true
+    end
+    local okShoot = lowerAround(weaponClass.shoot, "shoot")
+    local okScope = lowerAround(weaponClass.scope, "scope")
+    local _, identity = pcall(getId)
+    warn(string.format("[Noir] shoot fix: shoot=%s scope=%s identity=%s", tostring(okShoot), tostring(okScope), tostring(identity)))
+end
+
 local function install(bullet, sendFunction)
     local previousSend
     local ok, result
@@ -4033,6 +3993,7 @@ task.spawn(function()
             warn("[SA] install="..tostring(installed).." send="..tostring(lastSend~=nil).." remote="..tostring(lastRemote~=nil))
             refreshButton()
             if not installed then warn("[Silent Aim] " .. tostring(why)) end
+            if installed then task.delay(3, function() pcall(state.installShootFix) end) end
             if installed and not lastSend then warn("[Silent Aim] Send не найден, камера восстанавливается через FireServer(ShootWeapon)") end
             return
         end
@@ -6017,7 +5978,7 @@ do
         local modes=props.FireModes;local primary=type(modes)=="table" and modes.Primary
         local fireRate=tonumber(type(primary)=="table" and primary.FireRate) or tonumber(props.FireRate) or 0.12
         lastShot=now+math.max(0,math.clamp(fireRate,1/19,2)-q.TriggerDelay)
-        local fired,err=state.callGame(weapon.shoot, weapon,"Primary")
+        local fired,err=pcall(weapon.shoot,weapon,"Primary")
         if not fired and now-lastWarn>5 then lastWarn=now;warn("[NOIR / Triggerbot] "..tostring(err)) end
     end
 
@@ -7412,7 +7373,7 @@ do
          
         task.delay(0.15,finish)
         local ok,err
-        if isKnife then ok,err=state.callGame(weapon.shoot, weapon,heavy) else ok,err=state.callGame(weapon.shoot, weapon) end
+        if isKnife then ok,err=pcall(weapon.shoot,weapon,heavy) else ok,err=pcall(weapon.shoot,weapon) end
         finish()
         if not ok and os.clock()-lastWarn>5 then lastWarn=os.clock();warn("[NOIR / Close range] "..tostring(err)) end
     end
@@ -7933,7 +7894,7 @@ do
             hooks[#hooks+1]={tab=tab,name=name,wrapper=wrapper,original=original,mode="field"};return true
         end
         if q.GuardFatal then return false end
-        local hook=state.hookfn
+        local hook=hookfunction or replaceclosure
         if type(hook)~="function" or type(clonefunction)~="function" then return false end
         local ok,backup=pcall(clonefunction,original)
         if not ok or type(backup)~="function" or backup==original then return false end
@@ -8833,7 +8794,7 @@ do
      
      
     local function installRuntimeDetour(target)
-        local hookFn=state.hookfn
+        local hookFn=hookfunction or replaceclosure
         if type(hookFn)~="function" then return false,"hookfunction unavailable" end
         if type(clonefunction)~="function" then return false,"clonefunction unavailable; safe detour disabled" end
         local clonedOk,backup=pcall(clonefunction,target)
