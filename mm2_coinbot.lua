@@ -234,20 +234,27 @@ local function getRoundData()
 end
 
 -- returns murderer player, his root, and whether I am the murderer (nil-safe)
+local murdRoundCache = { t = 0, p = nil, r = nil, iAm = nil }
 local function murdFromRound()
+	local now = os.clock()
+	if now - murdRoundCache.t < 0.25 then return murdRoundCache.p, murdRoundCache.r, murdRoundCache.iAm end
+	murdRoundCache.t = now
+	local p, r, iAm = nil, nil, nil
 	local d = getRoundData()
-	if type(d) ~= "table" then return nil, nil, nil end
-	local mine = d[lp.Name]
-	local iAm = type(mine) == "table" and mine.Role == "Murderer" or nil
-	for name, info in pairs(d) do
-		if type(info) == "table" and info.Role == "Murderer" and not info.Dead and name ~= lp.Name then
-			local pl = Players:FindFirstChild(name)
-			local char = pl and pl.Character
-			local h = char and char:FindFirstChild("HumanoidRootPart")
-			if h then return pl, h, iAm end
+	if type(d) == "table" then
+		local mine = d[lp.Name]
+		iAm = type(mine) == "table" and mine.Role == "Murderer" or nil
+		for name, info in pairs(d) do
+			if type(info) == "table" and info.Role == "Murderer" and not info.Dead and name ~= lp.Name then
+				local pl = Players:FindFirstChild(name)
+				local char = pl and pl.Character
+				local h = char and char:FindFirstChild("HumanoidRootPart")
+				if h then p, r = pl, h break end
+			end
 		end
 	end
-	return nil, nil, iAm
+	murdRoundCache.p, murdRoundCache.r, murdRoundCache.iAm = p, r, iAm
+	return p, r, iAm
 end
 
 -- round over detection: end banner visible, or the murderer died / left
@@ -295,7 +302,7 @@ task.spawn(function()
 	end
 end)
 
-local function bagsFullGUI()
+local function scanBagsGUI()
 	local pg = lp:FindFirstChild("PlayerGui")
 	local main = pg and pg:FindFirstChild("MainGUI")
 	local gg = main and main:FindFirstChild("Game")
@@ -311,6 +318,15 @@ local function bagsFullGUI()
 		end
 	end
 	return any
+end
+
+local bagCache = { t = 0, v = false }
+local function bagsFullGUI()
+	local now = os.clock()
+	if now - bagCache.t < 2 then return bagCache.v end
+	bagCache.t = now
+	bagCache.v = scanBagsGUI()
+	return bagCache.v
 end
 
 local function resetRound()
@@ -389,11 +405,10 @@ local function refreshCoinHL(cont)
 			if alive and not h then
 				h = Instance.new("Highlight")
 				h.Name = "mm2bot_coinhl"
-				h.FillColor = Color3.fromRGB(255, 210, 60)
+				h.FillColor = Color3.fromRGB(60, 255, 120)
 				h.OutlineColor = Color3.fromRGB(255, 255, 255)
-				h.FillTransparency = 0.55
-				h.OutlineTransparency = 0.15
-				h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				h.FillTransparency = 0.35
+				h.OutlineTransparency = 0
 				h.Parent = c
 				coinHLs[c] = h
 			elseif not alive and h then
@@ -412,8 +427,8 @@ end
 
 -- mPos is a Vector3 (murderer position) or nil
 -- ALWAYS the nearest coin: pure distance, tiny jitter so picks look human.
--- Murderer safety is handled by flee (he close to me) and route rejection (kPathDanger),
--- not by banning coins near him -- that made the bot skip the coin at its feet.
+-- Murderer safety is handled ONLY by flee (he close to me): any distance bias or route
+-- banning made the bot skip the nearest coin, which is exactly what you complained about.
 local function pickCoin(cont, myPos)
 	local best, bestScore
 	local now = os.clock()
@@ -550,7 +565,7 @@ end
 
 -- stand on the coin and wait for the server to remove it. Counts only a coin that really vanished.
 -- returns "got" | "ghost" | "off"
--- returns: "got" | "gone" | "flee" | "stuck" | "danger" | "nopath" | "off"
+-- returns: "got" | "gone" | "flee" | "stuck" | "nopath" | "off"
 local function walkTo(coin, iAmMurd)
 	local _, hum, r = me()
 	if not hum then return "off" end
@@ -575,18 +590,6 @@ local function walkTo(coin, iAmMurd)
 			pts[1], acts[1] = coin.Position, Enum.PathWaypointAction.Walk
 		else
 			return "nopath"
-		end
-	end
-
-	-- reject routes that run past the murderer
-	if not iAmMurd then
-		local _, mr0 = getMurd()
-		if mr0 then
-			local from = r.Position
-			for i = 1, #pts do
-				if segDist(from, pts[i], mr0.Position) < kPathDanger then return "danger" end
-				from = pts[i]
-			end
 		end
 	end
 
@@ -617,7 +620,7 @@ local function walkTo(coin, iAmMurd)
 			end
 			lastDist = (r.Position - coin.Position).Magnitude
 
-			if lastDist < 9 and os.clock() - lastFire > 0.15 then
+			if lastDist < 6 and os.clock() - lastFire > 0.25 then
 				lastFire = os.clock()
 				fireTouch(coin) -- hub aura style: force pickup while approaching
 			end
@@ -906,7 +909,7 @@ task.spawn(function()
 		end
 
 		local nowHL = os.clock()
-		if kCoinHighlight and cont and nowHL - lastHL > 0.5 then
+		if kCoinHighlight and cont and nowHL - lastHL > 1 then
 			lastHL = nowHL
 			pcall(refreshCoinHL, cont)
 		end
@@ -937,8 +940,6 @@ task.spawn(function()
 				elseif res == "stuck" then
 					strikes[coin] = (strikes[coin] or 0) + 1
 					if strikes[coin] >= 2 then done[coin] = true end -- unreachable, skip
-				elseif res == "danger" then
-					skip[coin] = os.clock() + 4 -- retry later when murderer moved
 				elseif res == "nopath" then
 					skip[coin] = os.clock() + 3 -- no route and no line of sight: retry later
 				end
