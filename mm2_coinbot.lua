@@ -31,7 +31,7 @@ local kWallProbe     = 7                -- how far to look for walls around a po
 local kMaxNudge      = 4                -- max sideways shift of a waypoint away from a wall
 local kDrawPath      = true
 local kMurdHighlight = true
-local kCoinHighlight = true             -- yellow highlight on every live coin
+local kCoinHighlight = true             -- green floating marker above every live coin
 local kFarmSpeed     = 17               -- walk speed while farming/fleeing (16 = normal)
 local kSnapEdge      = false            -- button snaps to nearest screen edge after dragging
 local kDebug         = true
@@ -403,12 +403,25 @@ local function refreshCoinHL(cont)
 			local alive = coinAlive(c) and not done[c]
 			local h = coinHLs[c]
 			if alive and not h then
-				h = Instance.new("Highlight")
-				h.Name = "mm2bot_coinhl"
-				h.FillColor = Color3.fromRGB(60, 255, 120)
-				h.OutlineColor = Color3.fromRGB(255, 255, 255)
-				h.FillTransparency = 0.35
-				h.OutlineTransparency = 0
+				h = Instance.new("BillboardGui")
+				h.Name = "mm2bot_coinmark"
+				h.Size = UDim2.fromOffset(18, 18)
+				h.StudsOffsetWorldSpace = Vector3.new(0, 2.5, 0)
+				h.AlwaysOnTop = true
+				h.MaxDistance = 400
+				local f = Instance.new("Frame")
+				f.Size = UDim2.new(1, 0, 1, 0)
+				f.BackgroundColor3 = Color3.fromRGB(60, 255, 120)
+				f.BackgroundTransparency = 0.1
+				f.BorderSizePixel = 0
+				local uc = Instance.new("UICorner")
+				uc.CornerRadius = UDim.new(1, 0)
+				uc.Parent = f
+				local st = Instance.new("UIStroke")
+				st.Color = Color3.fromRGB(255, 255, 255)
+				st.Thickness = 2
+				st.Parent = f
+				f.Parent = h
 				h.Parent = c
 				coinHLs[c] = h
 			elseif not alive and h then
@@ -566,67 +579,72 @@ end
 -- stand on the coin and wait for the server to remove it. Counts only a coin that really vanished.
 -- returns "got" | "ghost" | "off"
 -- returns: "got" | "gone" | "flee" | "stuck" | "nopath" | "off"
+-- returns: "got" | "gone" | "flee" | "stuck" | "nopath" | "off"
 local function walkTo(coin, iAmMurd)
 	local _, hum, r = me()
 	if not hum then return "off" end
 	local lastFire = 0
+	local retries = 0
 
 	refreshFilter()
-	local wps = computePath(r.Position, coin.Position)
-	local pts, acts = {}, {}
-	if wps then
-		for i, wp in ipairs(wps) do
-			local pos = wp.Position
-			if i > 1 and i < #wps and wp.Action ~= Enum.PathWaypointAction.Jump then
-				pos = nudge(pos, wps[i + 1].Position - wps[i - 1].Position)
+	local function buildPts(from)
+		local wps = computePath(from, coin.Position)
+		local p, a = {}, {}
+		if wps then
+			for i, wp in ipairs(wps) do
+				local pos = wp.Position
+				if i > 1 and i < #wps and wp.Action ~= Enum.PathWaypointAction.Jump then
+					pos = nudge(pos, wps[i + 1].Position - wps[i - 1].Position)
+				end
+				p[i], a[i] = pos, wp.Action
 			end
-			pts[i], acts[i] = pos, wp.Action
-		end
-	else
-		local from = r.Position
-		local delta = coin.Position - from
-		local blocked = workspace:Raycast(from + Vector3.new(0, 2, 0), delta, rp)
-		if flat(delta).Magnitude < 35 and not blocked then
-			pts[1], acts[1] = coin.Position, Enum.PathWaypointAction.Walk
 		else
-			return "nopath"
+			local delta = coin.Position - from
+			local blocked = workspace:Raycast(from + Vector3.new(0, 2, 0), delta, rp)
+			if flat(delta).Magnitude < 35 and not blocked then
+				p[1], a[1] = coin.Position, Enum.PathWaypointAction.Walk
+			else
+				return nil
+			end
 		end
+		return p, a
 	end
 
+	local pts, acts = buildPts(r.Position)
+	if not pts then return "nopath" end
 	trace = { pts = pts, idx = 1 }
-	local lastDist = math.huge
 
-	for i, pos in ipairs(pts) do
+	local i = 1
+	while i <= #pts do
+		local pos, act = pts[i], acts[i]
 		trace.idx = i
-		if acts[i] == Enum.PathWaypointAction.Jump then hum.Jump = true end
+		if act == Enum.PathWaypointAction.Jump then hum.Jump = true end
 		hum:MoveTo(pos)
 
 		local lastPos, lastT = r.Position, os.clock()
+		local repath = false
 		while true do
 			task.wait(0.05)
 			if not enabled or not alive or roundOver then return "off" end
 			local _, h2, r2 = me()
 			if not h2 then return "off" end
-			r = r2
+			hum, r = h2, r2
 
 			if not coin.Parent or coin:GetAttribute("Collected") or coin:GetAttribute("Delete") then
-				-- vanished / marked collected: mine only if I was right next to it
-				if lastDist <= kCountDist then
+				if (r.Position - coin.Position).Magnitude <= kCountDist then
 					collected += 1
 					done[coin] = true
 					return "got"
 				end
 				return "gone"
 			end
-			lastDist = (r.Position - coin.Position).Magnitude
 
+			local lastDist = (r.Position - coin.Position).Magnitude
 			if lastDist < 6 and os.clock() - lastFire > 0.25 then
 				lastFire = os.clock()
-				fireTouch(coin) -- hub aura style: force pickup while approaching
+				fireTouch(coin)
 			end
-
 			if lastDist < kReachDist then
-				-- v2 counting: proximity = picked up; hub-style forced touch guarantees it
 				fireTouch(coin)
 				done[coin] = true
 				collected += 1
@@ -638,16 +656,40 @@ local function walkTo(coin, iAmMurd)
 				if mr and (mr.Position - r.Position).Magnitude < kFleeRadius then return "flee" end
 			end
 
+			-- jump when the next waypoint sits above me (stairs, ledges, sofas)
+			if flat(r.Position - pos).Magnitude < 6 and (pos.Y - r.Position.Y > 1.5 or act == Enum.PathWaypointAction.Jump) then
+				hum.Jump = true
+			end
+
 			if flat(r.Position - pos).Magnitude < 2.5 then break end
 
 			if os.clock() - lastT > kStuckSec then
 				if (r.Position - lastPos).Magnitude < 0.5 then
-					h2.Jump = true
-					return "stuck"
+					retries += 1
+					if retries > 3 then return "stuck"
+					end
+					hum.Jump = true
+					task.wait(0.15)
+					local side = Vector3.new(-(pos.Z - r.Position.Z), 0, pos.X - r.Position.X)
+					if side.Magnitude > 0.1 then
+						hum:MoveTo(r.Position + side.Unit * 3)
+						task.wait(0.35)
+					end
+					local np, na = buildPts(r.Position)
+					if np and #np > 0 then
+						pts, acts = np, na
+						trace = { pts = pts, idx = 1 }
+						repath = true
+						break
+					end
+					lastPos, lastT = r.Position, os.clock()
+				else
+					lastPos, lastT = r.Position, os.clock()
 				end
-				lastPos, lastT = r.Position, os.clock()
 			end
 		end
+		if repath then i = 0 end
+		i += 1
 	end
 
 	-- last waypoint reached: count if standing on it, else strike out unreachable coins
@@ -939,9 +981,12 @@ task.spawn(function()
 					done[coin] = true
 				elseif res == "stuck" then
 					strikes[coin] = (strikes[coin] or 0) + 1
+					skip[coin] = os.clock() + 4
 					if strikes[coin] >= 2 then done[coin] = true end -- unreachable, skip
 				elseif res == "nopath" then
-					skip[coin] = os.clock() + 3 -- no route and no line of sight: retry later
+					skip[coin] = os.clock() + 3
+					strikes[coin] = (strikes[coin] or 0) + 1
+					if strikes[coin] >= 2 then done[coin] = true end -- truly unreachable this round
 				end
 				trace = nil
 			else
