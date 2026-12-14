@@ -1,6 +1,7 @@
--- MM2 coin bot v3
--- PathfindingService walking (no teleports/tweens), dodges murderer, stays off walls,
--- neon tracer line, draggable animated toggle button. Toggle: button or RightControl.
+-- MM2 coin bot v4
+-- Luau (executor): continue and += used, task library, no goto.
+-- Math convention: Roblox right-handed, Y up, "flat" = XZ plane, angles in radians.
+-- Toggle: button or RightControl.
 
 local Players = game:GetService("Players")
 local PathfindingService = game:GetService("PathfindingService")
@@ -13,20 +14,28 @@ local rng = Random.new()
 
 -- config
 local kToggleKey     = Enum.KeyCode.RightControl
-local kContainerName = "CoinContainer" -- FILL: Dex -> Workspace -> <map model> -> CoinContainer
-local kCoinName      = "Coin_Server"   -- FILL: Dex, name of the coin parts inside CoinContainer
-local kBagSize       = 40              -- FILL: coin cap per round (elite = more)
-local kFleeRadius    = 22              -- murderer closer than this -> run away
-local kSafeRadius    = 30              -- never pick coins this close to murderer
+local kContainerName = "CoinContainer"  -- FILL: Dex -> Workspace -> <map model> -> CoinContainer
+local kCoinName      = "Coin_Server"    -- FILL: Dex, name of the coin parts inside CoinContainer
+local kBagSize       = 40               -- FILL: coin cap per round (elite = more)
+local kEndTexts      = { "VICTORY!", "DEFEAT!", "VICTORY", "DEFEAT" } -- FILL: exact text of the end-of-round banner (Dex -> PlayerGui)
+local kRoundGrace    = 4                -- seconds after a new round starts when the end banner is ignored
+local kMurdLostSec   = 1.5              -- murderer dead or gone this long = round over
+local kFleeRadius    = 22               -- murderer closer than this -> run away
+local kFleeHyst      = 8                -- keep fleeing until this much farther than kFleeRadius
+local kSafeRadius    = 30               -- never pick coins this close to murderer
+local kPathDanger    = 14               -- reject a route that passes this close to murderer
 local kReachDist     = 3.5
+local kCountDist     = 7                -- a vanished coin counts only if I was this close
+local kConfirmSec    = 0.8              -- how long to wait for the coin to vanish after touching it
+local kGhostLimit    = 3                -- this many touched-but-not-vanished coins in a row = bag full
 local kStuckSec      = 1.0
-local kAgentRadius   = 3.5             -- bigger = path stays further from walls (falls back to 2 if no path)
-local kWallProbe     = 7               -- how far to look for walls left/right of a waypoint
-local kMaxNudge      = 4               -- max sideways shift of a waypoint away from a wall
-local kDrawPath      = true            -- neon tracer line along the route
-local kMurdHighlight = true            -- red highlight on the murderer
-local kSnapEdge      = true            -- button snaps to the nearest screen edge after dragging
-local kDebug         = true            -- prints murderer name to the console
+local kAgentRadius   = 3.5              -- bigger = path stays further from walls (falls back to 2)
+local kWallProbe     = 7                -- how far to look for walls around a point
+local kMaxNudge      = 4                -- max sideways shift of a waypoint away from a wall
+local kDrawPath      = true
+local kMurdHighlight = true
+local kSnapEdge      = false            -- button snaps to nearest screen edge after dragging
+local kDebug         = true
 
 -- re-exec cleanup (running the script twice replaces the old one)
 local alive = true
@@ -42,11 +51,37 @@ if env.__mm2bot_cleanup then pcall(env.__mm2bot_cleanup) end
 -- state
 local enabled = false
 local collected = 0
-local done = {}
+local done, strikes, skip = {}, {}, {}
+local ghosts = 0
+local bagFull = false
+local roundOver = false
+local roundStart = os.clock()
+local sticky, lostSince = nil, nil
+local murdCache = { t = 0, p = nil, r = nil }
 local trace = nil -- { pts = {Vector3}, idx = number }
 local hl
 local gui
 local setStatus, refreshUI, toggle
+
+-- helpers
+local function me()
+	local c = lp.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	local r = c and c:FindFirstChild("HumanoidRootPart")
+	if h and r and h.Health > 0 then return c, h, r end
+end
+
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+
+-- closest distance from point p to segment a-b on the XZ plane
+local function segDist(a, b, p)
+	a, b, p = flat(a), flat(b), flat(p)
+	local ab = b - a
+	local len2 = ab:Dot(ab)
+	if len2 < 1e-4 then return (p - a).Magnitude end
+	local t = math.clamp((p - a):Dot(ab) / len2, 0, 1)
+	return (a + ab * t - p).Magnitude
+end
 
 -- raycast filter (walls only: solid parts, no characters, no tracer)
 local lineFolder = Instance.new("Folder")
@@ -96,7 +131,7 @@ local colA, colB = Color3.fromRGB(0, 255, 140), Color3.fromRGB(0, 190, 255)
 
 bind(RunService.RenderStepped, function()
 	local t = trace
-	local _, _, r = me and me() or nil
+	local _, _, r = me()
 	if not (kDrawPath and enabled and t and r and t.pts[t.idx]) then
 		for _, p in ipairs(pool) do p.Parent = nil end
 		endDot.Parent = nil
@@ -151,14 +186,6 @@ local function markMurderer(p)
 	end
 end
 
--- helpers
-function me()
-	local c = lp.Character
-	local h = c and c:FindFirstChildOfClass("Humanoid")
-	local r = c and c:FindFirstChild("HumanoidRootPart")
-	if h and r and h.Health > 0 then return c, h, r end
-end
-
 -- other players' Backpacks are not replicated, so also check the character:
 -- equipped Knife and the KnifeDisplay model on the murderer's back
 -- FILL: if the murderer is not detected, open his character in Dex and check what differs
@@ -169,14 +196,83 @@ local function isMurd(p)
 	return bp ~= nil and bp:FindFirstChild("Knife") ~= nil
 end
 
--- returns murderer player + his root part (nil, nil if none)
-local function findMurderer()
-	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= lp and isMurd(p) then
-			local r = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-			if r then return p, r end
+-- sticky murderer: once seen he stays "the murderer" even if the knife is thrown.
+-- lostSince is set while he is dead / left (used for round-over detection).
+-- returns murderer player + his root part (nil, nil if not alive)
+local function getMurd()
+	local now = os.clock()
+	if now - murdCache.t < 0.1 then return murdCache.p, murdCache.r end
+	murdCache.t = now
+
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl ~= lp and isMurd(pl) then
+			sticky = pl
+			break
 		end
 	end
+
+	local p, r
+	if sticky and sticky.Parent == Players then
+		local ch = sticky.Character
+		local h = ch and ch:FindFirstChildOfClass("Humanoid")
+		local rr = ch and ch:FindFirstChild("HumanoidRootPart")
+		if h and rr and h.Health > 0 then p, r = sticky, rr end
+	end
+	if sticky then
+		if p then lostSince = nil else lostSince = lostSince or now end
+	end
+	murdCache.p, murdCache.r = p, r
+	return p, r
+end
+
+-- round over detection: end banner visible, or the murderer died / left
+local function isShown(o)
+	local cur = o
+	while cur do
+		if cur:IsA("GuiObject") and not cur.Visible then return false end
+		if cur:IsA("ScreenGui") then return cur.Enabled end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local function bannerShown()
+	local pg = lp:FindFirstChildOfClass("PlayerGui")
+	if not pg then return false end
+	for _, o in ipairs(pg:GetDescendants()) do
+		if o:IsA("TextLabel") and o.Text ~= "" then
+			local t = string.upper(o.Text)
+			for _, w in ipairs(kEndTexts) do
+				if t == w and isShown(o) then return true end
+			end
+		end
+	end
+	return false
+end
+
+task.spawn(function()
+	while alive do
+		task.wait(0.6)
+		if enabled and not roundOver and os.clock() - roundStart > kRoundGrace then
+			local ok, banner = pcall(bannerShown)
+			if ok and banner then
+				roundOver = true
+			elseif lostSince and os.clock() - lostSince > kMurdLostSec then
+				roundOver = true
+			end
+			if roundOver and kDebug then print("[bot] round over") end
+		end
+	end
+end)
+
+local function resetRound()
+	done, strikes, skip = {}, {}, {}
+	collected, ghosts = 0, 0
+	bagFull, roundOver = false, false
+	roundStart = os.clock()
+	sticky, lostSince = nil, nil
+	murdCache.t = 0
+	murdCache.p, murdCache.r = nil, nil
 end
 
 local function getContainer()
@@ -189,8 +285,9 @@ end
 -- mPos is a Vector3 (murderer position) or nil
 local function pickCoin(cont, myPos, mPos)
 	local best, bestScore
+	local now = os.clock()
 	for _, c in ipairs(cont:GetChildren()) do
-		if c.Name == kCoinName and c:IsA("BasePart") and not done[c] then
+		if c.Name == kCoinName and c:IsA("BasePart") and not done[c] and not (skip[c] and skip[c] > now) then
 			local score = (c.Position - myPos).Magnitude
 			if mPos then
 				local md = (c.Position - mPos).Magnitude
@@ -206,23 +303,11 @@ local function pickCoin(cont, myPos, mPos)
 	return best
 end
 
-local function flee(mr)
-	local _, hum, r = me()
-	if not hum then return end
-	local away = (r.Position - mr.Position) * Vector3.new(1, 0, 1)
-	if away.Magnitude < 0.1 then
-		away = Vector3.new(rng:NextNumber(-1, 1), 0, rng:NextNumber(-1, 1))
-	end
-	hum:MoveTo(r.Position + away.Unit * 30)
-	if rng:NextNumber() < 0.15 then hum.Jump = true end
-	task.wait(0.25)
-end
-
 -- shift a waypoint sideways to the middle of the corridor (away from walls)
 local function nudge(pos, dir)
-	local flat = Vector3.new(dir.X, 0, dir.Z)
-	if flat.Magnitude < 0.05 then return pos end
-	local perp = Vector3.new(-flat.Z, 0, flat.X).Unit
+	local fl = flat(dir)
+	if fl.Magnitude < 0.05 then return pos end
+	local perp = Vector3.new(-fl.Z, 0, fl.X).Unit
 	local o = pos + Vector3.new(0, 2.5, 0)
 	local l = workspace:Raycast(o, -perp * kWallProbe, rp)
 	local r = workspace:Raycast(o, perp * kWallProbe, rp)
@@ -246,7 +331,126 @@ local function computePath(from, to)
 	end
 end
 
--- returns: "got" | "gone" | "flee" | "stuck" | "off"
+-- flee: pick a ground point around me that is clear of walls, farther from the murderer,
+-- and not behind him. Falls back to pathfinding toward the coin farthest from him.
+local probeDirs = { Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1) }
+
+local function groundAt(pos)
+	local g = workspace:Raycast(pos + Vector3.new(0, 6, 0), Vector3.new(0, -14, 0), rp)
+	return g and g.Position
+end
+
+local function wallPenalty(p)
+	local o = p + Vector3.new(0, 2.5, 0)
+	local pen = 0
+	for _, d in ipairs(probeDirs) do
+		local h = workspace:Raycast(o, d * kWallProbe, rp)
+		if h then pen += (kWallProbe - h.Distance) end
+	end
+	return pen
+end
+
+local function fleeStep(mr, cont)
+	local _, hum, r = me()
+	if not hum then return end
+	refreshFilter()
+	local my, mpos = r.Position, mr.Position
+	local myD = flat(my - mpos).Magnitude
+
+	local best, bestScore
+	for k = 0, 11 do
+		local ang = k * (math.pi / 6) -- 30 degree steps
+		local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+		for _, dist in ipairs({ 26, 14 }) do
+			local g = groundAt(my + dir * dist)
+			if g and math.abs(g.Y - my.Y) < 6 then
+				-- straight line at waist height must be free of walls
+				local blocked = workspace:Raycast(my + Vector3.new(0, 2, 0), (g + Vector3.new(0, 2, 0)) - (my + Vector3.new(0, 2, 0)), rp)
+				if not blocked then
+					local gain = flat(g - mpos).Magnitude - myD
+					local near = segDist(my, g, mpos)
+					if gain > 4 and near > 8 then
+						local score = gain + near * 0.5 - wallPenalty(g) * 1.5
+						if not bestScore or score > bestScore then
+							best, bestScore = g, score
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if best then
+		hum:MoveTo(best)
+		if rng:NextNumber() < 0.1 then hum.Jump = true end
+		task.wait(0.25)
+		return
+	end
+
+	-- fallback: path toward the coin farthest from the murderer, only if the route avoids him
+	local list = {}
+	for _, c in ipairs(cont:GetChildren()) do
+		if c.Name == kCoinName and c:IsA("BasePart") then list[#list + 1] = c end
+	end
+	table.sort(list, function(a, b)
+		return flat(a.Position - mpos).Magnitude > flat(b.Position - mpos).Magnitude
+	end)
+	for n = 1, math.min(3, #list) do
+		local wps = computePath(my, list[n].Position)
+		if wps and #wps > 1 then
+			local safe = true
+			for i = 1, #wps - 1 do
+				if segDist(wps[i].Position, wps[i + 1].Position, mpos) < kPathDanger * 0.6 then
+					safe = false
+					break
+				end
+			end
+			if safe then
+				local wp = wps[math.min(#wps, 3)]
+				if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+				hum:MoveTo(wp.Position)
+				task.wait(0.25)
+				return
+			end
+		end
+	end
+
+	-- cornered: sprint straight away and jump
+	local away = flat(my - mpos)
+	if away.Magnitude < 0.1 then away = Vector3.new(rng:NextNumber(-1, 1), 0, rng:NextNumber(-1, 1)) end
+	hum:MoveTo(my + away.Unit * 20)
+	hum.Jump = true
+	task.wait(0.25)
+end
+
+-- stand on the coin and wait for the server to remove it. Counts only a coin that really vanished.
+-- returns "got" | "ghost" | "off"
+local function touch(coin)
+	local t0 = os.clock()
+	local lastD = math.huge
+	while coin.Parent and os.clock() - t0 < kConfirmSec do
+		local _, h, r = me()
+		if not h then return "off" end
+		lastD = (r.Position - coin.Position).Magnitude
+		h:MoveTo(coin.Position)
+		task.wait(0.05)
+		if not enabled or not alive or roundOver then return "off" end
+	end
+	done[coin] = true
+	if not coin.Parent and lastD <= kCountDist then
+		collected += 1
+		ghosts = 0
+		return "got"
+	end
+	if coin.Parent then
+		ghosts += 1
+		if ghosts >= kGhostLimit then bagFull = true end
+		return "ghost"
+	end
+	return "got"
+end
+
+-- returns: "got" | "gone" | "ghost" | "flee" | "stuck" | "danger" | "off"
 local function walkTo(coin, iAmMurd)
 	local _, hum, r = me()
 	if not hum then return "off" end
@@ -265,7 +469,21 @@ local function walkTo(coin, iAmMurd)
 	else
 		pts[1], acts[1] = coin.Position, Enum.PathWaypointAction.Walk
 	end
+
+	-- reject routes that run past the murderer
+	if not iAmMurd then
+		local _, mr0 = getMurd()
+		if mr0 then
+			local from = r.Position
+			for i = 1, #pts do
+				if segDist(from, pts[i], mr0.Position) < kPathDanger then return "danger" end
+				from = pts[i]
+			end
+		end
+	end
+
 	trace = { pts = pts, idx = 1 }
+	local lastDist = math.huge
 
 	for i, pos in ipairs(pts) do
 		trace.idx = i
@@ -275,25 +493,33 @@ local function walkTo(coin, iAmMurd)
 		local lastPos, lastT = r.Position, os.clock()
 		while true do
 			task.wait(0.05)
-			if not enabled or not alive then return "off" end
+			if not enabled or not alive or roundOver then return "off" end
 			local _, h2, r2 = me()
 			if not h2 then return "off" end
 			r = r2
-			if not coin.Parent then return "gone" end
 
-			if (r.Position - coin.Position).Magnitude < kReachDist then
-				done[coin] = true
-				collected += 1
-				return "got"
+			if not coin.Parent then
+				-- vanished: mine only if I was right next to it
+				if lastDist <= kCountDist then
+					collected += 1
+					ghosts = 0
+					done[coin] = true
+					return "got"
+				end
+				return "gone"
+			end
+			lastDist = (r.Position - coin.Position).Magnitude
+
+			if lastDist < kReachDist then
+				return touch(coin)
 			end
 
 			if not iAmMurd then
-				local _, mr = findMurderer()
+				local _, mr = getMurd()
 				if mr and (mr.Position - r.Position).Magnitude < kFleeRadius then return "flee" end
 			end
 
-			local flat = (r.Position - pos) * Vector3.new(1, 0, 1)
-			if flat.Magnitude < 3 then break end
+			if flat(r.Position - pos).Magnitude < 2.5 then break end
 
 			if os.clock() - lastT > kStuckSec then
 				if (r.Position - lastPos).Magnitude < 0.5 then
@@ -304,10 +530,13 @@ local function walkTo(coin, iAmMurd)
 			end
 		end
 	end
-	return "got"
+
+	-- last waypoint reached but the coin is still not touched (e.g. elevated): press into it
+	if coin.Parent then return touch(coin) end
+	return "gone"
 end
 
--- UI: draggable animated pill (tap = toggle, drag = move)
+-- UI: small draggable pill (tap = toggle, drag = move)
 local COL_ON, COL_OFF = Color3.fromRGB(0, 255, 150), Color3.fromRGB(255, 70, 90)
 
 local function corner(p, r)
@@ -326,20 +555,20 @@ gui.Parent = (gethui and gethui()) or lp:WaitForChild("PlayerGui")
 
 local root = Instance.new("Frame")
 root.Name = "root"
-root.Size = UDim2.fromOffset(176, 52)
-root.Position = UDim2.fromOffset(14, 160)
+root.Size = UDim2.fromOffset(112, 30)
+root.Position = UDim2.fromOffset(10, 120)
 root.BackgroundColor3 = Color3.fromRGB(16, 16, 22)
-root.BackgroundTransparency = 0.08
+root.BackgroundTransparency = 0.1
 root.Active = true
 root.Parent = gui
-corner(root, 26)
+corner(root, 15)
 
 local scale = Instance.new("UIScale")
 scale.Scale = 0
 scale.Parent = root
 
 local stroke = Instance.new("UIStroke")
-stroke.Thickness = 2.5
+stroke.Thickness = 2
 stroke.Color = Color3.new(1, 1, 1)
 stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 stroke.Parent = root
@@ -349,8 +578,8 @@ grad.Parent = stroke
 
 local halo = Instance.new("Frame")
 halo.AnchorPoint = Vector2.new(0.5, 0.5)
-halo.Position = UDim2.fromOffset(30, 26)
-halo.Size = UDim2.fromOffset(14, 14)
+halo.Position = UDim2.fromOffset(16, 15)
+halo.Size = UDim2.fromOffset(9, 9)
 halo.BackgroundColor3 = COL_OFF
 halo.BackgroundTransparency = 1
 halo.Parent = root
@@ -358,18 +587,18 @@ corner(halo, 999)
 
 local dot = Instance.new("Frame")
 dot.AnchorPoint = Vector2.new(0.5, 0.5)
-dot.Position = UDim2.fromOffset(30, 26)
-dot.Size = UDim2.fromOffset(14, 14)
+dot.Position = UDim2.fromOffset(16, 15)
+dot.Size = UDim2.fromOffset(9, 9)
 dot.BackgroundColor3 = COL_OFF
 dot.Parent = root
 corner(dot, 999)
 
 local title = Instance.new("TextLabel")
 title.BackgroundTransparency = 1
-title.Position = UDim2.fromOffset(52, 8)
-title.Size = UDim2.fromOffset(114, 18)
+title.Position = UDim2.fromOffset(30, 3)
+title.Size = UDim2.fromOffset(78, 13)
 title.Font = Enum.Font.GothamBold
-title.TextSize = 15
+title.TextSize = 11
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.TextColor3 = Color3.new(1, 1, 1)
 title.Text = "MM2 BOT"
@@ -377,10 +606,10 @@ title.Parent = root
 
 local sub = Instance.new("TextLabel")
 sub.BackgroundTransparency = 1
-sub.Position = UDim2.fromOffset(52, 27)
-sub.Size = UDim2.fromOffset(114, 16)
+sub.Position = UDim2.fromOffset(30, 15)
+sub.Size = UDim2.fromOffset(78, 12)
 sub.Font = Enum.Font.Gotham
-sub.TextSize = 12
+sub.TextSize = 10
 sub.TextXAlignment = Enum.TextXAlignment.Left
 sub.TextColor3 = COL_OFF
 sub.Text = "off"
@@ -406,8 +635,8 @@ function refreshUI()
 	local ti = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 	TweenService:Create(dot, ti, { BackgroundColor3 = c1 }):Play()
 	TweenService:Create(sub, ti, { TextColor3 = c1 }):Play()
-	stroke.Thickness = 5
-	TweenService:Create(stroke, TweenInfo.new(0.4, Enum.EasingStyle.Quint), { Thickness = 2.5 }):Play()
+	stroke.Thickness = 3.5
+	TweenService:Create(stroke, TweenInfo.new(0.4, Enum.EasingStyle.Quint), { Thickness = 2 }):Play()
 end
 
 function toggle()
@@ -429,7 +658,7 @@ bind(RunService.RenderStepped, function()
 	grad.Rotation = (clk * (enabled and 140 or 25)) % 360
 	if enabled then
 		local t = (clk * 1.6) % 1
-		local s = 14 + 14 * t
+		local s = 9 + 10 * t
 		halo.Size = UDim2.fromOffset(s, s)
 		halo.BackgroundTransparency = 0.45 + 0.55 * t
 	else
@@ -437,46 +666,52 @@ bind(RunService.RenderStepped, function()
 	end
 end)
 
--- drag + tap
+-- drag + tap. Position is set directly from the pointer delta; a new press cancels any snap tween.
 local dragging, dragInput, dragStart, startPos, moved = false, nil, nil, nil, false
-local springIn = TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+local snapTween
+
+local function isPointer(i)
+	local t = i.UserInputType
+	return t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch
+end
 
 root.InputBegan:Connect(function(i)
-	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-		dragging, dragInput, dragStart, startPos, moved = true, i, i.Position, root.Position, false
-		TweenService:Create(scale, TweenInfo.new(0.1, Enum.EasingStyle.Quad), { Scale = 0.93 }):Play()
-		i.Changed:Connect(function()
-			if i.UserInputState == Enum.UserInputState.End then
-				dragging = false
-				TweenService:Create(scale, springIn, { Scale = 1 }):Play()
-				if not moved then
-					toggle()
-				elseif kSnapEdge then
-					local vp = gui.AbsoluteSize
-					local w = root.AbsoluteSize.X
-					local cx = root.AbsolutePosition.X + w / 2
-					local tx = (cx < vp.X / 2) and 10 or (vp.X - w - 10)
-					TweenService:Create(root, TweenInfo.new(0.4, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
-						Position = UDim2.fromOffset(tx, root.Position.Y.Offset),
-					}):Play()
-				end
-			end
-		end)
-	end
+	if dragging or not isPointer(i) then return end
+	if snapTween then snapTween:Cancel() snapTween = nil end
+	dragging, dragInput, moved = true, i, false
+	dragStart = Vector2.new(i.Position.X, i.Position.Y)
+	startPos = Vector2.new(root.AbsolutePosition.X, root.AbsolutePosition.Y)
 end)
 
 bind(UIS.InputChanged, function(i)
 	if not dragging then return end
-	if i == dragInput or i.UserInputType == Enum.UserInputType.MouseMovement then
-		local d = i.Position - dragStart
-		if d.Magnitude > 8 then moved = true end
-		if moved then
-			local vp = gui.AbsoluteSize
-			local sz = root.AbsoluteSize
-			local nx = math.clamp(startPos.X.Offset + d.X, 0, vp.X - sz.X)
-			local ny = math.clamp(startPos.Y.Offset + d.Y, 0, vp.Y - sz.Y)
-			root.Position = UDim2.fromOffset(nx, ny)
-		end
+	if i ~= dragInput and i.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+	local d = Vector2.new(i.Position.X, i.Position.Y) - dragStart
+	if d.Magnitude > 6 then moved = true end
+	if moved then
+		local vp = gui.AbsoluteSize
+		local sz = root.AbsoluteSize
+		local nx = math.clamp(startPos.X + d.X, 0, math.max(0, vp.X - sz.X))
+		local ny = math.clamp(startPos.Y + d.Y, 0, math.max(0, vp.Y - sz.Y))
+		root.Position = UDim2.fromOffset(nx, ny)
+	end
+end)
+
+bind(UIS.InputEnded, function(i)
+	if not dragging then return end
+	if i ~= dragInput and i.UserInputType ~= dragInput.UserInputType then return end
+	dragging = false
+	if not moved then
+		toggle()
+	elseif kSnapEdge then
+		local vp = gui.AbsoluteSize
+		local w = root.AbsoluteSize.X
+		local cx = root.AbsolutePosition.X + w / 2
+		local tx = (cx < vp.X / 2) and 10 or (vp.X - w - 10)
+		snapTween = TweenService:Create(root, TweenInfo.new(0.35, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+			Position = UDim2.fromOffset(tx, root.AbsolutePosition.Y),
+		})
+		snapTween:Play()
 	end
 end)
 
@@ -484,12 +719,13 @@ bind(UIS.InputBegan, function(i, gp)
 	if not gp and i.KeyCode == kToggleKey then toggle() end
 end)
 
-TweenService:Create(scale, TweenInfo.new(0.6, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+TweenService:Create(scale, TweenInfo.new(0.5, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
 refreshUI()
 
 -- main loop
 task.spawn(function()
 	local lastCont, lastMurd
+	local stopped, fleeing = false, false
 	while alive do
 		task.wait(0.1)
 		if not enabled then continue end
@@ -497,17 +733,29 @@ task.spawn(function()
 		local char, hum, r = me()
 		local cont = getContainer()
 		if cont ~= lastCont then
-			lastCont, done, collected = cont, {}, 0 -- new round
+			lastCont = cont
+			resetRound() -- new map = new round
+			stopped, fleeing = false, false
 		end
 		if not (char and cont) then
 			setStatus("waiting")
 			continue
 		end
 
+		if roundOver then
+			setStatus("round over")
+			trace = nil
+			if not stopped then
+				hum:MoveTo(r.Position)
+				stopped = true
+			end
+			continue
+		end
+
 		local iAmMurd = isMurd(lp)
 		local mp, mr
 		if not iAmMurd then
-			mp, mr = findMurderer()
+			mp, mr = getMurd()
 		end
 		if mp then
 			markMurderer(mp)
@@ -520,21 +768,32 @@ task.spawn(function()
 			if kDebug and mp then print("[bot] murderer: " .. mp.Name) end
 		end
 
-		if mr and (mr.Position - r.Position).Magnitude < kFleeRadius then
+		local md = mr and (mr.Position - r.Position).Magnitude
+		if mr and (md < kFleeRadius or (fleeing and md < kFleeRadius + kFleeHyst)) then
+			fleeing = true
 			setStatus("dodging")
 			trace = nil
-			flee(mr)
-		elseif collected >= kBagSize then
+			pcall(fleeStep, mr, cont)
+		elseif bagFull or collected >= kBagSize then
+			fleeing = false
 			setStatus("bag full")
 			trace = nil
-			hum:MoveTo(r.Position) -- bag full, idle till round ends
+			hum:MoveTo(r.Position) -- idle till round ends
 		else
+			fleeing = false
 			local coin = pickCoin(cont, r.Position, mr and mr.Position)
 			if coin then
 				setStatus(string.format("farming %d/%d", collected, kBagSize))
 				task.wait(rng:NextNumber(0.05, 0.3))
-				local res = walkTo(coin, iAmMurd)
-				if res == "stuck" then done[coin] = true end -- skip unreachable coin
+				local ok, res = pcall(walkTo, coin, iAmMurd)
+				if not ok then
+					done[coin] = true
+				elseif res == "stuck" then
+					strikes[coin] = (strikes[coin] or 0) + 1
+					if strikes[coin] >= 2 then done[coin] = true end -- unreachable, skip
+				elseif res == "danger" then
+					skip[coin] = os.clock() + 4 -- retry later when murderer moved
+				end
 				trace = nil
 			else
 				setStatus("no coins")
@@ -552,4 +811,5 @@ env.__mm2bot_cleanup = function()
 	if gui then gui:Destroy() end
 	if lineFolder then lineFolder:Destroy() end
 	if hl then hl:Destroy() end
+	endDot:Destroy()
 end
