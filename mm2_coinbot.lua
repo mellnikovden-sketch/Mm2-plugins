@@ -1,4 +1,4 @@
--- MM2 coin bot v6: nearest coin by REAL walking cost (not 3D distance), live retarget, coin ESP.
+-- MM2 coin bot v8: v7 + real coin list (CollectionService tag "CoinVisual", like the hub farm), pickup confirmed by the Collected attribute.
 -- Luau (executor): continue and += used, task library, no goto.
 -- Math convention: Roblox right-handed, Y up, "flat" = XZ plane, angles in radians.
 -- Toggle: button or RightControl.
@@ -8,6 +8,8 @@ local PathfindingService = game:GetService("PathfindingService")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
+local CollectionService = game:GetService("CollectionService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local lp = Players.LocalPlayer
 local rng = Random.new()
@@ -31,9 +33,15 @@ local kMaxDirect     = 60               -- walk straight at the coin when closer
 local kWallProbe     = 7                -- how far to look for walls around a point
 local kSameLevel     = 5                -- coin Y within this of my Y = same floor (straight walk allowed)
 local kShortlist     = 6                -- how many nearest-looking coins get a real walking-cost check
-local kPathChecks    = 3                -- max pathfinding calls per pick (the rest use a pessimistic estimate)
+local kPathChecks    = 2                -- max pathfinding calls per pick (the rest use a pessimistic estimate)
 local kRetargetMax   = 22               -- while walking, look for a closer coin within this flat distance
 local kRetargetRatio = 0.6              -- switch only if the new coin is this much closer than the rest of my route
+local kJump          = true             -- jump over low obstacles / up to high coins
+local kHopSec        = 3                -- last-resort "hop at the coin" time when no path / stuck
+local kHLMax         = 24               -- max coin highlights at once (nearest first; Roblox caps ~31 anyway)
+local kHLPerTick     = 6                -- max NEW highlights per refresh (no frame spikes)
+local kHLEvery       = 0.7              -- coin highlight refresh interval
+local kCoinTag       = "CoinVisual"     -- tag of the real coin parts (hub farm: CollectionService:GetTagged("CoinVisual"))
 local kDrawPath      = true
 local kMurdHighlight = true
 local kCoinHighlight = true             -- green glow highlight on every live coin
@@ -56,6 +64,7 @@ if env.__mm2bot_cleanup then pcall(env.__mm2bot_cleanup) end
 local enabled = false
 local collected = 0
 local done, strikes, skip = {}, {}, {}
+local attrIds, attrCount, baselinePending = {}, 0, true -- coins the GAME marked Collected (unique CoinID)
 local roundOver = false
 local roundStart = os.clock()
 local sticky, lostSince = nil, nil
@@ -131,6 +140,7 @@ local function getSeg(i)
 end
 
 local colA, colB = Color3.fromRGB(0, 255, 140), Color3.fromRGB(0, 190, 255)
+local frameN = 0
 
 bind(RunService.RenderStepped, function()
 	local t = trace
@@ -141,6 +151,8 @@ bind(RunService.RenderStepped, function()
 		return
 	end
 
+	frameN += 1
+	if frameN % 2 == 0 then return end -- tracer at half rate
 	local up = Vector3.new(0, 0.25, 0)
 	local pts = { Vector3.new(r.Position.X, t.pts[t.idx].Y, r.Position.Z) + up }
 	for i = t.idx, #t.pts do
@@ -229,10 +241,14 @@ local function getMurd()
 end
 
 local roundMod
+local roundModTry = 0
 local function getRoundData()
-	if not roundMod then
+	if not roundMod and os.clock() - roundModTry > 3 then
+		roundModTry = os.clock()
 		local ok, m = pcall(function()
-			return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("CurrentRoundClient"))
+			local mods = ReplicatedStorage:FindFirstChild("Modules")
+			local mod = mods and mods:FindFirstChild("CurrentRoundClient")
+			return mod and require(mod)
 		end)
 		if ok and type(m) == "table" then roundMod = m end
 	end
@@ -274,12 +290,29 @@ local function isShown(o)
 	return true
 end
 
-local function bannerShown()
+-- every TextLabel of PlayerGui, kept in sync by events. The old code walked ALL PlayerGui
+-- descendants (thousands in MM2) every 0.6s = a visible hitch.
+local labelSet, labelPG = {}, nil
+local function trackLabels()
 	local pg = lp:FindFirstChildOfClass("PlayerGui")
-	if not pg then return false end
+	if not pg or labelPG == pg then return pg end
+	labelPG, labelSet = pg, {}
 	for _, o in ipairs(pg:GetDescendants()) do
-		if o:IsA("TextLabel") and o.Text ~= "" then
-			local t = string.upper(o.Text)
+		if o:IsA("TextLabel") then labelSet[o] = true end
+	end
+	bind(pg.DescendantAdded, function(o)
+		if o:IsA("TextLabel") then labelSet[o] = true end
+	end)
+	bind(pg.DescendantRemoving, function(o) labelSet[o] = nil end)
+	return pg
+end
+
+local function bannerShown()
+	if not trackLabels() then return false end
+	for o in pairs(labelSet) do
+		local t = o.Text
+		if t ~= "" and #t < 12 then
+			t = string.upper(t)
 			for _, w in ipairs(kEndTexts) do
 				if t == w and isShown(o) then return true end
 			end
@@ -335,7 +368,38 @@ local function bagsFullGUI()
 	return bagCache.v
 end
 
+-- real coin count from the game HUD (the gold octagon). Falls back to my own counter if the
+-- path differs: FILL: Dex -> PlayerGui.MainGUI.Game.CoinBags.Container.<bag>.CurrencyFrame.Icon.Coins
+local realCache = { t = 0, v = nil }
+local function realCoins()
+	local now = os.clock()
+	if now - realCache.t < 0.3 then return realCache.v end
+	realCache.t = now
+	local v
+	local pg = lp:FindFirstChild("PlayerGui")
+	local main = pg and pg:FindFirstChild("MainGUI")
+	local gg = main and main:FindFirstChild("Game")
+	local bags = gg and gg:FindFirstChild("CoinBags")
+	local container = bags and bags:FindFirstChild("Container")
+	if container then
+		for _, f in ipairs(container:GetChildren()) do
+			if f:IsA("Frame") and f.Visible then
+				local cf = f:FindFirstChild("CurrencyFrame")
+				local icon = cf and cf:FindFirstChild("Icon")
+				local lbl = icon and icon:FindFirstChild("Coins")
+				if lbl and lbl:IsA("TextLabel") then
+					v = tonumber(string.match(lbl.Text, "%d+"))
+					if v then break end
+				end
+			end
+		end
+	end
+	realCache.v = v
+	return v
+end
+
 local function resetRound()
+	attrIds, attrCount, baselinePending = {}, 0, true
 	done, strikes, skip = {}, {}, {}
 	collected = 0
 	roundOver = false
@@ -347,7 +411,9 @@ end
 
 task.spawn(function()
 	local ok, remote = pcall(function()
-		return ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Gameplay"):WaitForChild("CoinsStarted", 15)
+		local rem = ReplicatedStorage:WaitForChild("Remotes", 15)
+		local gp = rem and rem:WaitForChild("Gameplay", 15)
+		return gp and gp:WaitForChild("CoinsStarted", 15)
 	end)
 	if ok and remote then
 		remote.OnClientEvent:Connect(function()
@@ -395,6 +461,93 @@ local function fireTouch(coin)
 	end
 end
 
+-- event-driven coin tracking: containers are scanned ONCE, then kept in sync by
+-- DescendantAdded/Removing. Repeated GetDescendants() scans were the periodic freezes.
+local coinSet, nodeSet, coinArr = {}, {}, {}
+local coinSetCont, coinDirty = nil, true
+local coinConns = {}
+
+local function noteNode(o)
+	local isServer = o.Name == kCoinName and o:IsA("BasePart")
+	if isServer or ((o:IsA("BasePart") or o:IsA("Model")) and string.find(string.lower(o.Name), "coin", 1, true)) then
+		nodeSet[o] = true
+		if isServer then
+			coinSet[o] = true
+			coinDirty = true
+		end
+	end
+end
+
+local function trackCoins(cont)
+	if coinSetCont == cont then return end
+	for _, cn in ipairs(coinConns) do cn:Disconnect() end
+	coinConns = {}
+	coinSetCont, coinSet, nodeSet, coinDirty = cont, {}, {}, true
+	for _, o in ipairs(cont:GetDescendants()) do noteNode(o) end
+	coinConns[1] = cont.DescendantAdded:Connect(noteNode)
+	coinConns[2] = cont.DescendantRemoving:Connect(function(o)
+		nodeSet[o] = nil
+		if coinSet[o] then
+			coinSet[o] = nil
+			coinDirty = true
+		end
+	end)
+end
+
+-- all server coin parts (Coin_Server) at any depth; array is rebuilt only when it changed
+local function containerCoins(cont)
+	trackCoins(cont)
+	if coinDirty then
+		coinArr = {}
+		for c in pairs(coinSet) do coinArr[#coinArr + 1] = c end
+		coinDirty = false
+	end
+	return coinArr
+end
+
+-- PRIMARY coin source = the game's own tag (the hub farm reads exactly this list):
+-- CollectionService "CoinVisual" parts with attributes Collected / Delete / CoinID.
+local tagSet, tagArr, tagDirty = {}, {}, true
+local function addTagged(o)
+	if o:IsA("BasePart") then
+		tagSet[o] = true
+		tagDirty = true
+	end
+end
+for _, o in ipairs(CollectionService:GetTagged(kCoinTag)) do addTagged(o) end
+bind(CollectionService:GetInstanceAddedSignal(kCoinTag), addTagged)
+bind(CollectionService:GetInstanceRemovedSignal(kCoinTag), function(o)
+	if tagSet[o] then
+		tagSet[o] = nil
+		tagDirty = true
+	end
+end)
+
+local function getCoins(cont)
+	if tagDirty then
+		tagArr = {}
+		for c in pairs(tagSet) do tagArr[#tagArr + 1] = c end
+		tagDirty = false
+	end
+	if #tagArr > 0 then return tagArr end
+	return containerCoins(cont) -- fallback: Coin_Server parts inside the container
+end
+
+-- count pickups the way the hub does: coin has Collected attribute -> unique CoinID
+local function updateAttrCount()
+	if #tagArr == 0 then return end
+	for _, c in ipairs(tagArr) do
+		if c:GetAttribute("Collected") then
+			local id = c:GetAttribute("CoinID") or c
+			if not attrIds[id] then
+				attrIds[id] = true
+				if not baselinePending then attrCount += 1 end
+			end
+		end
+	end
+	baselinePending = false
+end
+
 local coinHLs = {}
 local function clearCoinHL()
 	for _, h in pairs(coinHLs) do
@@ -403,57 +556,77 @@ local function clearCoinHL()
 	coinHLs = {}
 end
 
--- green glow on every live coin. Scans the WHOLE container at any nesting depth,
--- works for BaseParts and Models whose name contains "coin". If the map also has
--- separate visual coin parts, they are highlighted instead of the server marks,
--- and the paired server marker decides whether the coin is still there.
-local function refreshCoinHL(cont)
-	local function liveCoin(c)
-		local ref = c
-		if c.Name ~= kCoinName then
-			local par = c.Parent
-			if par and par.Name == kCoinName then
-				ref = par
-			else
-				for _, o in ipairs(par and par:GetChildren() or {}) do
-					if o ~= c and o.Name == kCoinName then
-						ref = o
-						break
-					end
+-- green glow on the nearest live coins. Visual coin parts get the highlight when the map has
+-- them (the paired server marker decides if the coin is still there); pairing is cached per coin.
+local refOf = setmetatable({}, { __mode = "k" })
+local function coinRef(c)
+	local ref = refOf[c]
+	if ref then return ref end
+	ref = c
+	if c.Name ~= kCoinName then
+		local par = c.Parent
+		if par and par.Name == kCoinName then
+			ref = par
+		else
+			for _, o in ipairs(par and par:GetChildren() or {}) do
+				if o ~= c and o.Name == kCoinName then
+					ref = o
+					break
 				end
 			end
 		end
-		return coinAlive(ref) and not done[ref]
 	end
+	refOf[c] = ref
+	return ref
+end
 
-	local list = {}
-	for _, c in ipairs(cont:GetDescendants()) do
-		if (c:IsA("BasePart") or c:IsA("Model")) and string.find(string.lower(c.Name), "coin", 1, true) then
-			list[#list + 1] = c
-		end
-	end
-	local hasVisual = false
-	for _, c in ipairs(list) do
-		if c.Name ~= kCoinName then
-			hasVisual = true
-			break
-		end
-	end
+local function refreshCoinHL(cont, myPos)
+	getCoins(cont) -- keeps both trackers in sync
 	local want = {}
-	for _, c in ipairs(list) do
-		if not (hasVisual and c.Name == kCoinName) and liveCoin(c) then
-			want[c] = true
+	if #tagArr > 0 then
+		-- the real coin parts: highlight them directly
+		for _, c in ipairs(tagArr) do
+			if c.Parent and coinAlive(c) and not done[c] then
+				want[#want + 1] = { c = c, d = (c.Position - myPos).Magnitude }
+			end
+		end
+	else
+		local hasVisual = false
+		for c in pairs(nodeSet) do
+			if c.Name ~= kCoinName then
+				hasVisual = true
+				break
+			end
+		end
+		for c in pairs(nodeSet) do
+			if c.Parent and not (hasVisual and c.Name == kCoinName) then
+				local ref = coinRef(c)
+				if coinAlive(ref) and not done[ref] then
+					local pos = c:IsA("BasePart") and c.Position or c:GetPivot().Position
+					want[#want + 1] = { c = c, d = (pos - myPos).Magnitude }
+				end
+			end
 		end
 	end
+	table.sort(want, function(a, b) return a.d < b.d end)
+
+	local keep = {}
+	for k = 1, math.min(#want, kHLMax) do keep[want[k].c] = true end
+
 	for c, h in pairs(coinHLs) do
-		if not want[c] then
+		if not keep[c] then
 			coinHLs[c] = nil
 			if h and h.Parent then pcall(function() h:Destroy() end) end
 		end
 	end
-	for c in pairs(want) do
+
+	local created = 0
+	for k = 1, math.min(#want, kHLMax) do
+		local c = want[k].c
 		local h = coinHLs[c]
 		if not h or not h.Parent then
+			if created >= kHLPerTick then break end
+			created += 1
 			if h then pcall(function() h:Destroy() end) end
 			h = Instance.new("Highlight")
 			h.Name = "mm2bot_coinhl"
@@ -466,19 +639,6 @@ local function refreshCoinHL(cont)
 			coinHLs[c] = h
 		end
 	end
-end
-
--- all live-able coin parts at ANY depth in the container (cached 0.4s)
-local coinCache = { t = 0, cont = nil, list = {} }
-local function getCoins(cont)
-	local now = os.clock()
-	if coinCache.cont == cont and now - coinCache.t < 0.4 then return coinCache.list end
-	local list = {}
-	for _, c in ipairs(cont:GetDescendants()) do
-		if c.Name == kCoinName and c:IsA("BasePart") then list[#list + 1] = c end
-	end
-	coinCache.cont, coinCache.t, coinCache.list = cont, now, list
-	return list
 end
 
 local function computePath(from, to)
@@ -703,6 +863,49 @@ local function fleeStep(mr, cont)
 	task.wait(0.25)
 end
 
+-- jump over low obstacles: something solid at knee height ahead, but free higher up
+local function needJump(r, toward)
+	local dir = flat(toward - r.Position)
+	if dir.Magnitude < 0.5 then return false end
+	dir = dir.Unit * 3.5
+	local low = workspace:Raycast(r.Position + Vector3.new(0, -1.8, 0), dir, rp)
+	if not low then return false end
+	local high = workspace:Raycast(r.Position + Vector3.new(0, 3.2, 0), dir, rp)
+	return high == nil
+end
+
+-- last resort when there is no path / I'm stuck: walk at the coin and hop (ledges, boxes, sofas)
+local function hopApproach(coin, iAmMurd)
+	local t0, lastJ = os.clock(), 0
+	while os.clock() - t0 < kHopSec do
+		task.wait(0.05)
+		if not enabled or not alive or roundOver then return "off" end
+		local _, hum, r = me()
+		if not hum then return "off" end
+		if not coin.Parent or coin:GetAttribute("Collected") or coin:GetAttribute("Delete") then
+			if (r.Position - coin.Position).Magnitude <= kCountDist then
+				collected += 1
+				done[coin] = true
+				return "got"
+			end
+			return "gone"
+		end
+		if (r.Position - coin.Position).Magnitude < kReachDist then
+			fireTouch(coin) -- confirmation comes from the Collected check at the top of this loop
+		end
+		if not iAmMurd then
+			local _, mr = getMurd()
+			if mr and (mr.Position - r.Position).Magnitude < kFleeRadius then return "flee" end
+		end
+		hum:MoveTo(coin.Position)
+		if os.clock() - lastJ > 0.45 then
+			lastJ = os.clock()
+			hum.Jump = true
+		end
+	end
+	return "stuck"
+end
+
 -- stand on the coin and wait for the server to remove it. Counts only a coin that really vanished.
 -- returns: "got" | "gone" | "flee" | "stuck" | "nopath" | "retarget" | "off"
 local function walkTo(coin, iAmMurd, cont)
@@ -710,7 +913,9 @@ local function walkTo(coin, iAmMurd, cont)
 	if not hum then return "off" end
 	local lastFire = 0
 	local retries = 0
+	local reachTries = 0
 	local lastRetarget = os.clock()
+	local lastJumpChk = 0
 
 	refreshFilter(cont)
 	local function buildPts(from)
@@ -734,7 +939,7 @@ local function walkTo(coin, iAmMurd, cont)
 	end
 
 	local pts, acts = buildPts(r.Position)
-	if not pts then return "nopath" end
+	if not pts then return hopApproach(coin, iAmMurd) end
 	trace = { pts = pts, idx = 1 }
 
 	local i = 1
@@ -768,10 +973,15 @@ local function walkTo(coin, iAmMurd, cont)
 				fireTouch(coin)
 			end
 			if lastDist < kReachDist then
+				-- keep touching until the GAME confirms (Collected attribute / coin gone, handled at the
+				-- top of this loop); give up on this coin after ~0.3s of touches
 				fireTouch(coin)
-				done[coin] = true
-				collected += 1
-				return "got"
+				reachTries += 1
+				if reachTries >= 6 then
+					strikes[coin] = (strikes[coin] or 0) + 1
+					if strikes[coin] >= 3 then done[coin] = true end
+					return "got"
+				end
 			end
 
 			if not iAmMurd then
@@ -793,13 +1003,22 @@ local function walkTo(coin, iAmMurd, cont)
 				hum.Jump = true
 			end
 
+			-- obstacle ahead / coin sits above me: jump
+			if kJump and os.clock() - lastJumpChk > 0.15 then
+				lastJumpChk = os.clock()
+				if needJump(r, pos) then
+					hum.Jump = true
+				elseif coin.Position.Y - r.Position.Y > 2.2 and flat(r.Position - coin.Position).Magnitude < 7 then
+					hum.Jump = true
+				end
+			end
+
 			if flat(r.Position - pos).Magnitude < 2.5 then break end
 
 			if os.clock() - lastT > kStuckSec then
 				if (r.Position - lastPos).Magnitude < 0.5 then
 					retries += 1
-					if retries > 3 then return "stuck"
-					end
+					if retries > 3 then return hopApproach(coin, iAmMurd) end
 					hum.Jump = true
 					task.wait(0.1)
 					local side = Vector3.new(-(pos.Z - r.Position.Z), 0, pos.X - r.Position.X)
@@ -843,12 +1062,9 @@ local function walkTo(coin, iAmMurd, cont)
 		local _, _, r2 = me()
 		if r2 and (r2.Position - coin.Position).Magnitude < kReachDist + 1 then
 			fireTouch(coin)
-			done[coin] = true
-			collected += 1
-			return "got"
 		end
 		strikes[coin] = (strikes[coin] or 0) + 1
-		if strikes[coin] >= 2 then done[coin] = true end
+		if strikes[coin] >= 3 then done[coin] = true end
 	end
 	return "got"
 end
@@ -1097,11 +1313,15 @@ task.spawn(function()
 		end
 
 		local nowHL = os.clock()
-		if kCoinHighlight and cont and nowHL - lastHL > 0.5 then
+		if kCoinHighlight and cont and nowHL - lastHL > kHLEvery then
 			lastHL = nowHL
-			pcall(refreshCoinHL, cont)
+			pcall(refreshCoinHL, cont, r.Position)
 		end
 
+		updateAttrCount()
+		local ac = (#tagArr > 0) and attrCount or nil -- pickups confirmed by the game (Collected attribute)
+		local rc = realCoins()                          -- HUD number, when readable
+		local have = (ac or rc) and math.max(ac or 0, rc or 0) or collected
 		local md = mr and (mr.Position - r.Position).Magnitude
 		if mr and (md < kFleeRadius or (fleeing and md < kFleeRadius + kFleeHyst)) then
 			fleeing = true
@@ -1109,10 +1329,10 @@ task.spawn(function()
 			setStatus("dodging")
 			trace = nil
 			pcall(fleeStep, mr, cont)
-		elseif collected >= kBagSize or bagsFullGUI() then
+		elseif have >= kBagSize or bagsFullGUI() then
 			fleeing = false
 			hum.WalkSpeed = 16
-			setStatus(string.format("bag full n=%d", collected))
+			setStatus(string.format("bag full n=%d", have))
 			trace = nil
 			hum:MoveTo(r.Position) -- idle till round ends
 		else
@@ -1129,7 +1349,7 @@ task.spawn(function()
 				end
 			end
 			if coin then
-				setStatus(string.format("farming %d/%d", collected, kBagSize))
+				setStatus(string.format("farming %d/%d", have, kBagSize))
 				hum.WalkSpeed = kFarmSpeed
 				task.wait(rng:NextNumber(0, 0.1))
 				local ok, res = pcall(walkTo, coin, iAmMurd, cont)
@@ -1157,6 +1377,7 @@ end)
 
 env.__mm2bot_cleanup = function()
 	alive = false
+	for _, cn in ipairs(coinConns) do cn:Disconnect() end
 	enabled = false
 	clearCoinHL()
 	for _, c in ipairs(conns) do c:Disconnect() end
