@@ -7,6 +7,7 @@ local Players = game:GetService("Players")
 local PathfindingService = game:GetService("PathfindingService")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
 
 local lp = Players.LocalPlayer
@@ -44,6 +45,17 @@ local kMurdHighlight = true
 local kCoinHighlight = true             -- green glow highlight on every live coin
 local kFarmSpeed     = 17               -- walk speed while farming/fleeing (16 = normal)
 local kSnapEdge      = false            -- button snaps to nearest screen edge after dragging
+local kBrain         = true             -- utility "AI" coin picker (false = plain nearest-by-walking-cost)
+local kWCost         = 1.0              -- weight: walking cost (studs)
+local kWCluster      = 2.5              -- bonus per other coin within kClusterR of the candidate
+local kClusterR      = 16
+local kWLook         = 0.5              -- lookahead: penalty per stud to the NEXT nearest coin (avoids dead-end picks); 0 = off
+local kWMomentum     = 6                -- bonus for coins in the direction I'm already moving (less zigzag)
+local kWFail         = 30               -- penalty per remembered failure (stuck / no path) near the coin
+local kFailCell      = 12               -- failure memory cell size, studs
+local kWDanger       = 40               -- penalty scale for coins near the murderer's PREDICTED position
+local kDangerR       = 45               -- murderer influence radius
+local kPredictSec    = 1.2              -- murderer position is extrapolated this far ahead
 local kDebug         = true
 
 -- re-exec cleanup (running the script twice replaces the old one)
@@ -66,6 +78,8 @@ local roundStart = os.clock()
 local sticky, lostSince = nil, nil
 local murdCache = { t = 0, p = nil, r = nil }
 local trace = nil -- { pts = {Vector3}, idx = number }
+local failMap = {}
+local murdTrack = { pos = nil, t = 0, vel = Vector3.zero }
 local hl
 local gui
 local setStatus, refreshUI, toggle
@@ -79,6 +93,46 @@ local function me()
 end
 
 local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+
+-- brain memory: smoothed murderer velocity + cells where I got stuck this round
+local function trackMurd(mr)
+	if not mr then
+		murdTrack.pos, murdTrack.vel = nil, Vector3.zero
+		return
+	end
+	local now, p = os.clock(), mr.Position
+	local dt = now - murdTrack.t
+	if murdTrack.pos and dt <= 0.02 then return end
+	if murdTrack.pos and dt < 1 then
+		local v = flat(p - murdTrack.pos) / dt
+		if v.Magnitude > 40 then v = v.Unit * 40 end -- teleport / respawn spike
+		murdTrack.vel = murdTrack.vel:Lerp(v, 0.4)
+	else
+		murdTrack.vel = Vector3.zero
+	end
+	murdTrack.pos, murdTrack.t = p, now
+end
+
+local function murdAhead(sec, fallback)
+	if not murdTrack.pos then return fallback end
+	return murdTrack.pos + murdTrack.vel * sec
+end
+
+local function noteFail(p)
+	local k = math.floor(p.X / kFailCell) .. ":" .. math.floor(p.Z / kFailCell)
+	failMap[k] = (failMap[k] or 0) + 1
+end
+
+local function failNear(p)
+	local cx, cz = math.floor(p.X / kFailCell), math.floor(p.Z / kFailCell)
+	local n = 0
+	for dx = -1, 1 do
+		for dz = -1, 1 do
+			n = n + (failMap[(cx + dx) .. ":" .. (cz + dz)] or 0)
+		end
+	end
+	return n
+end
 
 -- closest distance from point p to segment a-b on the XZ plane
 local function segDist(a, b, p)
@@ -392,6 +446,8 @@ end
 
 local function resetRound()
 	done, strikes, skip = {}, {}, {}
+	failMap = {}
+	murdTrack.pos, murdTrack.vel = nil, Vector3.zero
 	collected = 0
 	roundOver = false
 	roundStart = os.clock()
@@ -654,7 +710,12 @@ local function pickCoin(cont, myPos)
 	table.sort(cands, function(a, b) return a.est < b.est end)
 
 	refreshFilter(cont)
-	local best, bestCost
+	local _, _, myR = me()
+	local vel = myR and flat(myR.AssemblyLinearVelocity) or Vector3.zero
+	local heading = vel.Magnitude > 2 and vel.Unit or nil
+	local mp = kBrain and murdAhead(kPredictSec, nil) or nil
+
+	local best, bestScore
 	local budget = kPathChecks
 	for k = 1, math.min(#cands, kShortlist) do
 		local c = cands[k].c
@@ -668,7 +729,32 @@ local function pickCoin(cont, myPos)
 		else
 			cost = cands[k].est * 2 -- no budget left: pessimistic guess
 		end
-		if not bestCost or cost < bestCost then best, bestCost = c, cost end
+
+		-- utility score, LOWER wins: walking cost minus cluster/momentum bonuses plus danger/failure/dead-end penalties
+		local score = cost * kWCost
+		if kBrain then
+			local cp = c.Position
+			local near, nextD = 0, math.huge
+			for _, o in ipairs(cands) do
+				if o.c ~= c then
+					local d = flat(o.c.Position - cp).Magnitude
+					if d < kClusterR then near += 1 end
+					if d < nextD then nextD = d end
+				end
+			end
+			score -= near * kWCluster
+			if nextD < math.huge then score += nextD * kWLook end
+			score += failNear(cp) * kWFail
+			if heading then
+				local to = flat(cp - myPos)
+				if to.Magnitude > 1 then score -= heading:Dot(to.Unit) * kWMomentum end
+			end
+			if mp then
+				score += math.max(0, 1 - flat(cp - mp).Magnitude / kDangerR) * kWDanger
+				if segDist(myPos, cp, mp) < kPathDanger then score += kWDanger end
+			end
+		end
+		if not bestScore or score < bestScore then best, bestScore = c, score end
 	end
 	return best or cands[1].c
 end
@@ -734,7 +820,7 @@ local function fleeStep(mr, cont)
 	local _, hum, r = me()
 	if not hum then return end
 	refreshFilter(cont)
-	local my, mpos = r.Position, mr.Position
+	local my, mpos = r.Position, murdAhead(0.5, mr.Position)
 	local myD = flat(my - mpos).Magnitude
 
 	local best, bestScore
@@ -1245,6 +1331,7 @@ task.spawn(function()
 			hl:Destroy()
 			hl = nil
 		end
+		trackMurd(mr)
 		if mp ~= lastMurd then
 			lastMurd = mp
 			if kDebug and mp then print("[bot] murderer: " .. mp.Name) end
@@ -1291,10 +1378,12 @@ task.spawn(function()
 				if not ok then
 					done[coin] = true
 				elseif res == "stuck" then
+					noteFail(coin.Position)
 					strikes[coin] = (strikes[coin] or 0) + 1
 					skip[coin] = os.clock() + 2
 					if strikes[coin] >= 2 then done[coin] = true end -- unreachable, skip
 				elseif res == "nopath" then
+					noteFail(coin.Position)
 					skip[coin] = os.clock() + 2
 					strikes[coin] = (strikes[coin] or 0) + 1
 					if strikes[coin] >= 2 then done[coin] = true end -- truly unreachable this round
