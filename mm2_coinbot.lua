@@ -1,4 +1,4 @@
--- MM2 coin bot v4
+-- MM2 coin bot v5: always the nearest coin, shortest route (straight shot + path smoothing), coin ESP.
 -- Luau (executor): continue and += used, task library, no goto.
 -- Math convention: Roblox right-handed, Y up, "flat" = XZ plane, angles in radians.
 -- Toggle: button or RightControl.
@@ -26,9 +26,9 @@ local kPathDanger    = 14               -- reject a route that passes this close
 local kReachDist     = 5
 local kCountDist     = 7                -- a vanished coin counts only if I was this close
 local kStuckSec      = 1.0
-local kAgentRadius   = 3.5              -- bigger = path stays further from walls (falls back to 2)
+local kAgentRadius   = 2                -- SMALL radius = shortest routes (big radius makes wide detours); falls back to 1
+local kMaxDirect     = 60               -- walk straight at the coin when closer than this and the line is clear
 local kWallProbe     = 7                -- how far to look for walls around a point
-local kMaxNudge      = 4                -- max sideways shift of a waypoint away from a wall
 local kDrawPath      = true
 local kMurdHighlight = true
 local kCoinHighlight = true             -- green glow highlight on every live coin
@@ -89,8 +89,9 @@ local rp = RaycastParams.new()
 rp.FilterType = Enum.RaycastFilterType.Exclude
 rp.RespectCanCollide = true
 
-local function refreshFilter()
+local function refreshFilter(cont)
 	local list = { lineFolder }
+	if cont then list[#list + 1] = cont end -- coins themselves must not count as walls
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p.Character then list[#list + 1] = p.Character end
 	end
@@ -397,37 +398,67 @@ local function clearCoinHL()
 	coinHLs = {}
 end
 
+-- green glow on every live coin. Scans the WHOLE container at any nesting depth,
+-- works for BaseParts and Models whose name contains "coin". If the map also has
+-- separate visual coin parts, they are highlighted instead of the server marks,
+-- and the paired server marker decides whether the coin is still there.
 local function refreshCoinHL(cont)
+	local function liveCoin(c)
+		local ref = c
+		if c.Name ~= kCoinName then
+			local par = c.Parent
+			if par and par.Name == kCoinName then
+				ref = par
+			else
+				for _, o in ipairs(par and par:GetChildren() or {}) do
+					if o ~= c and o.Name == kCoinName then
+						ref = o
+						break
+					end
+				end
+			end
+		end
+		return coinAlive(ref) and not done[ref]
+	end
+
+	local list = {}
+	for _, c in ipairs(cont:GetDescendants()) do
+		if (c:IsA("BasePart") or c:IsA("Model")) and string.find(string.lower(c.Name), "coin", 1, true) then
+			list[#list + 1] = c
+		end
+	end
 	local hasVisual = false
-	for _, c in ipairs(cont:GetChildren()) do
-		if c:IsA("BasePart") and c.Name ~= kCoinName and string.find(c.Name, "Coin") == 1 then
+	for _, c in ipairs(list) do
+		if c.Name ~= kCoinName then
 			hasVisual = true
 			break
 		end
 	end
-	for _, c in ipairs(cont:GetChildren()) do
-		if c:IsA("BasePart") and string.find(c.Name, "Coin") == 1 and not (hasVisual and c.Name == kCoinName) then
-			local alive = coinAlive(c) and not done[c]
-			local h = coinHLs[c]
-			if alive and not h then
-				h = Instance.new("Highlight")
-				h.Name = "mm2bot_coinhl"
-				h.FillColor = Color3.fromRGB(60, 255, 120)
-				h.OutlineColor = Color3.fromRGB(255, 255, 255)
-				h.FillTransparency = 0.25
-				h.OutlineTransparency = 0
-				h.Parent = c
-				coinHLs[c] = h
-			elseif not alive and h then
-				pcall(function() h:Destroy() end)
-				coinHLs[c] = nil
-			end
+	local want = {}
+	for _, c in ipairs(list) do
+		if not (hasVisual and c.Name == kCoinName) and liveCoin(c) then
+			want[c] = true
 		end
 	end
 	for c, h in pairs(coinHLs) do
-		if not c.Parent or not h.Parent then
+		if not want[c] then
 			coinHLs[c] = nil
 			if h and h.Parent then pcall(function() h:Destroy() end) end
+		end
+	end
+	for c in pairs(want) do
+		local h = coinHLs[c]
+		if not h or not h.Parent then
+			if h then pcall(function() h:Destroy() end) end
+			h = Instance.new("Highlight")
+			h.Name = "mm2bot_coinhl"
+			h.FillColor = Color3.fromRGB(60, 255, 120)
+			h.OutlineColor = Color3.fromRGB(255, 255, 255)
+			h.FillTransparency = 0.25
+			h.OutlineTransparency = 0
+			h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			h.Parent = c
+			coinHLs[c] = h
 		end
 	end
 end
@@ -450,32 +481,62 @@ local function pickCoin(cont, myPos)
 	return best
 end
 
--- shift a waypoint sideways to the middle of the corridor (away from walls)
-local function nudge(pos, dir)
-	local fl = flat(dir)
-	if fl.Magnitude < 0.05 then return pos end
-	local perp = Vector3.new(-fl.Z, 0, fl.X).Unit
-	local o = pos + Vector3.new(0, 2.5, 0)
-	local l = workspace:Raycast(o, -perp * kWallProbe, rp)
-	local r = workspace:Raycast(o, perp * kWallProbe, rp)
-	local ld = l and l.Distance or kWallProbe
-	local rd = r and r.Distance or kWallProbe
-	local shift = math.clamp((rd - ld) * 0.5, -kMaxNudge, kMaxNudge)
-	local np = pos + perp * shift
-	-- only keep the shift if there is still floor at the same height
-	local g = workspace:Raycast(np + Vector3.new(0, 3, 0), Vector3.new(0, -8, 0), rp)
-	if not g or math.abs(g.Position.Y - pos.Y) > 1.5 then return pos end
-	return np
-end
-
 local function computePath(from, to)
-	for _, rad in ipairs({ kAgentRadius, 2 }) do
+	for _, rad in ipairs({ kAgentRadius, 1 }) do
 		local path = PathfindingService:CreatePath({ AgentRadius = rad, AgentHeight = 5, AgentCanJump = true })
 		local ok = pcall(function() path:ComputeAsync(from, to) end)
 		if ok and path.Status == Enum.PathStatus.Success then
 			return path:GetWaypoints()
 		end
 	end
+end
+
+-- true when I can walk from a to b in a straight line: floor height is probed at
+-- both ends, three horizontal rays at 1 / 2 / 3 studs ABOVE THE FLOOR find nothing
+-- solid on the way (walls, railings, furniture), and there is still floor under
+-- the middle of the segment (no pits or broken floors)
+local function clearWalk(a, b)
+	local d = flat(b - a).Magnitude
+	if d < 0.1 then return true end
+	if d > kMaxDirect then return false end
+	local ga = workspace:Raycast(a + Vector3.new(0, 3, 0), Vector3.new(0, -10, 0), rp)
+	local gb = workspace:Raycast(b + Vector3.new(0, 3, 0), Vector3.new(0, -10, 0), rp)
+	if not ga or not gb then return false end
+	local ya, yb = ga.Position.Y, gb.Position.Y
+	if math.abs(ya - yb) > 6 then return false end -- different floors -> let pathfinding do it
+	local ax, az, bx, bz = a.X, a.Z, b.X, b.Z
+	for _, h in ipairs({ 1, 2, 3 }) do
+		local o = Vector3.new(ax, ya + h, az)
+		if workspace:Raycast(o, Vector3.new(bx - ax, yb - ya, bz - az), rp) then return false end
+	end
+	for i = 1, 3 do
+		local t = i * 0.25
+		local p = Vector3.new(ax + (bx - ax) * t, ya + (yb - ya) * t, az + (bz - az) * t)
+		local g = workspace:Raycast(p + Vector3.new(0, 3, 0), Vector3.new(0, -10, 0), rp)
+		if not g or math.abs(g.Position.Y - p.Y) > 3.5 then return false end
+	end
+	return true
+end
+
+-- string-pulling: drop every waypoint I can skip by walking a straight line
+-- instead. Jump waypoints are hard points: they are visited, never smoothed past.
+local function smoothPts(from, pts, acts)
+	local out, outA = {}, {}
+	local cur = from
+	local i = 1
+	while i <= #pts do
+		local j = i
+		for k = i, #pts do
+			if not clearWalk(cur, pts[k]) then break end
+			j = k
+			if acts[k] == Enum.PathWaypointAction.Jump then break end
+		end
+		out[#out + 1] = pts[j]
+		outA[#outA + 1] = acts[j]
+		cur = pts[j]
+		i = j + 1
+	end
+	return out, outA
 end
 
 -- flee: pick a ground point around me that is clear of walls, farther from the murderer,
@@ -500,7 +561,7 @@ end
 local function fleeStep(mr, cont)
 	local _, hum, r = me()
 	if not hum then return end
-	refreshFilter()
+	refreshFilter(cont)
 	local my, mpos = r.Position, mr.Position
 	local myD = flat(my - mpos).Magnitude
 
@@ -571,38 +632,32 @@ local function fleeStep(mr, cont)
 end
 
 -- stand on the coin and wait for the server to remove it. Counts only a coin that really vanished.
--- returns "got" | "ghost" | "off"
 -- returns: "got" | "gone" | "flee" | "stuck" | "nopath" | "off"
--- returns: "got" | "gone" | "flee" | "stuck" | "nopath" | "off"
-local function walkTo(coin, iAmMurd)
+local function walkTo(coin, iAmMurd, cont)
 	local _, hum, r = me()
 	if not hum then return "off" end
 	local lastFire = 0
 	local retries = 0
 
-	refreshFilter()
+	refreshFilter(cont)
 	local function buildPts(from)
+		-- straight shot: nothing between me and the coin -> walk there, no pathfinding
 		local delta0 = coin.Position - from
-		if flat(delta0).Magnitude < 40 then
-			local blocked0 = workspace:Raycast(from + Vector3.new(0, 2, 0), delta0, rp)
-			if not blocked0 then
-				return { coin.Position }, { Enum.PathWaypointAction.Walk }
-			end
+		if flat(delta0).Magnitude <= kMaxDirect and clearWalk(from, coin.Position) then
+			return { coin.Position }, { Enum.PathWaypointAction.Walk }
 		end
 		local wps = computePath(from, coin.Position)
+		if not wps then return nil end
 		local p, a = {}, {}
-		if wps then
-			for i, wp in ipairs(wps) do
-				local pos = wp.Position
-				if i > 1 and i < #wps and wp.Action ~= Enum.PathWaypointAction.Jump then
-					pos = nudge(pos, wps[i + 1].Position - wps[i - 1].Position)
-				end
-				p[i], a[i] = pos, wp.Action
-			end
-		else
-			return nil
+		for i, wp in ipairs(wps) do
+			p[i], a[i] = wp.Position, wp.Action
 		end
-		return p, a
+		local sp, sa = smoothPts(from, p, a)
+		if #sp > 1 and (sp[1] - from).Magnitude < 3 then
+			table.remove(sp, 1)
+			table.remove(sa, 1)
+		end
+		return sp, sa
 	end
 
 	local pts, acts = buildPts(r.Position)
@@ -683,8 +738,22 @@ local function walkTo(coin, iAmMurd)
 				end
 			end
 		end
-		if repath then i = 0 end
-		i += 1
+		if repath then
+			i = 1 -- pts were rebuilt by the stuck handler
+		elseif i < #pts then
+			-- corner cut: re-smooth the remaining waypoints from where I stand now
+			local tail, tailA = {}, {}
+			for k = i + 1, #pts do
+				tail[#tail + 1] = pts[k]
+				tailA[#tailA + 1] = acts[k]
+			end
+			local sp, sa = smoothPts(r.Position, tail, tailA)
+			pts, acts = sp, sa
+			trace.pts, trace.idx = pts, 1
+			i = 1
+		else
+			i += 1
+		end
 	end
 
 	-- last waypoint reached: count if standing on it, else strike out unreachable coins
@@ -946,7 +1015,7 @@ task.spawn(function()
 		end
 
 		local nowHL = os.clock()
-		if kCoinHighlight and cont and nowHL - lastHL > 1 then
+		if kCoinHighlight and cont and nowHL - lastHL > 0.5 then
 			lastHL = nowHL
 			pcall(refreshCoinHL, cont)
 		end
@@ -981,7 +1050,7 @@ task.spawn(function()
 				setStatus(string.format("farming %d/%d", collected, kBagSize))
 				hum.WalkSpeed = kFarmSpeed
 				task.wait(rng:NextNumber(0, 0.1))
-				local ok, res = pcall(walkTo, coin, iAmMurd)
+				local ok, res = pcall(walkTo, coin, iAmMurd, cont)
 				if not ok then
 					done[coin] = true
 				elseif res == "stuck" then
