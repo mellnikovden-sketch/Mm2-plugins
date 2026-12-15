@@ -1,4 +1,4 @@
--- MM2 coin bot v5: always the nearest coin, shortest route (straight shot + path smoothing), coin ESP.
+-- MM2 coin bot v6: nearest coin by REAL walking cost (not 3D distance), live retarget, coin ESP.
 -- Luau (executor): continue and += used, task library, no goto.
 -- Math convention: Roblox right-handed, Y up, "flat" = XZ plane, angles in radians.
 -- Toggle: button or RightControl.
@@ -29,6 +29,11 @@ local kStuckSec      = 1.0
 local kAgentRadius   = 2                -- SMALL radius = shortest routes (big radius makes wide detours); falls back to 1
 local kMaxDirect     = 60               -- walk straight at the coin when closer than this and the line is clear
 local kWallProbe     = 7                -- how far to look for walls around a point
+local kSameLevel     = 5                -- coin Y within this of my Y = same floor (straight walk allowed)
+local kShortlist     = 6                -- how many nearest-looking coins get a real walking-cost check
+local kPathChecks    = 3                -- max pathfinding calls per pick (the rest use a pessimistic estimate)
+local kRetargetMax   = 22               -- while walking, look for a closer coin within this flat distance
+local kRetargetRatio = 0.6              -- switch only if the new coin is this much closer than the rest of my route
 local kDrawPath      = true
 local kMurdHighlight = true
 local kCoinHighlight = true             -- green glow highlight on every live coin
@@ -463,22 +468,17 @@ local function refreshCoinHL(cont)
 	end
 end
 
--- mPos is a Vector3 (murderer position) or nil
--- ALWAYS the nearest coin: pure distance, tiny jitter so picks look human.
--- Murderer safety is handled ONLY by flee (he close to me): any distance bias or route
--- banning made the bot skip the nearest coin, which is exactly what you complained about.
-local function pickCoin(cont, myPos)
-	local best, bestScore
+-- all live-able coin parts at ANY depth in the container (cached 0.4s)
+local coinCache = { t = 0, cont = nil, list = {} }
+local function getCoins(cont)
 	local now = os.clock()
-	for _, c in ipairs(cont:GetChildren()) do
-		if c.Name == kCoinName and c:IsA("BasePart") and not done[c] and not (skip[c] and skip[c] > now) and coinAlive(c) then
-			local score = (c.Position - myPos).Magnitude + rng:NextNumber(0, 1)
-			if not bestScore or score < bestScore then
-				best, bestScore = c, score
-			end
-		end
+	if coinCache.cont == cont and now - coinCache.t < 0.4 then return coinCache.list end
+	local list = {}
+	for _, c in ipairs(cont:GetDescendants()) do
+		if c.Name == kCoinName and c:IsA("BasePart") then list[#list + 1] = c end
 	end
-	return best
+	coinCache.cont, coinCache.t, coinCache.list = cont, now, list
+	return list
 end
 
 local function computePath(from, to)
@@ -516,6 +516,80 @@ local function clearWalk(a, b)
 		if not g or math.abs(g.Position.Y - p.Y) > 3.5 then return false end
 	end
 	return true
+end
+
+local function pathLen(from, wps)
+	local len, prev = 0, from
+	for _, wp in ipairs(wps) do
+		len += (wp.Position - prev).Magnitude
+		prev = wp.Position
+	end
+	return len
+end
+
+-- remaining route length from `from` through pts[i..]
+local function routeLeft(from, pts, i)
+	local len, prev = 0, from
+	for k = i, #pts do
+		len += (pts[k] - prev).Magnitude
+		prev = pts[k]
+	end
+	return len
+end
+
+-- NEAREST coin by real walking cost. 3D distance lies in buildings: a coin 6 studs up
+-- (other floor) beats a coin 10 studs away on my floor, and then I run up the stairs.
+-- 1) shortlist by flat distance + height penalty  2) cost = straight walk if the way is
+-- clear on my floor, else the real pathfinding length  3) cheapest wins.
+-- Murderer safety is handled ONLY by flee.
+local function pickCoin(cont, myPos)
+	local now = os.clock()
+	local cands = {}
+	for _, c in ipairs(getCoins(cont)) do
+		if not done[c] and not (skip[c] and skip[c] > now) and coinAlive(c) then
+			local d = flat(c.Position - myPos).Magnitude
+			local dy = math.abs(c.Position.Y - myPos.Y)
+			cands[#cands + 1] = { c = c, est = d + dy * 3 + rng:NextNumber(0, 1) }
+		end
+	end
+	if #cands == 0 then return nil end
+	table.sort(cands, function(a, b) return a.est < b.est end)
+
+	refreshFilter(cont)
+	local best, bestCost
+	local budget = kPathChecks
+	for k = 1, math.min(#cands, kShortlist) do
+		local c = cands[k].c
+		local cost
+		if math.abs(c.Position.Y - myPos.Y) < kSameLevel and clearWalk(myPos, c.Position) then
+			cost = flat(c.Position - myPos).Magnitude
+		elseif budget > 0 then
+			budget -= 1
+			local wps = computePath(myPos, c.Position)
+			cost = wps and pathLen(myPos, wps) or math.huge
+		else
+			cost = cands[k].est * 2 -- no budget left: pessimistic guess
+		end
+		if not bestCost or cost < bestCost then best, bestCost = c, cost end
+	end
+	return best or cands[1].c
+end
+
+-- while walking: a clearly closer coin on my floor with a free straight line?
+local function betterCoin(cont, myPos, cur, remain)
+	local now = os.clock()
+	local best, bestD
+	for _, c in ipairs(getCoins(cont)) do
+		if c ~= cur and not done[c] and not (skip[c] and skip[c] > now) and coinAlive(c) then
+			local d = flat(c.Position - myPos).Magnitude
+			if d < kRetargetMax and d < remain * kRetargetRatio
+				and math.abs(c.Position.Y - myPos.Y) < kSameLevel
+				and (not bestD or d < bestD) and clearWalk(myPos, c.Position) then
+				best, bestD = c, d
+			end
+		end
+	end
+	return best
 end
 
 -- string-pulling: drop every waypoint I can skip by walking a straight line
@@ -597,9 +671,7 @@ local function fleeStep(mr, cont)
 
 	-- fallback: path toward the coin farthest from the murderer, only if the route avoids him
 	local list = {}
-	for _, c in ipairs(cont:GetChildren()) do
-		if c.Name == kCoinName and c:IsA("BasePart") then list[#list + 1] = c end
-	end
+	for _, c in ipairs(getCoins(cont)) do list[#list + 1] = c end
 	table.sort(list, function(a, b)
 		return flat(a.Position - mpos).Magnitude > flat(b.Position - mpos).Magnitude
 	end)
@@ -632,12 +704,13 @@ local function fleeStep(mr, cont)
 end
 
 -- stand on the coin and wait for the server to remove it. Counts only a coin that really vanished.
--- returns: "got" | "gone" | "flee" | "stuck" | "nopath" | "off"
+-- returns: "got" | "gone" | "flee" | "stuck" | "nopath" | "retarget" | "off"
 local function walkTo(coin, iAmMurd, cont)
 	local _, hum, r = me()
 	if not hum then return "off" end
 	local lastFire = 0
 	local retries = 0
+	local lastRetarget = os.clock()
 
 	refreshFilter(cont)
 	local function buildPts(from)
@@ -704,6 +777,15 @@ local function walkTo(coin, iAmMurd, cont)
 			if not iAmMurd then
 				local _, mr = getMurd()
 				if mr and (mr.Position - r.Position).Magnitude < kFleeRadius then return "flee" end
+			end
+
+			-- a clearly closer coin appeared next to me: drop this route and take it
+			if os.clock() - lastRetarget > 0.5 then
+				lastRetarget = os.clock()
+				if betterCoin(cont, r.Position, coin, routeLeft(r.Position, pts, i)) then
+					if kDebug then print("[bot] retarget: closer coin") end
+					return "retarget"
+				end
 			end
 
 			-- jump when the next waypoint sits above me (stairs, ledges, sofas)
@@ -1038,8 +1120,8 @@ task.spawn(function()
 			local coin = pickCoin(cont, r.Position)
 			if not coin then
 				-- alive coins exist but all on cooldown: wipe cooldowns and keep moving
-				for _, c in ipairs(cont:GetChildren()) do
-					if c.Name == kCoinName and c:IsA("BasePart") and coinAlive(c) and not done[c] then
+				for _, c in ipairs(getCoins(cont)) do
+					if coinAlive(c) and not done[c] then
 						skip = {}
 						coin = pickCoin(cont, r.Position)
 						break
