@@ -1,4 +1,4 @@
--- MM2 coin bot v8: v7 + real coin list (CollectionService tag "CoinVisual", like the hub farm), pickup confirmed by the Collected attribute.
+-- MM2 coin bot v7: v6 + real bag counter, jumping (obstacles/high coins/hop fallback), no periodic freezes.
 -- Luau (executor): continue and += used, task library, no goto.
 -- Math convention: Roblox right-handed, Y up, "flat" = XZ plane, angles in radians.
 -- Toggle: button or RightControl.
@@ -8,8 +8,6 @@ local PathfindingService = game:GetService("PathfindingService")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
-local CollectionService = game:GetService("CollectionService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local lp = Players.LocalPlayer
 local rng = Random.new()
@@ -41,7 +39,6 @@ local kHopSec        = 3                -- last-resort "hop at the coin" time wh
 local kHLMax         = 24               -- max coin highlights at once (nearest first; Roblox caps ~31 anyway)
 local kHLPerTick     = 6                -- max NEW highlights per refresh (no frame spikes)
 local kHLEvery       = 0.7              -- coin highlight refresh interval
-local kCoinTag       = "CoinVisual"     -- tag of the real coin parts (hub farm: CollectionService:GetTagged("CoinVisual"))
 local kDrawPath      = true
 local kMurdHighlight = true
 local kCoinHighlight = true             -- green glow highlight on every live coin
@@ -64,7 +61,6 @@ if env.__mm2bot_cleanup then pcall(env.__mm2bot_cleanup) end
 local enabled = false
 local collected = 0
 local done, strikes, skip = {}, {}, {}
-local attrIds, attrCount, baselinePending = {}, 0, true -- coins the GAME marked Collected (unique CoinID)
 local roundOver = false
 local roundStart = os.clock()
 local sticky, lostSince = nil, nil
@@ -241,14 +237,10 @@ local function getMurd()
 end
 
 local roundMod
-local roundModTry = 0
 local function getRoundData()
-	if not roundMod and os.clock() - roundModTry > 3 then
-		roundModTry = os.clock()
+	if not roundMod then
 		local ok, m = pcall(function()
-			local mods = ReplicatedStorage:FindFirstChild("Modules")
-			local mod = mods and mods:FindFirstChild("CurrentRoundClient")
-			return mod and require(mod)
+			return require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("CurrentRoundClient"))
 		end)
 		if ok and type(m) == "table" then roundMod = m end
 	end
@@ -399,7 +391,6 @@ local function realCoins()
 end
 
 local function resetRound()
-	attrIds, attrCount, baselinePending = {}, 0, true
 	done, strikes, skip = {}, {}, {}
 	collected = 0
 	roundOver = false
@@ -411,9 +402,7 @@ end
 
 task.spawn(function()
 	local ok, remote = pcall(function()
-		local rem = ReplicatedStorage:WaitForChild("Remotes", 15)
-		local gp = rem and rem:WaitForChild("Gameplay", 15)
-		return gp and gp:WaitForChild("CoinsStarted", 15)
+		return ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Gameplay"):WaitForChild("CoinsStarted", 15)
 	end)
 	if ok and remote then
 		remote.OnClientEvent:Connect(function()
@@ -495,7 +484,7 @@ local function trackCoins(cont)
 end
 
 -- all server coin parts (Coin_Server) at any depth; array is rebuilt only when it changed
-local function containerCoins(cont)
+local function getCoins(cont)
 	trackCoins(cont)
 	if coinDirty then
 		coinArr = {}
@@ -503,49 +492,6 @@ local function containerCoins(cont)
 		coinDirty = false
 	end
 	return coinArr
-end
-
--- PRIMARY coin source = the game's own tag (the hub farm reads exactly this list):
--- CollectionService "CoinVisual" parts with attributes Collected / Delete / CoinID.
-local tagSet, tagArr, tagDirty = {}, {}, true
-local function addTagged(o)
-	if o:IsA("BasePart") then
-		tagSet[o] = true
-		tagDirty = true
-	end
-end
-for _, o in ipairs(CollectionService:GetTagged(kCoinTag)) do addTagged(o) end
-bind(CollectionService:GetInstanceAddedSignal(kCoinTag), addTagged)
-bind(CollectionService:GetInstanceRemovedSignal(kCoinTag), function(o)
-	if tagSet[o] then
-		tagSet[o] = nil
-		tagDirty = true
-	end
-end)
-
-local function getCoins(cont)
-	if tagDirty then
-		tagArr = {}
-		for c in pairs(tagSet) do tagArr[#tagArr + 1] = c end
-		tagDirty = false
-	end
-	if #tagArr > 0 then return tagArr end
-	return containerCoins(cont) -- fallback: Coin_Server parts inside the container
-end
-
--- count pickups the way the hub does: coin has Collected attribute -> unique CoinID
-local function updateAttrCount()
-	if #tagArr == 0 then return end
-	for _, c in ipairs(tagArr) do
-		if c:GetAttribute("Collected") then
-			local id = c:GetAttribute("CoinID") or c
-			if not attrIds[id] then
-				attrIds[id] = true
-				if not baselinePending then attrCount += 1 end
-			end
-		end
-	end
-	baselinePending = false
 end
 
 local coinHLs = {}
@@ -581,30 +527,22 @@ local function coinRef(c)
 end
 
 local function refreshCoinHL(cont, myPos)
-	getCoins(cont) -- keeps both trackers in sync
+	trackCoins(cont)
+	local hasVisual = false
+	for c in pairs(nodeSet) do
+		if c.Name ~= kCoinName then
+			hasVisual = true
+			break
+		end
+	end
+
 	local want = {}
-	if #tagArr > 0 then
-		-- the real coin parts: highlight them directly
-		for _, c in ipairs(tagArr) do
-			if c.Parent and coinAlive(c) and not done[c] then
-				want[#want + 1] = { c = c, d = (c.Position - myPos).Magnitude }
-			end
-		end
-	else
-		local hasVisual = false
-		for c in pairs(nodeSet) do
-			if c.Name ~= kCoinName then
-				hasVisual = true
-				break
-			end
-		end
-		for c in pairs(nodeSet) do
-			if c.Parent and not (hasVisual and c.Name == kCoinName) then
-				local ref = coinRef(c)
-				if coinAlive(ref) and not done[ref] then
-					local pos = c:IsA("BasePart") and c.Position or c:GetPivot().Position
-					want[#want + 1] = { c = c, d = (pos - myPos).Magnitude }
-				end
+	for c in pairs(nodeSet) do
+		if c.Parent and not (hasVisual and c.Name == kCoinName) then
+			local ref = coinRef(c)
+			if coinAlive(ref) and not done[ref] then
+				local pos = c:IsA("BasePart") and c.Position or c:GetPivot().Position
+				want[#want + 1] = { c = c, d = (pos - myPos).Magnitude }
 			end
 		end
 	end
@@ -891,7 +829,10 @@ local function hopApproach(coin, iAmMurd)
 			return "gone"
 		end
 		if (r.Position - coin.Position).Magnitude < kReachDist then
-			fireTouch(coin) -- confirmation comes from the Collected check at the top of this loop
+			fireTouch(coin)
+			done[coin] = true
+			collected += 1
+			return "got"
 		end
 		if not iAmMurd then
 			local _, mr = getMurd()
@@ -913,7 +854,6 @@ local function walkTo(coin, iAmMurd, cont)
 	if not hum then return "off" end
 	local lastFire = 0
 	local retries = 0
-	local reachTries = 0
 	local lastRetarget = os.clock()
 	local lastJumpChk = 0
 
@@ -973,15 +913,10 @@ local function walkTo(coin, iAmMurd, cont)
 				fireTouch(coin)
 			end
 			if lastDist < kReachDist then
-				-- keep touching until the GAME confirms (Collected attribute / coin gone, handled at the
-				-- top of this loop); give up on this coin after ~0.3s of touches
 				fireTouch(coin)
-				reachTries += 1
-				if reachTries >= 6 then
-					strikes[coin] = (strikes[coin] or 0) + 1
-					if strikes[coin] >= 3 then done[coin] = true end
-					return "got"
-				end
+				done[coin] = true
+				collected += 1
+				return "got"
 			end
 
 			if not iAmMurd then
@@ -1062,9 +997,12 @@ local function walkTo(coin, iAmMurd, cont)
 		local _, _, r2 = me()
 		if r2 and (r2.Position - coin.Position).Magnitude < kReachDist + 1 then
 			fireTouch(coin)
+			done[coin] = true
+			collected += 1
+			return "got"
 		end
 		strikes[coin] = (strikes[coin] or 0) + 1
-		if strikes[coin] >= 3 then done[coin] = true end
+		if strikes[coin] >= 2 then done[coin] = true end
 	end
 	return "got"
 end
@@ -1318,10 +1256,7 @@ task.spawn(function()
 			pcall(refreshCoinHL, cont, r.Position)
 		end
 
-		updateAttrCount()
-		local ac = (#tagArr > 0) and attrCount or nil -- pickups confirmed by the game (Collected attribute)
-		local rc = realCoins()                          -- HUD number, when readable
-		local have = (ac or rc) and math.max(ac or 0, rc or 0) or collected
+		local have = realCoins() or collected -- real HUD count when readable (my own counter over-counts)
 		local md = mr and (mr.Position - r.Position).Magnitude
 		if mr and (md < kFleeRadius or (fleeing and md < kFleeRadius + kFleeHyst)) then
 			fleeing = true
