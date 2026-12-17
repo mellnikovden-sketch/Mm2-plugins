@@ -2,6 +2,7 @@
 -- Luau (executor): continue and += used, task library, no goto.
 -- Math convention: Roblox right-handed, Y up, "flat" = XZ plane, angles in radians.
 -- Toggle: button or RightControl.
+-- v9: coin route planner. Tap the plate under the pill: route (instant, local) / model (LLM) / off.
 
 local Players = game:GetService("Players")
 local PathfindingService = game:GetService("PathfindingService")
@@ -57,6 +58,22 @@ local kWDanger       = 40               -- penalty scale for coins near the murd
 local kDangerR       = 45               -- murderer influence radius
 local kPredictSec    = 1.2              -- murderer position is extrapolated this far ahead
 local kDebug         = true
+
+local AI = {
+	mode    = "route", -- "route" = instant local planner, "model" = LLM, "off" = old picker
+	key     = "sk-VfVoau53SN9Z7GVOfclfHJmH2aT3RiZdtbhx9shqKVFlq6Sq",
+	url     = "https://api.tokenrouter.com/v1/chat/completions",
+	model   = "deepseek/deepseek-v4.1-flash-1214-free",
+	every   = 6,     -- min seconds between requests
+	backoff = 30,    -- pause after an API error
+	cands   = 12,    -- coins shown to the model
+	maxDist = 90,    -- drop a planned coin that is now farther than this
+	queue   = {},    -- planned coins, in order
+	target  = nil,   -- planned coin I am walking to
+	busy    = false,
+	wait    = 0,
+	http    = game:GetService("HttpService"),
+}
 
 -- re-exec cleanup (running the script twice replaces the old one)
 local alive = true
@@ -446,6 +463,7 @@ end
 
 local function resetRound()
 	done, strikes, skip = {}, {}, {}
+	AI.queue, AI.target = {}, nil
 	failMap = {}
 	murdTrack.pos, murdTrack.vel = nil, Vector3.zero
 	collected = 0
@@ -691,12 +709,180 @@ local function routeLeft(from, pts, i)
 	return len
 end
 
+function AI.say(text)
+	if AI.label and AI.mode == "model" then AI.label.Text = "AI: " .. text end
+	if kDebug then print("[bot] ai: " .. text) end
+end
+
+local function usable(c)
+	return not done[c] and not (skip[c] and skip[c] > os.clock()) and coinAlive(c)
+end
+
+-- next coin from the model's plan that is still there and not far behind me
+function AI.pop(myPos)
+	while #AI.queue > 0 do
+		local c = table.remove(AI.queue, 1)
+		if usable(c) and flat(c.Position - myPos).Magnitude <= AI.maxDist then return c end
+	end
+end
+
+-- async: never blocks walking or fleeing
+function AI.ask(cont, myPos)
+	if AI.busy or os.clock() < AI.wait then return end
+	local send = request or http_request or (syn and syn.request)
+	if not send then AI.say("no http") AI.wait = math.huge return end
+
+	local list = {}
+	for _, c in ipairs(getCoins(cont)) do
+		if usable(c) then
+			list[#list + 1] = { c = c, d = (c.Position - myPos).Magnitude }
+		end
+	end
+	if #list < 2 then return end
+	table.sort(list, function(a, b) return a.d < b.d end)
+	while #list > AI.cands do table.remove(list) end
+
+	local lines, mp = {}, murdTrack.pos
+	for i, e in ipairs(list) do
+		local rel = e.c.Position - myPos
+		lines[i] = string.format("%d: x=%.0f y=%.0f z=%.0f", i, rel.X, rel.Y, rel.Z)
+	end
+	if mp then
+		local rel = mp - myPos
+		lines[#lines + 1] = string.format("murderer: x=%.0f y=%.0f z=%.0f", rel.X, rel.Y, rel.Z)
+	end
+
+	AI.busy, AI.wait = true, os.clock() + AI.every
+	task.spawn(function()
+		local ok, err = pcall(function()
+			local res = send({
+				Url = AI.url,
+				Method = "POST",
+				Headers = {
+					["Content-Type"] = "application/json",
+					["Authorization"] = "Bearer " .. AI.key,
+				},
+				Body = AI.http:JSONEncode({
+					model = AI.model,
+					max_tokens = 1500,
+					thinking = { type = "disabled" },
+					messages = {
+						{ role = "system", content = "You plan a coin collecting route. I am at 0,0,0, y is height. "
+							.. "Order up to 6 coins for the shortest route, take clusters first, stay away from "
+							.. "the murderer. Reply only with coin numbers separated by spaces." },
+						{ role = "user", content = table.concat(lines, "\n") },
+					},
+				}),
+			})
+			assert(res.StatusCode == 200, "http " .. tostring(res.StatusCode))
+			local data = AI.http:JSONDecode(res.Body)
+			local choice = data.choices and data.choices[1]
+			local text = choice and choice.message and choice.message.content
+			assert(type(text) == "string" and text ~= "", "empty reply")
+			local plan, used = {}, {}
+			for n in string.gmatch(text, "%d+") do
+				local e = list[tonumber(n)]
+				if e and not used[e.c] then
+					used[e.c] = true
+					plan[#plan + 1] = e.c
+				end
+			end
+			assert(#plan > 0, "bad reply")
+			AI.queue = plan
+			AI.say("plan " .. #plan)
+		end)
+		if not ok then
+			local msg = tostring(err):gsub("^.-:%d+: ", "")
+			AI.wait = os.clock() + (msg == "http 0" and AI.every or AI.backoff)
+			AI.say(msg:sub(1, 40))
+		end
+		AI.busy = false
+	end)
+end
+
+-- instant planner: nearest-neighbour order over the closest coins, then 2-opt to remove
+-- the back-and-forth. Returns the first coin of that route. Replanned on every pick.
+function AI.route(cont, myPos)
+	local mp = murdAhead(kPredictSec, nil)
+	local list = {}
+	for _, c in ipairs(getCoins(cont)) do
+		if usable(c) and not (mp and flat(c.Position - mp).Magnitude < kFleeRadius + kFleeHyst) then
+			local rel = c.Position - myPos
+			list[#list + 1] = { c = c, d = flat(rel).Magnitude + math.abs(rel.Y) * 3 }
+		end
+	end
+	if #list == 0 then return nil end
+	table.sort(list, function(a, b) return a.d < b.d end)
+	while #list > AI.cands do table.remove(list) end
+
+	refreshFilter(cont)
+	local first = {} -- cost from me: walls and remembered failures count here
+	for _, e in ipairs(list) do
+		local pos = e.c.Position
+		local d = e.d
+		if not clearWalk(myPos, pos) then d = d * 1.6 end
+		first[e] = d + failNear(pos) * kWFail
+	end
+	local function cost(a, b)
+		if not b then return 0 end
+		if not a then return first[b] end
+		local rel = b.c.Position - a.c.Position
+		return flat(rel).Magnitude + math.abs(rel.Y) * 3
+	end
+
+	local order, last = {}, nil
+	while #list > 0 do
+		local bi = 1
+		for i = 2, #list do
+			if cost(last, list[i]) < cost(last, list[bi]) then bi = i end
+		end
+		last = table.remove(list, bi)
+		order[#order + 1] = last
+	end
+
+	for _ = 1, 8 do
+		local changed = false
+		for i = 1, #order - 1 do
+			for j = i + 1, #order do
+				local a, b, c, d = order[i - 1], order[i], order[j], order[j + 1]
+				local delta = cost(a, c) + (d and cost(b, d) or 0) - cost(a, b) - cost(c, d)
+				if delta < -0.01 then
+					local x, y = i, j
+					while x < y do
+						order[x], order[y] = order[y], order[x]
+						x += 1
+						y -= 1
+					end
+					changed = true
+				end
+			end
+		end
+		if not changed then break end
+	end
+	return order[1].c
+end
+
 -- NEAREST coin by real walking cost. 3D distance lies in buildings: a coin 6 studs up
 -- (other floor) beats a coin 10 studs away on my floor, and then I run up the stairs.
 -- 1) shortlist by flat distance + height penalty  2) cost = straight walk if the way is
 -- clear on my floor, else the real pathfinding length  3) cheapest wins.
 -- Murderer safety is handled ONLY by flee.
 local function pickCoin(cont, myPos)
+	AI.target = nil
+	if AI.mode ~= "off" then
+		local planned
+		if AI.mode == "route" then
+			planned = AI.route(cont, myPos)
+		else
+			planned = AI.pop(myPos)
+			if not planned then AI.ask(cont, myPos) end -- old picker below farms meanwhile
+		end
+		if planned then
+			AI.target = planned
+			refreshFilter(cont)
+			return planned
+		end
+	end
 	local now = os.clock()
 	local cands = {}
 	for _, c in ipairs(getCoins(cont)) do
@@ -1013,7 +1199,7 @@ local function walkTo(coin, iAmMurd, cont)
 			-- a clearly closer coin appeared next to me: drop this route and take it
 			if os.clock() - lastRetarget > 0.5 then
 				lastRetarget = os.clock()
-				if betterCoin(cont, r.Position, coin, routeLeft(r.Position, pts, i)) then
+				if coin ~= AI.target and betterCoin(cont, r.Position, coin, routeLeft(r.Position, pts, i)) then
 					if kDebug then print("[bot] retarget: closer coin") end
 					return "retarget"
 				end
@@ -1171,6 +1357,22 @@ sub.TextXAlignment = Enum.TextXAlignment.Left
 sub.TextColor3 = COL_OFF
 sub.Text = "off"
 sub.Parent = root
+
+AI.label = Instance.new("TextButton")
+AI.label.Position = UDim2.fromOffset(0, 34)
+AI.label.Size = UDim2.fromOffset(180, 22)
+AI.label.BackgroundColor3 = Color3.fromRGB(16, 16, 22)
+AI.label.Font = Enum.Font.Gotham
+AI.label.TextSize = 11
+AI.label.TextColor3 = Color3.new(1, 1, 1)
+AI.label.Text = "AI: " .. AI.mode
+AI.label.Parent = root
+corner(AI.label, 11)
+AI.label.Activated:Connect(function()
+	AI.mode = (AI.mode == "route" and "model") or (AI.mode == "model" and "off") or "route"
+	AI.queue, AI.target, AI.wait = {}, nil, 0
+	AI.label.Text = "AI: " .. AI.mode
+end)
 
 local statusText = "off"
 function setStatus(s)
@@ -1371,7 +1573,7 @@ task.spawn(function()
 				end
 			end
 			if coin then
-				setStatus(string.format("farming %d/%d", have, kBagSize))
+				setStatus(string.format(AI.target == coin and "ai %d/%d" or "farming %d/%d", have, kBagSize))
 				hum.WalkSpeed = kFarmSpeed
 				task.wait(rng:NextNumber(0, 0.1))
 				local ok, res = pcall(walkTo, coin, iAmMurd, cont)
