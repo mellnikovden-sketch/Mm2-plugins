@@ -9247,186 +9247,477 @@ end
 
  
 do
-    local q={Enabled=false,KnifeModel="Stock",GloveModel="Stock",KnifeSkin="Stock",GloveSkin="Stock",Ready=false}
-    state.skinPreview=q
-    local installed,lib={},nil;local warningAt=0
-    local knife={['Butterfly Knife']=true,Karambit=true,['M9 Bayonet']=true,['Flip Knife']=true,['Gut Knife']=true,['Skeleton Knife']=true,['Stiletto Knife']=true,LightSaber=true}
-    local glove={['Sports Gloves']=true,['Driver Gloves']=true,['Operator Gloves']=true,['Hand Wraps']=true}
-    local mapping={['T Knife']={'Terrorists','Knife'},['CT Knife']={'Counter-Terrorists','Knife'},['T Glove']={'Terrorists','Glove'},['CT Glove']={'Counter-Terrorists','Glove'}}
-    local baseModels={knife={"Butterfly Knife","Karambit","M9 Bayonet","Flip Knife","Gut Knife","Skeleton Knife","Stiletto Knife","LightSaber"},
-                      glove={"Sports Gloves","Driver Gloves","Operator Gloves","Hand Wraps"}}
-    local function fallbackModels()
-        q.ModelSets={knife=table.clone(knife),glove=table.clone(glove)}
-        q.ModelLists={knife=table.clone(baseModels.knife),glove=table.clone(baseModels.glove)}
-    end
-    fallbackModels();q.SchemaStatus="fallback list"
-    local schemaModule,schemaStop,pendingSchema=nil,nil,nil
-    local schemaActive=false;local schemaSerial=0
-    local nonremovable=setmetatable({},{__mode="k"})
-    function q.GetModels(kind)
-        local result={"Stock"};for _,name in ipairs(q.ModelLists[kind] or {}) do result[#result+1]=name end
-        return result
-    end
-    local function applySchema(data)
-        if type(data)~="table" then return end
-        local sets={knife={},glove={}};local lists={knife=table.clone(baseModels.knife),glove=table.clone(baseModels.glove)}
-        for kind,names in pairs(baseModels) do for _,name in ipairs(names) do sets[kind][name]=true end end
-        local examined,rows,extras=0,0,{knife={},glove={}}
-        for name,entries in pairs(data) do
-            examined+=1;if examined>1500 then break end
-            if type(name)=="string" and name~="" and name~="Stock" and mapping[name]==nil and #name<=80 and not name:find("[%c<>]") and type(entries)=="table" then
-                for _,entry in pairs(entries) do
-                    rows+=1;if rows>8000 then break end
-                    if type(entry)=="table" and entry.isEnabled==true and type(entry.skin)=="string" and entry.skin~="" and entry.skin~="Stock" then
-                        local kind=entry.type=="Melee" and "knife" or (entry.type=="Glove" and "glove" or nil)
-                        if kind and not sets[kind][name] then
-                            sets[kind][name]=true;extras[kind][#extras[kind]+1]=name
+    local function buildSkinChanger()
+        -- Skin changer. Ported from shitaro's `ax` module (inventory patch, Skins lib hooks, GetWeaponProperties /
+        -- GetResolvedSkinInformation detours, Viewmodel carry-over key) and wired into this script's schema + UI code.
+        local kNormalizeInventory=true   -- shitaro behaviour: while active, every other inventory item is reset to its stock look (restored on disable)
+        local kSelectionTick=0.1         -- how often the UI selection is re-read
+        local kRetryFast,kRetrySlow=1,10 -- hook install retry interval (first 10 tries / after)
+
+        local q={Enabled=false,KnifeModel="Stock",GloveModel="Stock",KnifeSkin="Stock",GloveSkin="Stock",
+                 KnifeWear=0,KnifeStat=false,Ready=false,Status="off",SchemaStatus="fallback list"}
+        state.skinPreview=q;state.skinChanger=q
+
+        local baseModels={
+            knife={"Butterfly Knife","Karambit","M9 Bayonet","Flip Knife","Gut Knife","Skeleton Knife","Stiletto Knife","LightSaber"},
+            glove={"Sports Gloves","Driver Gloves","Operator Gloves","Hand Wraps"}}
+        local modelType={knife="Melee",glove="Glove"}
+        local nameKind={["T Knife"]="knife",["CT Knife"]="knife",["T Glove"]="glove",["CT Glove"]="glove"}
+        local slotKind={["T Knife_Stock"]="knife",["CT Knife_Stock"]="knife",["T Glove_Stock"]="glove",["CT Glove_Stock"]="glove"}
+        local skinMethods={"GetCameraModel","GetCharacterModel","GetWorldModel","GetBaseWeaponModel","GetMagazine","GetItemIconImage","GetSkinInformation"}
+        local inventoryKeys={"Name","Skin","Float","StatTrack","NameTag","Charm","Stickers"}
+
+        local sel={knife={model="Stock",skin="Stock",wear=0,stat=false},glove={model="Stock",skin="Stock",wear=0,stat=false}}
+        local active,alive=false,true
+        local hooks={fields={},detours={},upvalues={}}
+        local done={}
+        local store
+        local snapshot=setmetatable({},{__mode="k"})
+
+        ---------------------------------------------------------------- models / schema
+        local schema,schemaModule,schemaStop,pendingSchema
+        local schemaActive,schemaSerial=false,0
+        local nonremovable=setmetatable({},{__mode="k"})
+        local lists,sets={knife={"Stock"},glove={"Stock"}},{knife={Stock=true},glove={Stock=true}}
+
+        local function buildModels()
+            local newLists,newSets={},{}
+            for kind,base in pairs(baseModels) do
+                local want=modelType[kind]
+                local found,seen={},{}
+                if type(schema)=="table" then
+                    local examined,rows=0,0
+                    for name,entries in pairs(schema) do
+                        examined=examined+1;if examined>1500 then break end
+                        if type(name)=="string" and name~="" and name~="Stock" and nameKind[name]==nil and #name<=80
+                            and not name:find("[%c<>]") and type(entries)=="table" and not seen[name] then
+                            for _,entry in pairs(entries) do
+                                rows=rows+1;if rows>8000 then break end
+                                if type(entry)=="table" and entry.type==want and entry.isEnabled==true
+                                    and type(entry.skin)=="string" and entry.skin~="" and entry.skin~="Stock" then
+                                    seen[name]=true;found[#found+1]=name;break
+                                end
+                            end
+                            if rows>8000 then break end
                         end
                     end
                 end
-                if rows>8000 then break end
-            end
-        end
-        for _,kind in ipairs({"knife","glove"}) do
-            table.sort(extras[kind],function(a,b)local x,y=a:lower(),b:lower();return x==y and a<b or x<y end)
-            for _,name in ipairs(extras[kind]) do lists[kind][#lists[kind]+1]=name end
-        end
-        q.ModelSets=sets;q.ModelLists=lists
-        q.SchemaStatus="schema received · "..tostring(#extras.knife+#extras.glove).." extra model(s)"
-    end
-    function q.StopSchema()
-        schemaActive=false;schemaSerial+=1;pendingSchema=nil
-        local previous,stop=schemaModule,schemaStop;schemaStop=nil
-        local ok=true
-        if type(stop)=="function" then ok=pcall(stop)
-        elseif stop~=nil then ok=pcall(function()stop:Disconnect()end) end
-        if not ok and previous then nonremovable[previous]=true end
-        schemaModule=nil
-    end
-    function q.SyncSchema()
-        local target=getModule("Database","Components","Libraries","Skins")
-        if target~=schemaModule then
-            q.StopSchema();schemaModule=target
-            fallbackModels();q.SchemaStatus="fallback list"
-        end
-        if type(target)=="table" and type(target.ObserveItemStockSchemas)=="function" and not schemaActive and not nonremovable[target] then
-            schemaSerial+=1;local serial=schemaSerial;schemaActive=true
-             
-            local function received(value)
-                if schemaActive and schemaSerial==serial and type(value)=="table" then pendingSchema=value end
-            end
-             
-            nonremovable[target]=true
-            local ok,result=pcall(target.ObserveItemStockSchemas,received)
-            if ok then
-                if type(result)=="function" or typeof(result)=="RBXScriptConnection" or (type(result)=="table" and type(result.Disconnect)=="function") then
-                    schemaStop=result;nonremovable[target]=nil
+                local list
+                if #found==0 then
+                    list=table.clone(base)
+                else
+                    local order={};for i,n in ipairs(base) do order[n]=i end
+                    table.sort(found,function(a,b)
+                        local x,y=order[a] or math.huge,order[b] or math.huge
+                        if x~=y then return x<y end
+                        return a<b
+                    end)
+                    list=found
                 end
-                q.SchemaStatus="schema listener connected; waiting for data"
-            else
-                schemaActive=false;schemaSerial+=1;pendingSchema=nil;q.SchemaStatus="schema unavailable · fallback list"
+                table.insert(list,1,"Stock")
+                local set={};for _,n in ipairs(list) do set[n]=true end
+                newLists[kind]=list;newSets[kind]=set
+            end
+            lists,sets=newLists,newSets
+        end
+        buildModels()
+
+        function q.GetModels(kind)return table.clone(lists[kind] or {"Stock"})end
+
+        local function applySchema(data)
+            if type(data)~="table" then return end
+            schema=data;buildModels()
+            q.SchemaStatus="schema received · "..tostring(#lists.knife-1).." knife / "..tostring(#lists.glove-1).." glove model(s)"
+        end
+        function q.StopSchema()
+            schemaActive=false;schemaSerial=schemaSerial+1;pendingSchema=nil
+            local previous,stop=schemaModule,schemaStop;schemaStop=nil
+            local ok=true
+            if type(stop)=="function" then ok=pcall(stop)
+            elseif stop~=nil then ok=pcall(function()stop:Disconnect()end) end
+            if not ok and previous then nonremovable[previous]=true end
+            schemaModule=nil
+        end
+        function q.SyncSchema()
+            local target=getModule("Database","Components","Libraries","Skins")
+            if target~=schemaModule then
+                q.StopSchema();schemaModule=target
+                schema=nil;buildModels();q.SchemaStatus="fallback list"
+            end
+            if type(target)=="table" and type(target.ObserveItemStockSchemas)=="function" and not schemaActive and not nonremovable[target] then
+                schemaSerial=schemaSerial+1;local serial=schemaSerial;schemaActive=true
+                local function received(value)
+                    if schemaActive and schemaSerial==serial and type(value)=="table" then pendingSchema=value end
+                end
+                nonremovable[target]=true
+                local ok,result=pcall(target.ObserveItemStockSchemas,received)
+                if ok then
+                    if type(result)=="function" or typeof(result)=="RBXScriptConnection" or (type(result)=="table" and type(result.Disconnect)=="function") then
+                        schemaStop=result;nonremovable[target]=nil
+                    end
+                    q.SchemaStatus="schema listener connected; waiting for data"
+                else
+                    schemaActive=false;schemaSerial=schemaSerial+1;pendingSchema=nil;q.SchemaStatus="schema unavailable · fallback list"
+                end
+            end
+            local data=pendingSchema;pendingSchema=nil
+            if data then
+                local ok=pcall(applySchema,data)
+                if not ok then schema=nil;buildModels();q.SchemaStatus="schema invalid · fallback list" end
             end
         end
-        local data=pendingSchema;pendingSchema=nil
-        if data then
-            local ok=pcall(applySchema,data)
-            if not ok then fallbackModels();q.SchemaStatus="schema invalid · fallback list" end
-        end
-    end
-    local function viewmodelCaller()
-        if not (debug and type(debug.info)=="function") then return false end
-        for level=3,14 do
-            local ok,source=pcall(debug.info,level,"s")
-            if not ok or not source then break end
-            if type(source)=="string" and source:lower():find("viewmodel",1,true) then return true end
-        end
-        return false
-    end
-     
-    local previewContext={allowed=false,team=nil,weaponName=nil,knifeSkin="Stock",gloveSkin="Stock"}
-    local function chosenSkin(inputValue,listWidget,model)
-        local skinName=type(inputValue)=="string" and inputValue:match("^%s*(.-)%s*$") or "Stock"
-        if skinName=="" or skinName=="Stock" then
-            local ok,value=false,nil
-            if listWidget and type(listWidget.Get)=="function" then ok,value=pcall(listWidget.Get,listWidget) end
-            skinName=ok and type(value)=="string" and value or "Stock"
-        end
-        if #skinName>80 then return "Stock" end
-        if skinName=="Stock" or skinName=="" then return "Stock" end
-        local known=q.ValidSkins and q.ValidSkins[model]
-        if type(known)=="table" and not known[skinName] then return "Stock" end
-        return skinName
-    end
-     
-    q.ResolveSkin=chosenSkin
-    local function refreshPreviewContext()
-        local context=previewContext;context.allowed=false
-        if not gui.Parent or not q.Enabled then return end
-        local team=localPlayer:GetAttribute("Team")
-        local ctrl=state.rapid and state.rapid.controller;local getter=ctrl and ctrl.peekCurrentEquippedForMovement
-        if type(getter)~="function" then return end
-        local ok,weapon=pcall(getter)
-        if not ok or type(weapon)~="table" or weapon.Player~=localPlayer or weapon.IsDestroyed then return end
-        context.team=team;context.weaponName=weapon.Name
-        context.knifeSkin=chosenSkin(q.KnifeSkin,q.KnifeList,q.KnifeModel)
-        context.gloveSkin=chosenSkin(q.GloveSkin,q.GloveList,q.GloveModel)
-        context.allowed=true
-    end
-    local function replacement(item,skin)
-        if not q.Enabled or not previewContext.allowed then return item,skin end
-        local desc=mapping[item]
-        if not desc or previewContext.team~=desc[1] or not viewmodelCaller() then return item,skin end
-        if desc[2]=="Knife" and item~=previewContext.weaponName then return item,skin end
-        local selected=desc[2]=="Knife" and q.KnifeModel or q.GloveModel
-        local allowed=desc[2]=="Knife" and q.ModelSets.knife or q.ModelSets.glove
-        if not allowed[selected] then return item,skin end
-        return selected,desc[2]=="Knife" and previewContext.knifeSkin or previewContext.gloveSkin
-    end
-    local function restore()
-        if lib then
-            for name,pair in pairs(installed) do pcall(function()if lib[name]==pair.wrapper then lib[name]=pair.original end end) end
-        end
-        table.clear(installed);q.Ready=false;lib=nil
-    end
-    local methods={"GetCameraModel","GetBaseWeaponModel","GetMagazine","GetItemIconImage","GetSkinInformation","GetGloves"}
-    local function install()
-        if not (debug and type(debug.info)=="function") then return false end
-        local target=getModule("Database","Components","Libraries","Skins")
-        if not target then return false end
-        local staged={}
-        for _,name in ipairs(methods) do
-            local original=target[name]
-            if type(original)=="function" then
-                local function wrapped(item,skin,...)
-                    local ok,newItem,newSkin=pcall(replacement,item,skin)
-                    if ok then return original(newItem,newSkin,...) end
-                    return original(item,skin,...)
-                end
-                local ok=pcall(function()target[name]=wrapped end)
-                if not ok or target[name]~=wrapped then
-                    for key,pair in pairs(staged) do pcall(function()if target[key]==pair.wrapper then target[key]=pair.original end end) end
-                    return false
-                end
-                staged[name]={original=original,wrapper=wrapped}
+
+        ---------------------------------------------------------------- selection
+        local function chosenSkin(inputValue,listWidget,model)
+            local skinName=type(inputValue)=="string" and inputValue:match("^%s*(.-)%s*$") or "Stock"
+            if skinName=="" or skinName=="Stock" then
+                local ok,value=false,nil
+                if listWidget and type(listWidget.Get)=="function" then ok,value=pcall(listWidget.Get,listWidget) end
+                skinName=ok and type(value)=="string" and value or "Stock"
             end
+            if #skinName>80 then return "Stock" end
+            if skinName=="Stock" or skinName=="" then return "Stock" end
+            local known=q.ValidSkins and q.ValidSkins[model]
+            if type(known)=="table" and not known[skinName] then return "Stock" end
+            return skinName
         end
-        if not (staged.GetCameraModel or staged.GetGloves) then
-            for key,pair in pairs(staged) do pcall(function()if target[key]==pair.wrapper then target[key]=pair.original end end) end
+        q.ResolveSkin=chosenSkin
+
+        local function refreshSelection()
+            local k,g=sel.knife,sel.glove
+            local km=sets.knife[q.KnifeModel] and q.KnifeModel or "Stock"
+            local gm=sets.glove[q.GloveModel] and q.GloveModel or "Stock"
+            k.model=km;k.skin=km=="Stock" and "Stock" or chosenSkin(q.KnifeSkin,q.KnifeList,km)
+            k.wear=math.max(0,math.min(1,tonumber(q.KnifeWear) or 0));k.stat=q.KnifeStat==true
+            g.model=gm;g.skin=gm=="Stock" and "Stock" or chosenSkin(q.GloveSkin,q.GloveList,gm)
+            active=alive and q.Enabled==true and (km~="Stock" or gm~="Stock")
+        end
+        q.Apply=refreshSelection
+
+        ---------------------------------------------------------------- hook helpers
+        local function requireAny(...)
+            local node=ReplicatedStorage
+            for _,name in ipairs({...}) do
+                node=node and node:FindFirstChild(name)
+                if not node then return nil end
+            end
+            if not node:IsA("ModuleScript") then return nil end
+            local ok,result=pcall(require,node)
+            if ok then return result end
+            return nil
+        end
+        local function setField(tbl,key,value)
+            local unlocked=false
+            if type(isreadonly)=="function" and type(setreadonly)=="function" then
+                local ok,locked=pcall(isreadonly,tbl)
+                if ok and locked then unlocked=pcall(setreadonly,tbl,false) end
+            end
+            local ok=pcall(function()tbl[key]=value end)
+            if unlocked then pcall(setreadonly,tbl,true) end
+            return ok and tbl[key]==value
+        end
+        local function hookField(tbl,name,make)
+            local original=tbl[name]
+            if type(original)~="function" then return false end
+            local wrapper=make(original)
+            if type(wrapper)~="function" or not setField(tbl,name,wrapper) then return false end
+            hooks.fields[#hooks.fields+1]={tbl=tbl,name=name,original=original,wrapper=wrapper}
+            return true
+        end
+        local wrapc=newcclosure or function(f)return f end
+        local function detour(target,make)
+            local rawHook=state.hookfn
+            if type(rawHook)~="function" or type(target)~="function" then return false end
+            local original
+            local replacement=wrapc(make(function()return original end))
+            local ok,old=pcall(rawHook,target,replacement)
+            if not ok or type(old)~="function" then return false end
+            original=old;hooks.detours[#hooks.detours+1]=target
+            return true
+        end
+
+        local ownSource
+        do
+            local ok,src=pcall(function()local s=debug.info(1,"s");return s end)
+            ownSource=ok and src or nil
+        end
+        local function fromViewmodel()
+            if not (debug and type(debug.info)=="function") then return false end
+            for level=1,16 do
+                local ok,src=pcall(debug.info,level,"s")
+                if not ok or src==nil then break end
+                if src~=ownSource and type(src)=="string" and src:lower():find("viewmodel",1,true) then return true end
+            end
             return false
         end
-        installed=staged;lib=target;q.Ready=true;return true
-    end
-    local last=0;local connection
-    connection=RunService.Heartbeat:Connect(function()
-        if not gui.Parent then previewContext.allowed=false;q.StopSchema();connection:Disconnect();restore();return end
-        local updated=pcall(refreshPreviewContext);if not updated then previewContext.allowed=false end
-        local now=os.clock();if now-last<1 then return end;last=now
-        if not q.Enabled then if q.Ready then restore() end;return end
-        if not q.Ready then
-            local ok,done=pcall(install)
-            if (not ok or not done) and now-warningAt>12 then warningAt=now;warn("[NOIR / Skin preview] Skins module unavailable or not writable") end
+
+        -- shitaro: appended to Viewmodel's getCarryOverKey so the viewmodel rebuilds when the selection changes
+        local function carryKey(weaponName)
+            local k,g=sel.knife,sel.glove
+            local knifeKey
+            if nameKind[weaponName]=="knife" and k.model~="Stock" then
+                knifeKey=k.model.."/"..tostring(k.skin).."/"..tostring(k.wear).."/"..tostring(k.stat)
+            end
+            if g.model~="Stock" then return (knifeKey and knifeKey.."/" or "")..g.model.."/"..tostring(g.skin) end
+            return knifeKey
         end
-    end)
+
+        ---------------------------------------------------------------- installers
+        local function installSkins()
+            if done.skins then return true end
+            local skins=getModule("Database","Components","Libraries","Skins")
+            if type(skins)~="table" then return false end
+            local count=0
+            for _,name in ipairs(skinMethods) do
+                local ok=hookField(skins,name,function(orig)
+                    return function(item,skin,...)
+                        if active then
+                            local kind=nameKind[item]
+                            if kind then
+                                local s=sel[kind]
+                                if s.model~="Stock" then return orig(s.model,s.skin~="Stock" and s.skin or skin,...) end
+                            end
+                        end
+                        return orig(item,skin,...)
+                    end
+                end)
+                if ok then count=count+1 end
+            end
+            -- gloves are only swapped for viewmodel callers (shitaro)
+            local gloves=hookField(skins,"GetGloves",function(orig)
+                return function(item,skin,...)
+                    if active then
+                        local kind=nameKind[item]
+                        if kind then
+                            local s=sel[kind]
+                            if s.model~="Stock" and fromViewmodel() then return orig(s.model,s.skin~="Stock" and s.skin or skin,...) end
+                        end
+                    end
+                    return orig(item,skin,...)
+                end
+            end)
+            if gloves then count=count+1 end
+            if count==0 then return false end
+            done.skins=true;return true
+        end
+        local function installProps()
+            if done.props then return true end
+            local fn=requireAny("Components","Common","GetWeaponProperties")
+            if type(fn)~="function" then return false end
+            local ok=detour(fn,function(get)
+                return function(name,...)
+                    local original=get()
+                    if active then
+                        local kind=nameKind[name]
+                        if kind then
+                            local s=sel[kind]
+                            if s.model~="Stock" then return original(s.model,...) end
+                        end
+                    end
+                    return original(name,...)
+                end
+            end)
+            if ok then done.props=true end
+            return ok
+        end
+        local function installInfo()
+            if done.info then return true end
+            local fn=requireAny("Components","Common","GetResolvedSkinInformation")
+            if type(fn)~="function" then return false end
+            local ok=detour(fn,function(get)
+                return function(item,...)
+                    local original=get()
+                    if active and type(item)=="table" then
+                        local kind=slotKind[item._id]
+                        if kind then
+                            local s=sel[kind]
+                            if s.model~="Stock" then
+                                local copy=table.clone(item)
+                                copy.Name=s.model
+                                copy.Skin=s.skin~="Stock" and s.skin or item.Skin
+                                copy.Float=tonumber(s.wear) or item.Float
+                                if kind=="knife" then copy.StatTrack=s.stat==true end
+                                return original(copy,...)
+                            end
+                        end
+                    end
+                    return original(item,...)
+                end
+            end)
+            if ok then done.info=true end
+            return ok
+        end
+        local function installKey()
+            if done.key then return true end
+            local getups=getupvalues or (debug and debug.getupvalues)
+            local setup=setupvalue or (debug and debug.setupvalue)
+            if type(getups)~="function" or type(setup)~="function" or not (debug and type(debug.info)=="function") then return false end
+            local vm=requireAny("Classes","WeaponComponent","Classes","Viewmodel")
+            if type(vm)~="table" then return false end
+            local shared,patched
+            patched=0
+            for _,fname in ipairs({"claim","new"}) do
+                local fn=rawget(vm,fname)
+                if type(fn)=="function" then
+                    local ok,ups=pcall(getups,fn)
+                    if ok and type(ups)=="table" then
+                        for index,up in pairs(ups) do
+                            if type(up)=="function" then
+                                local okName,fname2=pcall(debug.info,up,"n")
+                                if okName and fname2=="getCarryOverKey" then
+                                    local replacement=shared
+                                    if not replacement then
+                                        local orig=up
+                                        replacement=function(a,b,c,...)
+                                            local key=orig(a,b,c,...)
+                                            if active and type(key)=="string" then
+                                                local extra=carryKey(type(a)=="table" and a.ViewmodelCameraWeapon or b)
+                                                if extra then key=key.."|"..extra end
+                                            end
+                                            return key
+                                        end
+                                        shared=replacement
+                                    end
+                                    if pcall(setup,fn,index,replacement) then
+                                        hooks.upvalues[#hooks.upvalues+1]={fn=fn,index=index,original=up,replacement=replacement}
+                                        patched=patched+1
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            if patched>0 then done.key=true;return true end
+            return false
+        end
+        local function resolveStore()
+            local data=getModule("Controllers","DataController")
+            local getups=getupvalues or (debug and debug.getupvalues)
+            if type(data)~="table" or type(data.Get)~="function" or type(getups)~="function" then return nil end
+            local ok,ups=pcall(getups,data.Get)
+            if ok and type(ups)=="table" and type(ups[1])=="table" then return ups[1] end
+            return nil
+        end
+        local function install()
+            pcall(installSkins);pcall(installProps);pcall(installInfo);pcall(installKey)
+            if not store then store=resolveStore() end
+            q.Ready=done.skins==true
+            return done.skins==true and done.props==true and done.info==true and done.key==true and store~=nil
+        end
+
+        ---------------------------------------------------------------- inventory patch
+        local function inventoryTable()
+            local entry=store and store[localPlayer]
+            local inv=type(entry)=="table" and entry.Inventory
+            if type(inv)=="table" then return inv end
+            local data=getModule("Controllers","DataController")
+            if type(data)=="table" and type(data.Get)=="function" then
+                local ok,value=pcall(data.Get,localPlayer,"Inventory")
+                if ok and type(value)=="table" then return value end
+            end
+            return nil
+        end
+        local function applyInventory()
+            local inv=inventoryTable()
+            if not inv then return end
+            for i=1,#inv do
+                local item=inv[i]
+                if type(item)=="table" then
+                    local id=item._id
+                    local kind=slotKind[id]
+                    if kind or kNormalizeInventory then
+                        if not snapshot[item] then
+                            local saved={};for _,key in ipairs(inventoryKeys) do saved[key]=item[key] end
+                            snapshot[item]=saved
+                        end
+                        local s=kind and sel[kind]
+                        if s and s.model~="Stock" then
+                            item.Name=s.model
+                            item.Skin=s.skin~="Stock" and s.skin or "Stock"
+                            item.Float=tonumber(s.wear) or 0
+                            item.StatTrack=kind=="knife" and s.stat==true
+                        else
+                            item.Name=(tostring(id):gsub("_Stock$",""))
+                            item.Skin="Stock";item.Float=0;item.StatTrack=false
+                        end
+                        item.NameTag=false;item.Charm=false
+                        local stickers=item.Stickers
+                        if type(stickers)~="table" or next(stickers)~=nil then item.Stickers={} end
+                    end
+                end
+            end
+        end
+        local function restoreInventory()
+            for item,saved in pairs(snapshot) do
+                pcall(function()for _,key in ipairs(inventoryKeys) do item[key]=saved[key] end end)
+            end
+            table.clear(snapshot)
+        end
+
+        ---------------------------------------------------------------- teardown / status
+        local function uninstall()
+            for i=#hooks.fields,1,-1 do
+                local h=hooks.fields[i]
+                pcall(function()if h.tbl[h.name]==h.wrapper then setField(h.tbl,h.name,h.original) end end)
+                hooks.fields[i]=nil
+            end
+            for i=#hooks.detours,1,-1 do
+                if type(restorefunction)=="function" then pcall(restorefunction,hooks.detours[i]) end
+                hooks.detours[i]=nil
+            end
+            local getups=getupvalues or (debug and debug.getupvalues)
+            local setup=setupvalue or (debug and debug.setupvalue)
+            for i=#hooks.upvalues,1,-1 do
+                local h=hooks.upvalues[i]
+                pcall(function()
+                    local ups=getups(h.fn)
+                    if type(ups)=="table" and ups[h.index]==h.replacement then setup(h.fn,h.index,h.original) end
+                end)
+                hooks.upvalues[i]=nil
+            end
+            table.clear(done)
+        end
+        local function shutdown()
+            alive=false;active=false;q.Enabled=false
+            pcall(restoreInventory);pcall(uninstall);pcall(q.StopSchema)
+            q.Ready=false;q.Status="off"
+        end
+        q.Shutdown=shutdown
+        local function updateStatus()
+            if not q.Enabled then q.Status="off";return end
+            local function flag(v)return v and "ok" or "wait"end
+            q.Status=string.format("skins %s · props %s · info %s · viewmodel %s · inventory %s%s",
+                flag(done.skins),flag(done.props),flag(done.info),flag(done.key),flag(store),
+                active and " · active" or " · pick a model")
+        end
+
+        ---------------------------------------------------------------- loop
+        local lastSel,lastTry,tries,complete,wasActive=0,0,0,false,false
+        local connection
+        connection=RunService.Heartbeat:Connect(function()
+            if not gui.Parent then connection:Disconnect();shutdown();return end
+            local now=os.clock()
+            if now-lastSel>=kSelectionTick then
+                lastSel=now
+                if not pcall(refreshSelection) then active=false end
+                pcall(updateStatus)
+            end
+            if q.Enabled and not complete and now-lastTry>=(tries<10 and kRetryFast or kRetrySlow) then
+                lastTry=now;tries=tries+1
+                local ok,full=pcall(install)
+                complete=ok and full==true
+            end
+            if active then
+                wasActive=true
+                pcall(applyInventory)
+            elseif wasActive then
+                wasActive=false
+                pcall(restoreInventory)
+            end
+        end)
+    end
+    buildSkinChanger()
 end
 
  
@@ -31926,9 +32217,9 @@ local function buildAirflow()
     slider(offsets,"Viewmodel Z",-100,100,1,worldExtra.ViewZ,"",function(v)worldExtra.ViewZ=v end)
 
     local preview=state.skinPreview
-    preview.ValidSkins={};preview.Catalog={};preview.CatalogWear=0
-    local skinsPage=sub(visuals,"Skin preview")
-    local skinPanel=left(skinsPage,"Local viewmodel preview","sparkles")
+    preview.ValidSkins={};preview.Catalog={}
+    local skinsPage=sub(visuals,"Skin changer")
+    local skinPanel=left(skinsPage,"Skin changer","sparkles")
      
     local knifeFin,gloveFin,knifeModel,gloveModel;local skinSignatures={};local modelSignatures={};local refreshSkinCards
      
@@ -31984,11 +32275,13 @@ local function buildAirflow()
             end
         end
     end
-    skinPanel:CreateToggle({Name="Skin preview",Desc="Local only; change weapon after selecting; writable Skins module required",CurrentValue=false,Callback=function(v)preview.Enabled=v end})
+    skinPanel:CreateToggle({Name="Skin changer",Desc="Local only; swaps knife / glove model and finish for both teams; re-equip after changing",CurrentValue=false,Callback=function(v)preview.Enabled=v;pcall(preview.Apply) end})
+    skinPanel:CreateLabel({Text="Changer: off",Update=function()return "Changer: "..preview.Status end,UpdateRate=0.5})
     skinPanel:CreateLabel({Text="Catalog: fallback list",Update=function()return "Catalog: "..preview.SchemaStatus end,UpdateRate=1})
     knifeModel=dropdown(skinPanel,"Knife model",preview.GetModels("knife"),preview.KnifeModel,function(v)preview.KnifeModel=type(v)=="string" and v or "Stock";refreshSkinLists() end)
     preview.KnifeInput=skinPanel:CreateInput({Name="Knife skin name",Desc="Manual name overrides the list; Stock uses list",CurrentValue="Stock",PlaceholderText="Exact game skin name",Callback=function(v)preview.KnifeSkin=tostring(v);if refreshSkinCards then refreshSkinCards() end end})
     knifeFin=dropdown(skinPanel,"Knife skin list",{"Stock"},"Stock",function()if refreshSkinCards then refreshSkinCards() end end);preview.KnifeList=knifeFin
+    slider(skinPanel,"Knife wear",0,100,1,0,"%",function(v)preview.KnifeWear=v/100;if refreshSkinCards then refreshSkinCards() end end)
     gloveModel=dropdown(skinPanel,"Glove model",preview.GetModels("glove"),preview.GloveModel,function(v)preview.GloveModel=type(v)=="string" and v or "Stock";refreshSkinLists() end)
     preview.GloveInput=skinPanel:CreateInput({Name="Glove skin name",Desc="Manual name overrides the list; Stock uses list",CurrentValue="Stock",PlaceholderText="Exact game skin name",Callback=function(v)preview.GloveSkin=tostring(v);if refreshSkinCards then refreshSkinCards() end end})
     gloveFin=dropdown(skinPanel,"Glove skin list",{"Stock"},"Stock",function()if refreshSkinCards then refreshSkinCards() end end);preview.GloveList=gloveFin
@@ -32027,7 +32320,7 @@ local function buildAirflow()
             local wearImages=item.wearImages
             if type(wearImages)=="table" and #wearImages>0 then
                 if type(data.GetWearImageForFloat)=="function" then
-                    local ok,image=pcall(data.GetWearImageForFloat,item,preview.CatalogWear)
+                    local ok,image=pcall(data.GetWearImageForFloat,item,kind=="knife" and preview.KnifeWear or 0)
                     local asset=ok and skinImageAsset(image) or nil
                     if asset then return asset end
                 end
@@ -32059,8 +32352,6 @@ local function buildAirflow()
             end
         end
     end
-    slider(skinPictures,"Catalog wear",0,1,0.01,preview.CatalogWear,"",function(v)preview.CatalogWear=v;if refreshSkinCards then refreshSkinCards() end end)
-    skinPictures:CreateLabel({Text="Wear affects catalog images only; it does not change the weapon"})
     pcall(preview.SyncSchema);refreshModels();refreshSkinLists()
     local lastSkinRefresh=0;local skinListConnection
     skinListConnection=RunService.Heartbeat:Connect(function()
