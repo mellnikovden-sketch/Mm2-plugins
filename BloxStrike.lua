@@ -9255,7 +9255,8 @@ do
         local kRetryFast,kRetrySlow=1,10 -- hook install retry interval (first 10 tries / after)
 
         local q={Enabled=false,KnifeModel="Stock",GloveModel="Stock",KnifeSkin="Stock",GloveSkin="Stock",
-                 KnifeWear=0,KnifeStat=false,Ready=false,Status="off",SchemaStatus="fallback list"}
+                 KnifeWear=0,KnifeStat=false,Ready=false,Status="off",SchemaStatus="fallback list",
+                 WeaponName="None",WeaponSkins={},DebugSel="",DebugHits="",DebugSeen=""}
         state.skinPreview=q;state.skinChanger=q
 
         local baseModels={
@@ -9269,6 +9270,12 @@ do
 
         local sel={knife={model="Stock",skin="Stock",wear=0,stat=false},glove={model="Stock",skin="Stock",wear=0,stat=false}}
         local active,alive=false,true
+        local weaponSkin={}   -- weapon name -> chosen finish (only non-Stock), rebuilt from q.WeaponSkins
+        local hits={cam=0,weapon=0,props=0,info=0,key=0}
+        local seen,seenList={},{}
+        local function note(item)
+            if type(item)=="string" and not seen[item] and #seenList<10 then seen[item]=true;seenList[#seenList+1]=item end
+        end
         local hooks={fields={},detours={},upvalues={}}
         local done={}
         local store
@@ -9279,6 +9286,7 @@ do
         local schemaActive,schemaSerial=false,0
         local nonremovable=setmetatable({},{__mode="k"})
         local lists,sets={knife={"Stock"},glove={"Stock"}},{knife={Stock=true},glove={Stock=true}}
+        local weaponList={"None"}
 
         local function buildModels()
             local newLists,newSets={},{}
@@ -9319,10 +9327,34 @@ do
                 newLists[kind]=list;newSets[kind]=set
             end
             lists,sets=newLists,newSets
+            -- weapons: every other schema name that has at least one enabled non-Stock finish
+            local weapons,seenWeapon={},{}
+            if type(schema)=="table" then
+                local examined,rows=0,0
+                for name,entries in pairs(schema) do
+                    examined=examined+1;if examined>1500 then break end
+                    if type(name)=="string" and name~="" and name~="Stock" and nameKind[name]==nil and #name<=80
+                        and not name:find("[%c<>]") and type(entries)=="table" and not seenWeapon[name] then
+                        for _,entry in pairs(entries) do
+                            rows=rows+1;if rows>8000 then break end
+                            if type(entry)=="table" and entry.type~="Melee" and entry.type~="Glove" and entry.isEnabled==true
+                                and type(entry.skin)=="string" and entry.skin~="" and entry.skin~="Stock" then
+                                seenWeapon[name]=true;weapons[#weapons+1]=name;break
+                            end
+                        end
+                        if rows>8000 then break end
+                    end
+                end
+            end
+            table.sort(weapons,function(a,b)local x,y=a:lower(),b:lower();if x==y then return a<b end;return x<y end)
+            if #weapons>300 then for i=#weapons,301,-1 do weapons[i]=nil end end
+            table.insert(weapons,1,"None")
+            weaponList=weapons
         end
         buildModels()
 
         function q.GetModels(kind)return table.clone(lists[kind] or {"Stock"})end
+        function q.GetWeapons()return table.clone(weaponList)end
 
         local function applySchema(data)
             if type(data)~="table" then return end
@@ -9390,7 +9422,16 @@ do
             k.model=km;k.skin=km=="Stock" and "Stock" or chosenSkin(q.KnifeSkin,q.KnifeList,km)
             k.wear=math.max(0,math.min(1,tonumber(q.KnifeWear) or 0));k.stat=q.KnifeStat==true
             g.model=gm;g.skin=gm=="Stock" and "Stock" or chosenSkin(q.GloveSkin,q.GloveList,gm)
-            active=alive and q.Enabled==true and (km~="Stock" or gm~="Stock")
+            for name in pairs(weaponSkin) do weaponSkin[name]=nil end
+            local anyWeapon=false
+            if type(q.WeaponSkins)=="table" then
+                for name,skin in pairs(q.WeaponSkins) do
+                    if type(name)=="string" and name~="None" and type(skin)=="string" and skin~="" and skin~="Stock" then
+                        weaponSkin[name]=skin;anyWeapon=true
+                    end
+                end
+            end
+            active=alive and q.Enabled==true and (km~="Stock" or gm~="Stock" or anyWeapon)
         end
         q.Apply=refreshSelection
 
@@ -9454,12 +9495,15 @@ do
         -- shitaro: appended to Viewmodel's getCarryOverKey so the viewmodel rebuilds when the selection changes
         local function carryKey(weaponName)
             local k,g=sel.knife,sel.glove
-            local knifeKey
+            local parts={}
             if nameKind[weaponName]=="knife" and k.model~="Stock" then
-                knifeKey=k.model.."/"..tostring(k.skin).."/"..tostring(k.wear).."/"..tostring(k.stat)
+                parts[#parts+1]=k.model.."/"..tostring(k.skin).."/"..tostring(k.wear).."/"..tostring(k.stat)
             end
-            if g.model~="Stock" then return (knifeKey and knifeKey.."/" or "")..g.model.."/"..tostring(g.skin) end
-            return knifeKey
+            if g.model~="Stock" then parts[#parts+1]=g.model.."/"..tostring(g.skin) end
+            local ws=weaponSkin[weaponName]
+            if ws then parts[#parts+1]="w:"..ws end
+            if #parts==0 then return nil end
+            return table.concat(parts,"/")
         end
 
         ---------------------------------------------------------------- installers
@@ -9475,7 +9519,17 @@ do
                             local kind=nameKind[item]
                             if kind then
                                 local s=sel[kind]
-                                if s.model~="Stock" then return orig(s.model,s.skin~="Stock" and s.skin or skin,...) end
+                                if s.model~="Stock" then
+                                    hits.cam=hits.cam+1
+                                    return orig(s.model,s.skin~="Stock" and s.skin or skin,...)
+                                end
+                            else
+                                local ws=weaponSkin[item]
+                                if ws then
+                                    hits.weapon=hits.weapon+1
+                                    return orig(item,ws,...)
+                                end
+                                note(item)
                             end
                         end
                         return orig(item,skin,...)
@@ -9511,7 +9565,7 @@ do
                         local kind=nameKind[name]
                         if kind then
                             local s=sel[kind]
-                            if s.model~="Stock" then return original(s.model,...) end
+                            if s.model~="Stock" then hits.props=hits.props+1;return original(s.model,...) end
                         end
                     end
                     return original(name,...)
@@ -9529,6 +9583,13 @@ do
                     local original=get()
                     if active and type(item)=="table" then
                         local kind=slotKind[item._id]
+                        local ws=not kind and weaponSkin[item.Name] or nil
+                        if ws then
+                            local copy=table.clone(item)
+                            copy.Skin=ws
+                            hits.info=hits.info+1
+                            return original(copy,...)
+                        end
                         if kind then
                             local s=sel[kind]
                             if s.model~="Stock" then
@@ -9537,6 +9598,7 @@ do
                                 copy.Skin=s.skin~="Stock" and s.skin or item.Skin
                                 copy.Float=tonumber(s.wear) or item.Float
                                 if kind=="knife" then copy.StatTrack=s.stat==true end
+                                hits.info=hits.info+1
                                 return original(copy,...)
                             end
                         end
@@ -9572,7 +9634,7 @@ do
                                             local key=orig(a,b,c,...)
                                             if active and type(key)=="string" then
                                                 local extra=carryKey(type(a)=="table" and a.ViewmodelCameraWeapon or b)
-                                                if extra then key=key.."|"..extra end
+                                                if extra then hits.key=hits.key+1;key=key.."|"..extra end
                                             end
                                             return key
                                         end
@@ -9626,7 +9688,9 @@ do
                 if type(item)=="table" then
                     local id=item._id
                     local kind=slotKind[id]
-                    if kind or kNormalizeInventory then
+                    local base=(tostring(id):gsub("_Stock$",""))
+                    local ws=weaponSkin[item.Name] or weaponSkin[base]
+                    if kind or kNormalizeInventory or ws then
                         if not snapshot[item] then
                             local saved={};for _,key in ipairs(inventoryKeys) do saved[key]=item[key] end
                             snapshot[item]=saved
@@ -9637,13 +9701,17 @@ do
                             item.Skin=s.skin~="Stock" and s.skin or "Stock"
                             item.Float=tonumber(s.wear) or 0
                             item.StatTrack=kind=="knife" and s.stat==true
+                        elseif kind or kNormalizeInventory then
+                            item.Name=base
+                            item.Skin=ws or "Stock";item.Float=0;item.StatTrack=false
                         else
-                            item.Name=(tostring(id):gsub("_Stock$",""))
-                            item.Skin="Stock";item.Float=0;item.StatTrack=false
+                            item.Skin=ws
                         end
-                        item.NameTag=false;item.Charm=false
-                        local stickers=item.Stickers
-                        if type(stickers)~="table" or next(stickers)~=nil then item.Stickers={} end
+                        if kind or kNormalizeInventory then
+                            item.NameTag=false;item.Charm=false
+                            local stickers=item.Stickers
+                            if type(stickers)~="table" or next(stickers)~=nil then item.Stickers={} end
+                        end
                     end
                 end
             end
@@ -9685,11 +9753,14 @@ do
         end
         q.Shutdown=shutdown
         local function updateStatus()
-            if not q.Enabled then q.Status="off";return end
-            local function flag(v)return v and "ok" or "wait"end
-            q.Status=string.format("skins %s · props %s · info %s · viewmodel %s · inventory %s%s",
-                flag(done.skins),flag(done.props),flag(done.info),flag(done.key),flag(store),
-                active and " · active" or " · pick a model")
+            if not q.Enabled then q.Status="off";q.DebugSel="";q.DebugHits="";q.DebugSeen="";return end
+            local ok=(done.skins and 1 or 0)+(done.props and 1 or 0)+(done.info and 1 or 0)+(done.key and 1 or 0)
+            q.Status=string.format("%s · hooks %d/4 · inventory %s",active and "active" or "pick a model / skin",ok,store and "ok" or "wait")
+            local k,g=sel.knife,sel.glove
+            local count=0;for _ in pairs(weaponSkin) do count=count+1 end
+            q.DebugSel=string.format("knife %s/%s %d%% · gloves %s/%s · weapons %d",k.model,k.skin,math.floor(k.wear*100+0.5),g.model,g.skin,count)
+            q.DebugHits=string.format("hits cam %d · weap %d · props %d · info %d · key %d",hits.cam,hits.weapon,hits.props,hits.info,hits.key)
+            q.DebugSeen="seen: "..(#seenList>0 and table.concat(seenList,", ") or "-")
         end
 
         ---------------------------------------------------------------- loop
@@ -32438,8 +32509,8 @@ local function buildAirflow()
     local skinsPage=sub(visuals,"Skin changer")
     local skinPanel=left(skinsPage,"Skin changer","sparkles")
 
-    local knifeModel,gloveModel,knifeGrid,gloveGrid;local modelSignatures={}
-    local gridState={knife={},glove={}};local wearDirtyAt
+    local knifeModel,gloveModel,weaponModel,knifeGrid,gloveGrid,weaponGrid;local modelSignatures={}
+    local gridState={knife={},glove={},weapon={}};local wearDirtyAt
 
     local function skinSortKey(name)
         return (tostring(name):gsub("%d+",function(n)
@@ -32524,30 +32595,37 @@ local function buildAirflow()
 
     -- skin card grids (shitaro-style picker): rebuilt when the model / skin list changes, images-only refresh on wear change
     local function refreshGrid(kind,imagesOnly)
-        local grid=kind=="knife" and knifeGrid or gloveGrid
+        local grid=kind=="knife" and knifeGrid or (kind=="glove" and gloveGrid or weaponGrid)
         if not grid then return end
-        local model=kind=="knife" and preview.KnifeModel or preview.GloveModel
+        local model=kind=="knife" and preview.KnifeModel or (kind=="glove" and preview.GloveModel or preview.WeaponName)
         local st=gridState[kind]
         local options
-        if imagesOnly and st.options and st.model==model then options=st.options else options=skinOptions(model) end
+        if kind=="weapon" and (model==nil or model=="None") then
+            options={"Stock"}
+        elseif imagesOnly and st.options and st.model==model then
+            options=st.options
+        else
+            options=skinOptions(model)
+        end
         local sig=tostring(model).."|"..table.concat(options,"\0")
         if imagesOnly or st.sig~=sig then
             st.sig,st.options,st.model=sig,options,model
             local entries={}
+            local noImage=kind=="weapon" and (model==nil or model=="None")
             for _,finish in ipairs(options) do
-                entries[#entries+1]={value=finish,name=finish=="Stock" and "Stock" or prettySkin(finish),image=cardAsset(model,finish,kind)}
+                entries[#entries+1]={value=finish,name=finish=="Stock" and "Stock" or prettySkin(finish),image=(not noImage) and cardAsset(model,finish,kind) or nil}
             end
-            grid:SetValues(entries,true,model=="Stock")
+            grid:SetValues(entries,true,model=="Stock" or model=="None")
         end
     end
     local function refreshGrids()
-        refreshGrid("knife");refreshGrid("glove")
+        refreshGrid("knife");refreshGrid("glove");refreshGrid("weapon")
     end
     local function refreshModels()
-        for _,item in ipairs({{knifeModel,"knife"},{gloveModel,"glove"}}) do
+        for _,item in ipairs({{knifeModel,"knife"},{gloveModel,"glove"},{weaponModel,"weapon"}}) do
             local widget,kind=item[1],item[2]
             if widget and type(widget.Refresh)=="function" then
-                local options=preview.GetModels(kind);local signature=table.concat(options,"\0")
+                local options=kind=="weapon" and preview.GetWeapons() or preview.GetModels(kind);local signature=table.concat(options,"\0")
                 if signature~=modelSignatures[kind] then modelSignatures[kind]=signature;widget:Refresh(options,true,false) end
             end
         end
@@ -32556,9 +32634,17 @@ local function buildAirflow()
     skinPanel:CreateToggle({Name="Skin changer",Desc="Local only; swaps knife / glove model and finish for both teams; re-equip after changing",CurrentValue=false,Callback=function(v)preview.Enabled=v;pcall(preview.Apply) end})
     skinPanel:CreateLabel({Text="Changer: off",Update=function()return "Changer: "..preview.Status end,UpdateRate=0.5})
     skinPanel:CreateLabel({Text="Catalog: fallback list",Update=function()return "Catalog: "..preview.SchemaStatus end,UpdateRate=1})
+    skinPanel:CreateLabel({Text="Selection",Update=function()return preview.DebugSel end,UpdateRate=1})
+    skinPanel:CreateLabel({Text="Hits",Update=function()return preview.DebugHits end,UpdateRate=1})
+    skinPanel:CreateLabel({Text="Seen",Update=function()return preview.DebugSeen end,UpdateRate=1})
     knifeModel=dropdown(skinPanel,"Knife model",preview.GetModels("knife"),preview.KnifeModel,function(v)preview.KnifeModel=type(v)=="string" and v or "Stock";refreshGrids() end)
     slider(skinPanel,"Knife wear",0,100,1,0,"%",function(v)preview.KnifeWear=v/100;wearDirtyAt=os.clock() end)
     gloveModel=dropdown(skinPanel,"Glove model",preview.GetModels("glove"),preview.GloveModel,function(v)preview.GloveModel=type(v)=="string" and v or "Stock";refreshGrids() end)
+    weaponModel=dropdown(skinPanel,"Weapon (experimental)",preview.GetWeapons(),"None",function(v)
+        preview.WeaponName=type(v)=="string" and v or "None"
+        if weaponGrid then weaponGrid:Set(preview.WeaponSkins[preview.WeaponName] or "Stock",true) end
+        refreshGrid("weapon")
+    end)
     preview.KnifeInput=skinPanel:CreateInput({Name="Knife skin name (manual)",Desc="Optional override; Stock = use the picked card",CurrentValue="Stock",PlaceholderText="Exact game skin name",Callback=function(v)preview.KnifeSkin=tostring(v) end})
     preview.GloveInput=skinPanel:CreateInput({Name="Glove skin name (manual)",Desc="Optional override; Stock = use the picked card",CurrentValue="Stock",PlaceholderText="Exact game skin name",Callback=function(v)preview.GloveSkin=tostring(v) end})
 
@@ -32576,6 +32662,10 @@ local function buildAirflow()
     end
     knifeGrid=skinCards:CreateSkinCards({Name="Knife skin",Height=250,Columns=3,Default="Stock",Flag="Noir_Skins_Knife_skin",Callback=pickCallback("knife")})
     gloveGrid=skinCards:CreateSkinCards({Name="Glove skin",Height=250,Columns=3,Default="Stock",Flag="Noir_Skins_Glove_skin",Callback=pickCallback("glove")})
+    weaponGrid=skinCards:CreateSkinCards({Name="Weapon skin (experimental)",Height=250,Columns=3,Default="Stock",Callback=function(v)
+        local weapon=preview.WeaponName
+        if type(weapon)=="string" and weapon~="None" then preview.WeaponSkins[weapon]=v end
+    end})
     preview.KnifeList=knifeGrid;preview.GloveList=gloveGrid
     skinCards:CreateLabel({Text="Pick a model on the left first; the grid shows that model's finishes"})
 
