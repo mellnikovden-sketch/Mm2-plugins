@@ -9251,11 +9251,12 @@ do
         -- Skin changer. Ported from shitaro's `ax` module (inventory patch, Skins lib hooks, GetWeaponProperties /
         -- GetResolvedSkinInformation detours, Viewmodel carry-over key) and wired into this script's schema + UI code.
         local kNormalizeInventory=true   -- shitaro behaviour: while active, every other inventory item is reset to its stock look (restored on disable)
-        local kSelectionTick=0.1         -- how often the UI selection is re-read
+        local kSelectionTick=0.2         -- how often the UI selection is re-read
+        local kInventoryTick=0.25        -- how often the inventory patch is re-applied
         local kRetryFast,kRetrySlow=1,10 -- hook install retry interval (first 10 tries / after)
 
         local q={Enabled=false,KnifeModel="Stock",GloveModel="Stock",KnifeSkin="Stock",GloveSkin="Stock",
-                 KnifeWear=0,KnifeStat=false,Ready=false,Status="off",SchemaStatus="fallback list",
+                 KnifeWear=0,KnifeStat=false,Ready=false,SchemaVersion=0,Status="off",SchemaStatus="fallback list",
                  WeaponName="None",WeaponSkins={},DebugSel="",DebugHits="",DebugSeen=""}
         state.skinPreview=q;state.skinChanger=q
 
@@ -9287,6 +9288,7 @@ do
         local nonremovable=setmetatable({},{__mode="k"})
         local lists,sets={knife={"Stock"},glove={"Stock"}},{knife={Stock=true},glove={Stock=true}}
         local weaponList={"None"}
+        local lastModelSig
 
         local function buildModels()
             local newLists,newSets={},{}
@@ -9350,6 +9352,8 @@ do
             if #weapons>300 then for i=#weapons,301,-1 do weapons[i]=nil end end
             table.insert(weapons,1,"None")
             weaponList=weapons
+            local sig=table.concat(lists.knife,"\0").."|"..table.concat(lists.glove,"\0").."|"..table.concat(weaponList,"\0")
+            if sig~=lastModelSig then lastModelSig=sig;q.SchemaVersion=q.SchemaVersion+1 end
         end
         buildModels()
 
@@ -9357,7 +9361,7 @@ do
         function q.GetWeapons()return table.clone(weaponList)end
 
         local function applySchema(data)
-            if type(data)~="table" then return end
+            if type(data)~="table" or data==schema then return end
             schema=data;buildModels()
             q.SchemaStatus="schema received · "..tostring(#lists.knife-1).." knife / "..tostring(#lists.glove-1).." glove model(s)"
         end
@@ -9484,10 +9488,10 @@ do
         end
         local function fromViewmodel()
             if not (debug and type(debug.info)=="function") then return false end
-            for level=1,16 do
+            for level=1,12 do
                 local ok,src=pcall(debug.info,level,"s")
                 if not ok or src==nil then break end
-                if src~=ownSource and type(src)=="string" and src:lower():find("viewmodel",1,true) then return true end
+                if src~=ownSource and type(src)=="string" and #src<512 and src:find("Viewmodel",1,true) then return true end
             end
             return false
         end
@@ -9680,6 +9684,7 @@ do
             end
             return nil
         end
+        local baseNames=setmetatable({},{__mode="k"})
         local function applyInventory()
             local inv=inventoryTable()
             if not inv then return end
@@ -9688,7 +9693,11 @@ do
                 if type(item)=="table" then
                     local id=item._id
                     local kind=slotKind[id]
-                    local base=(tostring(id):gsub("_Stock$",""))
+                    local cached=baseNames[item]
+                    if not cached or cached.id~=id then
+                        cached={id=id,name=(tostring(id):gsub("_Stock$",""))};baseNames[item]=cached
+                    end
+                    local base=cached.name
                     local ws=weaponSkin[item.Name] or weaponSkin[base]
                     if kind or kNormalizeInventory or ws then
                         if not snapshot[item] then
@@ -9696,19 +9705,23 @@ do
                             snapshot[item]=saved
                         end
                         local s=kind and sel[kind]
+                        local name,skin,float,stat,meta
                         if s and s.model~="Stock" then
-                            item.Name=s.model
-                            item.Skin=s.skin~="Stock" and s.skin or "Stock"
-                            item.Float=tonumber(s.wear) or 0
-                            item.StatTrack=kind=="knife" and s.stat==true
+                            name=s.model;skin=s.skin~="Stock" and s.skin or "Stock";float=tonumber(s.wear) or 0
+                            stat=kind=="knife" and s.stat==true;meta=true
                         elseif kind or kNormalizeInventory then
-                            item.Name=base
-                            item.Skin=ws or "Stock";item.Float=0;item.StatTrack=false
+                            name=base;skin=ws or "Stock";float=0;stat=false;meta=true
                         else
-                            item.Skin=ws
+                            skin=ws
                         end
-                        if kind or kNormalizeInventory then
-                            item.NameTag=false;item.Charm=false
+                        -- write only what differs (cheap when nothing changed)
+                        if name~=nil and item.Name~=name then item.Name=name end
+                        if item.Skin~=skin then item.Skin=skin end
+                        if float~=nil and item.Float~=float then item.Float=float end
+                        if stat~=nil and item.StatTrack~=stat then item.StatTrack=stat end
+                        if meta then
+                            if item.NameTag~=false then item.NameTag=false end
+                            if item.Charm~=false then item.Charm=false end
                             local stickers=item.Stickers
                             if type(stickers)~="table" or next(stickers)~=nil then item.Stickers={} end
                         end
@@ -9764,7 +9777,7 @@ do
         end
 
         ---------------------------------------------------------------- loop
-        local lastSel,lastTry,tries,complete,wasActive=0,0,0,false,false
+        local lastSel,lastStatus,lastInv,lastTry,tries,complete,wasActive=0,0,0,0,0,false,false
         local connection
         connection=RunService.Heartbeat:Connect(function()
             if not gui.Parent then connection:Disconnect();shutdown();return end
@@ -9772,8 +9785,8 @@ do
             if now-lastSel>=kSelectionTick then
                 lastSel=now
                 if not pcall(refreshSelection) then active=false end
-                pcall(updateStatus)
             end
+            if now-lastStatus>=0.5 then lastStatus=now;pcall(updateStatus) end
             if q.Enabled and not complete and now-lastTry>=(tries<10 and kRetryFast or kRetrySlow) then
                 lastTry=now;tries=tries+1
                 local ok,full=pcall(install)
@@ -9781,7 +9794,7 @@ do
             end
             if active then
                 wasActive=true
-                pcall(applyInventory)
+                if now-lastInv>=kInventoryTick then lastInv=now;pcall(applyInventory) end
             elseif wasActive then
                 wasActive=false
                 pcall(restoreInventory)
@@ -22628,30 +22641,42 @@ local cells = {}
 local signature = nil
 local loadQueued = false
 
-local function paint()
-for _, item in ipairs(cells) do
+local function applyState(item)
 local on = item.entry.value == selected
+if item.on ~= on then
+item.on = on
 item.stroke.Color = on and Theme.Accent or Theme.Stroke
 item.stroke.Thickness = on and 2 or 1
 item.cell.BackgroundColor3 = on and Theme.AccentDark or Theme.Surface2
 end
 end
+local function paint()
+for _, item in ipairs(cells) do
+applyState(item)
+end
+end
 
 
 local function loadVisible()
-local viewTop = scroller.AbsolutePosition.Y
-local viewBottom = viewTop + scroller.AbsoluteSize.Y
-local margin = cellHeight * 2
-for _, item in ipairs(cells) do
-if not item.loaded then
-local y = item.cell.AbsolutePosition.Y
-if y + item.cell.AbsoluteSize.Y >= viewTop - margin and y <= viewBottom + margin then
+ 
+local rowHeight = cellHeight + gap
+local y = scroller.CanvasPosition.Y
+local firstRow = math.max(0, math.floor((y - gap) / rowHeight) - 1)
+local lastRow = math.floor((y + viewHeight) / rowHeight) + 1
+local from = firstRow * columns + 1
+local to = math.min(#cells, (lastRow + 1) * columns)
+for index = from, to do
+local item = cells[index]
+if item and not item.loaded then
 item.loaded = true
 local image = item.entry.image
+if type(image) == "function" then
+local ok, value = pcall(image)
+image = ok and value or nil
+end
 if type(image) == "string" and image ~= "" then
 item.image.Image = image
 item.image.ImageTransparency = 0
-end
 end
 end
 end
@@ -22669,8 +22694,6 @@ end
 end)
 end
 scroller:GetPropertyChangedSignal("CanvasPosition"):Connect(queueLoad)
-scroller:GetPropertyChangedSignal("AbsoluteSize"):Connect(queueLoad)
-scroller:GetPropertyChangedSignal("AbsolutePosition"):Connect(queueLoad)
 
 local function clear()
 for _, item in ipairs(cells) do
@@ -22691,9 +22714,14 @@ safeCall(opts.Callback, value)
 end
 end
 
+local buildToken = 0
 local function build(entries)
 clear()
-for index, entry in ipairs(entries) do
+buildToken = buildToken + 1
+local token = buildToken
+local total = #entries
+local function make(index)
+local entry = entries[index]
 local cell = create("TextButton", {
 Text = "",
 AutoButtonColor = false,
@@ -22721,16 +22749,39 @@ TextSize = 11,
 TextXAlignment = Enum.TextXAlignment.Center,
 Parent = cell,
 })
-local item = { entry = entry, cell = cell, stroke = cellStroke, image = image, loaded = false }
+local item = { entry = entry, cell = cell, stroke = cellStroke, image = image, loaded = false, on = false }
 cells[#cells + 1] = item
+applyState(item)
 cell.MouseButton1Click:Connect(function()
 choose(entry.value, false)
 end)
 end
-paint()
+ 
+local batch = 24
+for index = 1, math.min(total, batch) do
+make(index)
+end
+queueLoad()
+if total > batch then
+task.spawn(function()
+local index = batch + 1
+while index <= total do
+if token ~= buildToken or not scroller.Parent then
+return
+end
+task.wait()
+if token ~= buildToken or not scroller.Parent then
+return
+end
+for k = index, math.min(total, index + batch - 1) do
+make(k)
+end
+index = index + batch
 queueLoad()
 end
-
+end)
+end
+end
 
 function handle:SetValues(entries, keepSelection, preserveMissing)
 if type(entries) ~= "table" then
@@ -22772,6 +22823,15 @@ selected = nil
 handle.Value = nil
 choose(first, false)
 end
+end
+
+function handle:RefreshImages()
+for _, item in ipairs(cells) do
+item.loaded = false
+item.image.Image = ""
+item.image.ImageTransparency = 1
+end
+queueLoad()
 end
 
 function handle:Set(value, silent)
@@ -32521,10 +32581,13 @@ local function buildAirflow()
     local function prettySkin(name)
         return (tostring(name):gsub("_PATTERN_(%d+)"," #%1"):gsub("_"," "))
     end
+    local optionsCache={}   -- model -> sorted finish list; cleared when the schema changes
     local function skinOptions(model)
+        if model=="Stock" then return {"Stock"} end
+        local cached=optionsCache[model]
+        if cached then return cached end
         preview.ValidSkins[model]=nil;preview.Catalog[model]=nil
         local result={"Stock"}
-        if model=="Stock" then return result end
         local data=getModule("Database","Components","Libraries","Skins")
         if not data or type(data.GetAllSkinsForWeapon)~="function" then return result end
         local ok,items=pcall(data.GetAllSkinsForWeapon,model)
@@ -32541,10 +32604,13 @@ local function buildAirflow()
                 end
             end
         end
+        local keys={}
+        for _,name in ipairs(result) do keys[name]=skinSortKey(name) end
         table.sort(result,function(a,b)
             if a=="Stock" then return b~="Stock" elseif b=="Stock" then return false end
-            local x,y=skinSortKey(a),skinSortKey(b);if x==y then return a<b end;return x<y
+            local x,y=keys[a],keys[b];if x==y then return a<b end;return x<y
         end)
+        optionsCache[model]=result
         return result
     end
     local function skinImageAsset(value)
@@ -32613,7 +32679,7 @@ local function buildAirflow()
             local entries={}
             local noImage=kind=="weapon" and (model==nil or model=="None")
             for _,finish in ipairs(options) do
-                entries[#entries+1]={value=finish,name=finish=="Stock" and "Stock" or prettySkin(finish),image=(not noImage) and cardAsset(model,finish,kind) or nil}
+                entries[#entries+1]={value=finish,name=finish=="Stock" and "Stock" or prettySkin(finish),image=(not noImage) and function()return cardAsset(model,finish,kind) end or nil}
             end
             grid:SetValues(entries,true,model=="Stock" or model=="None")
         end
@@ -32670,13 +32736,17 @@ local function buildAirflow()
     skinCards:CreateLabel({Text="Pick a model on the left first; the grid shows that model's finishes"})
 
     pcall(preview.SyncSchema);refreshModels();refreshGrids()
-    local lastSkinRefresh=0;local skinListConnection
+    local lastSkinRefresh=0;local seenSchema=preview.SchemaVersion;local skinListConnection
     skinListConnection=RunService.Heartbeat:Connect(function()
         if not gui.Parent then skinListConnection:Disconnect();return end
         local now=os.clock()
-        if wearDirtyAt and now-wearDirtyAt>0.3 then wearDirtyAt=nil;pcall(refreshGrid,"knife",true) end
+        if wearDirtyAt and now-wearDirtyAt>0.3 then wearDirtyAt=nil;if knifeGrid then pcall(knifeGrid.RefreshImages,knifeGrid) end end
         if now-lastSkinRefresh<4 then return end;lastSkinRefresh=now
-        pcall(preview.SyncSchema);pcall(refreshModels);pcall(refreshGrids)
+        pcall(preview.SyncSchema)
+        if preview.SchemaVersion~=seenSchema then
+            seenSchema=preview.SchemaVersion;optionsCache={}
+            pcall(refreshModels);pcall(refreshGrids)
+        end
     end)
 
     local tools=tab("Tools","settings")
