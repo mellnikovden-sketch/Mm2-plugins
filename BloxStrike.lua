@@ -2767,12 +2767,26 @@ do
             savedParts[part]=nil
         end
     end
+    -- BasePart list of a model, rebuilt at most every `maxAge` seconds (GetDescendants every frame was a big lag source)
+    local partCache=setmetatable({},{__mode="k"})
+    state.cachedParts=function(model,maxAge)
+        local entry=partCache[model]
+        local now=os.clock()
+        if not entry or now-entry.at>(maxAge or 0.5) then
+            local list,count={},0
+            for _,part in ipairs(model:GetDescendants()) do
+                if part:IsA("BasePart") then count+=1;list[count]=part end
+            end
+            entry={at=now,list=list};partCache[model]=entry
+        end
+        return entry.list
+    end
     local function paintParts(model,transparency,skipRoot)
         if not model or type(model.GetDescendants)~="function" then return end
-        for _,part in ipairs(model:GetDescendants()) do
-            if part:IsA("BasePart") and (not skipRoot or (part.Name~="HumanoidRootPart" and part.Name~="CameraPart")) then
+        for _,part in ipairs(state.cachedParts(model,0.5)) do
+            if part.Parent and (not skipRoot or (part.Name~="HumanoidRootPart" and part.Name~="CameraPart")) then
                 if savedParts[part]==nil then savedParts[part]=part.LocalTransparencyModifier end
-                part.LocalTransparencyModifier=transparency
+                if part.LocalTransparencyModifier~=transparency then part.LocalTransparencyModifier=transparency end
             end
         end
     end
@@ -6466,8 +6480,8 @@ do
     end
     local function applyModel(model,body,seen)
         if not model or not model.Parent or type(model.GetDescendants)~="function" then return end
-        for _,part in ipairs(model:GetDescendants()) do
-            if part:IsA("BasePart") and not skip[part.Name] then
+        for _,part in ipairs(state.cachedParts(model,0.5)) do
+            if part.Parent and not skip[part.Name] then
                 local hand=not body and isHand(part,model)
                 local enabled=body and q.Body or (not body and (hand and q.Hands or (not hand and q.Weapon)))
                 if enabled then
@@ -6475,8 +6489,11 @@ do
                     if not saved[part] then saved[part]={part.Color,part.Material,part.Reflectance} end
                     local color=body and q.BodyColor or (hand and q.HandsColor or q.WeaponColor)
                     local style=body and q.BodyMaterial or (hand and q.HandsMaterial or q.WeaponMaterial)
-                    part.Color=color;part.Material=mats[style] or Enum.Material.ForceField
-                    part.Reflectance=style=="Glass" and 0.3 or 0
+                    local material=mats[style] or Enum.Material.ForceField
+                    local reflectance=style=="Glass" and 0.3 or 0
+                    if part.Color~=color then part.Color=color end
+                    if part.Material~=material then part.Material=material end
+                    if part.Reflectance~=reflectance then part.Reflectance=reflectance end
                 end
             end
         end
@@ -6600,35 +6617,47 @@ do
             end)
         end
     end)
+    local pathShown=false
     renderConnection=RunService.RenderStepped:Connect(function()
         if not gui.Parent then return end
         updateFeedback(os.clock())
         local cam=Workspace.CurrentCamera
+        if not q.GrenadePath then
+            if pathShown then
+                pathShown=false
+                for _,line in ipairs(linePool) do line.Visible=false end
+                for _,line in ipairs(radiusLines) do line.Visible=false end
+            end
+            return
+        end
+        pathShown=true
         for i,line in ipairs(linePool) do
             local a,b=path[i],path[i+1]
-            line.Visible=false
-            if q.GrenadePath and cam and a and b then
+            local show=false
+            if cam and a and b then
                 local p1=cam:WorldToViewportPoint(a);local p2=cam:WorldToViewportPoint(b)
                 if p1.Z>0 and p2.Z>0 then
                     local dx,dy=p2.X-p1.X,p2.Y-p1.Y
                     line.Position=UDim2.fromOffset((p1.X+p2.X)/2,(p1.Y+p2.Y)/2)
                     line.Size=UDim2.fromOffset(math.sqrt(dx*dx+dy*dy),q.GrenadeWidth)
-                    line.Rotation=math.deg(math.atan2(dy,dx));line.BackgroundColor3=q.GrenadeColor;line.Visible=true
+                    line.Rotation=math.deg(math.atan2(dy,dx));line.BackgroundColor3=q.GrenadeColor;show=true
                 end
             end
+            if line.Visible~=show then line.Visible=show end
         end
         for i,line in ipairs(radiusLines) do
-            line.Visible=false
             local a,b=ring[i],ring[i%#radiusLines+1]
-            if q.GrenadePath and q.GrenadeRadius and cam and a and b then
+            local show=false
+            if q.GrenadeRadius and cam and a and b then
                 local p1=cam:WorldToViewportPoint(a);local p2=cam:WorldToViewportPoint(b)
                 if p1.Z>0 and p2.Z>0 then
                     local dx,dy=p2.X-p1.X,p2.Y-p1.Y
                     line.Position=UDim2.fromOffset((p1.X+p2.X)/2,(p1.Y+p2.Y)/2)
                     line.Size=UDim2.fromOffset(math.sqrt(dx*dx+dy*dy),q.GrenadeWidth)
-                    line.Rotation=math.deg(math.atan2(dy,dx));line.BackgroundColor3=q.GrenadeRadiusColor;line.Visible=true
+                    line.Rotation=math.deg(math.atan2(dy,dx));line.BackgroundColor3=q.GrenadeRadiusColor;show=true
                 end
             end
+            if line.Visible~=show then line.Visible=show end
         end
     end)
 end)()
@@ -7288,8 +7317,18 @@ do
         local ok,err=pcall(scan)
         if not ok then table.clear(zones);table.clear(projectiles);hideFills(false);if now-lastWarn>5 then lastWarn=now;warn("[NOIR / Grenades] "..tostring(err)) end end
     end)
+    local drewLast=false
     render=RunService.RenderStepped:Connect(function()
         if not gui.Parent then return end
+        if not q.Zones and not q.Flying then
+            if drewLast then
+                drewLast=false
+                for i=1,#lines do lines[i].Visible=false end
+                for i=1,#labels do labels[i].Visible=false end
+            end
+            return
+        end
+        drewLast=true
         local cam=Workspace.CurrentCamera;local usedLines,usedLabels=0,0
         local function text(pos,value,color)
             if not cam or typeof(pos)~="Vector3" then return end
@@ -7334,8 +7373,8 @@ do
                 end
             end
         end
-        for i=usedLines+1,#lines do lines[i].Visible=false end
-        for i=usedLabels+1,#labels do labels[i].Visible=false end
+        for i=usedLines+1,#lines do local l=lines[i];if l.Visible then l.Visible=false end end
+        for i=usedLabels+1,#labels do local l=labels[i];if l.Visible then l.Visible=false end end
     end)
 end)()
 end
@@ -8531,11 +8570,11 @@ do
             local ok,weapon=pcall(get or function()end)
             local model=ok and type(weapon)=="table" and weapon.Viewmodel and weapon.Viewmodel.Model
             if model and model.Parent then
-                for _,part in ipairs(model:GetDescendants()) do
-                    if part:IsA("BasePart") and isHand(part,model) then
+                for _,part in ipairs(state.cachedParts(model,0.5)) do
+                    if part.Parent and isHand(part,model) then
                         seen[part]=true
                         if hidden[part]==nil then hidden[part]=part.LocalTransparencyModifier end
-                        part.LocalTransparencyModifier=1
+                        if part.LocalTransparencyModifier~=1 then part.LocalTransparencyModifier=1 end
                     end
                 end
             end
@@ -9250,7 +9289,7 @@ do
     local function buildSkinChanger()
         -- Skin changer. Ported from shitaro's `ax` module (inventory patch, Skins lib hooks, GetWeaponProperties /
         -- GetResolvedSkinInformation detours, Viewmodel carry-over key) and wired into this script's schema + UI code.
-        local kNormalizeInventory=true   -- shitaro behaviour: while active, every other inventory item is reset to its stock look (restored on disable)
+        local kNormalizeInventory=false  -- kept off: normalising the whole inventory broke the buy menu (no longer used)
         local kSelectionTick=0.2         -- how often the UI selection is re-read
         local kInventoryTick=0.25        -- how often the inventory patch is re-applied
         local kRetryFast,kRetrySlow=1,10 -- hook install retry interval (first 10 tries / after)
@@ -9486,12 +9525,17 @@ do
             local ok,src=pcall(function()local s=debug.info(1,"s");return s end)
             ownSource=ok and src or nil
         end
+        local viewmodelSource={}   -- chunk name -> is it a Viewmodel script (memoised, string search is the slow part)
         local function fromViewmodel()
             if not (debug and type(debug.info)=="function") then return false end
-            for level=1,12 do
+            for level=1,8 do
                 local ok,src=pcall(debug.info,level,"s")
                 if not ok or src==nil then break end
-                if src~=ownSource and type(src)=="string" and #src<512 and src:find("Viewmodel",1,true) then return true end
+                if src~=ownSource and type(src)=="string" then
+                    local known=viewmodelSource[src]
+                    if known==nil then known=#src<512 and src:find("Viewmodel",1,true)~=nil;viewmodelSource[src]=known end
+                    if known then return true end
+                end
             end
             return false
         end
@@ -9684,46 +9728,55 @@ do
             end
             return nil
         end
-        local baseNames=setmetatable({},{__mode="k"})
+        -- Only the knife / glove slot items and items of weapons with a picked finish are touched.
+        -- Every other inventory entry is left alone (rewriting Name / Skin / Stickers of the whole inventory made
+        -- weapons disappear from the buy menu). Each touched item is snapshotted and restored when it is no longer needed.
+        local function snapshotItem(item)
+            if not snapshot[item] then
+                local saved={};for _,key in ipairs(inventoryKeys) do saved[key]=item[key] end
+                snapshot[item]=saved
+            end
+        end
+        local function restoreItem(item)
+            local saved=snapshot[item]
+            if not saved then return end
+            snapshot[item]=nil
+            pcall(function()for _,key in ipairs(inventoryKeys) do if item[key]~=saved[key] then item[key]=saved[key] end end end)
+        end
         local function applyInventory()
             local inv=inventoryTable()
             if not inv then return end
+            local anyWeapon=next(weaponSkin)~=nil
             for i=1,#inv do
                 local item=inv[i]
                 if type(item)=="table" then
-                    local id=item._id
-                    local kind=slotKind[id]
-                    local cached=baseNames[item]
-                    if not cached or cached.id~=id then
-                        cached={id=id,name=(tostring(id):gsub("_Stock$",""))};baseNames[item]=cached
-                    end
-                    local base=cached.name
-                    local ws=weaponSkin[item.Name] or weaponSkin[base]
-                    if kind or kNormalizeInventory or ws then
-                        if not snapshot[item] then
-                            local saved={};for _,key in ipairs(inventoryKeys) do saved[key]=item[key] end
-                            snapshot[item]=saved
-                        end
-                        local s=kind and sel[kind]
-                        local name,skin,float,stat,meta
-                        if s and s.model~="Stock" then
-                            name=s.model;skin=s.skin~="Stock" and s.skin or "Stock";float=tonumber(s.wear) or 0
-                            stat=kind=="knife" and s.stat==true;meta=true
-                        elseif kind or kNormalizeInventory then
-                            name=base;skin=ws or "Stock";float=0;stat=false;meta=true
-                        else
-                            skin=ws
-                        end
-                        -- write only what differs (cheap when nothing changed)
-                        if name~=nil and item.Name~=name then item.Name=name end
-                        if item.Skin~=skin then item.Skin=skin end
-                        if float~=nil and item.Float~=float then item.Float=float end
-                        if stat~=nil and item.StatTrack~=stat then item.StatTrack=stat end
-                        if meta then
+                    local kind=slotKind[item._id]
+                    if kind then
+                        local s=sel[kind]
+                        if s.model~="Stock" then
+                            snapshotItem(item)
+                            local skin=s.skin~="Stock" and s.skin or "Stock"
+                            local float=tonumber(s.wear) or 0
+                            local stat=kind=="knife" and s.stat==true
+                            -- write only what differs (cheap when nothing changed)
+                            if item.Name~=s.model then item.Name=s.model end
+                            if item.Skin~=skin then item.Skin=skin end
+                            if item.Float~=float then item.Float=float end
+                            if item.StatTrack~=stat then item.StatTrack=stat end
                             if item.NameTag~=false then item.NameTag=false end
                             if item.Charm~=false then item.Charm=false end
                             local stickers=item.Stickers
                             if type(stickers)~="table" or next(stickers)~=nil then item.Stickers={} end
+                        elseif snapshot[item] then
+                            restoreItem(item)
+                        end
+                    else
+                        local ws=anyWeapon and weaponSkin[item.Name] or nil
+                        if ws then
+                            snapshotItem(item)
+                            if item.Skin~=ws then item.Skin=ws end
+                        elseif snapshot[item] then
+                            restoreItem(item)
                         end
                     end
                 end
