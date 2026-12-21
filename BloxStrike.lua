@@ -9364,13 +9364,15 @@ do
         local modelType={knife="Melee",glove="Glove"}
         local nameKind={["T Knife"]="knife",["CT Knife"]="knife",["T Glove"]="glove",["CT Glove"]="glove"}
         local slotKind={["T Knife_Stock"]="knife",["CT Knife_Stock"]="knife",["T Glove_Stock"]="glove",["CT Glove_Stock"]="glove"}
-        local skinMethods={"GetCameraModel","GetCharacterModel","GetWorldModel","GetBaseWeaponModel","GetMagazine","GetItemIconImage","GetSkinInformation"}
+        -- only what the viewmodel builds: world / character models and icons take no player argument, hooking them reskins everyone
+        local skinMethods={"GetCameraModel","GetBaseWeaponModel","GetMagazine","GetSkinInformation"}
         local inventoryKeys={"Name","Skin","Float","StatTrack","NameTag","Charm","Stickers"}
 
         local sel={knife={model="Stock",skin="Stock",wear=0,stat=false},glove={model="Stock",skin="Stock",wear=0,stat=false}}
         local active,alive=false,true
         local weaponSkin={}   -- weapon name -> chosen finish (only non-Stock), rebuilt from q.WeaponSkins
-        local hits={cam=0,weapon=0,props=0,info=0,key=0}
+        local hits={cam=0,weapon=0,props=0,info=0,key=0,other=0}
+        local mine=setmetatable({},{__mode="k"})   -- local inventory items
         local seen,seenList={},{}
         local function note(item)
             if type(item)=="string" and not seen[item] and #seenList<10 then seen[item]=true;seenList[#seenList+1]=item end
@@ -9584,20 +9586,30 @@ do
             local ok,src=pcall(function()local s=debug.info(1,"s");return s end)
             ownSource=ok and src or nil
         end
-        local viewmodelSource={}   -- chunk name -> is it a Viewmodel script (memoised, string search is the slow part)
-        local function fromViewmodel()
-            if not (debug and type(debug.info)=="function") then return false end
+        local sourceRank={}   -- chunk name -> 2 viewmodel, 1 other local weapon code, 0 anything else (memoised)
+        local function callerRank()
+            if not (debug and type(debug.info)=="function") then return 0 end
+            local best=0
             for level=1,8 do
                 local ok,src=pcall(debug.info,level,"s")
                 if not ok or src==nil then break end
                 if src~=ownSource and type(src)=="string" then
-                    local known=viewmodelSource[src]
-                    if known==nil then known=#src<512 and src:find("Viewmodel",1,true)~=nil;viewmodelSource[src]=known end
-                    if known then return true end
+                    local rank=sourceRank[src]
+                    if rank==nil then
+                        rank=0
+                        if #src<512 then
+                            if src:find("Viewmodel",1,true) then rank=2
+                            elseif src:find("WeaponComponent",1,true) or src:find("InventoryController",1,true) then rank=1 end
+                        end
+                        sourceRank[src]=rank
+                    end
+                    if rank==2 then return 2 end
+                    if rank>best then best=rank end
                 end
             end
-            return false
+            return best
         end
+        local function fromViewmodel()return callerRank()==2 end
 
         -- shitaro: appended to Viewmodel's getCarryOverKey so the viewmodel rebuilds when the selection changes
         local function carryKey(weaponName)
@@ -9622,7 +9634,9 @@ do
             for _,name in ipairs(skinMethods) do
                 local ok=hookField(skins,name,function(orig)
                     return function(item,skin,...)
-                        if active then
+                        if active and (nameKind[item] or weaponSkin[item]) and not fromViewmodel() then
+                            hits.other=hits.other+1
+                        elseif active then
                             local kind=nameKind[item]
                             if kind then
                                 local s=sel[kind]
@@ -9668,7 +9682,7 @@ do
             local ok=detour(fn,function(get)
                 return function(name,...)
                     local original=get()
-                    if active then
+                    if active and nameKind[name] and callerRank()>0 then
                         local kind=nameKind[name]
                         if kind then
                             local s=sel[kind]
@@ -9688,7 +9702,8 @@ do
             local ok=detour(fn,function(get)
                 return function(item,...)
                     local original=get()
-                    if active and type(item)=="table" then
+                    -- other players' items can carry the same _id, so require our own table or local weapon code
+                    if active and type(item)=="table" and (mine[item] or callerRank()>0) then
                         local kind=slotKind[item._id]
                         local ws=not kind and weaponSkin[item.Name] or nil
                         if ws then
@@ -9809,6 +9824,7 @@ do
             for i=1,#inv do
                 local item=inv[i]
                 if type(item)=="table" then
+                    mine[item]=true
                     local kind=slotKind[item._id]
                     if kind then
                         local s=sel[kind]
@@ -9848,6 +9864,119 @@ do
             table.clear(snapshot)
         end
 
+        ---------------------------------------------------------------- live finish on own models
+        local applied=setmetatable({},{__mode="k"})
+        local originals=setmetatable({},{__mode="k"})
+        local wears={"Factory New","Minimal Wear","Field-Tested","Well-Worn","Battle-Scarred"}
+        local wearLimits={0.07,0.15,0.38,0.45,1}
+        local armParts={["Left Arm"]=true,["Right Arm"]=true}
+        local function skinFolder()
+            local assets=ReplicatedStorage:FindFirstChild("Assets")
+            return assets and assets:FindFirstChild("Skins")
+        end
+        local function paintSource(folder,weapon,skin,view,float)
+            local node=folder:FindFirstChild(weapon)
+            node=node and node:FindFirstChild(skin)
+            node=node and node:FindFirstChild(view)
+            if not node then return nil end
+            for i,limit in ipairs(wearLimits) do
+                if float<=limit then
+                    local exact=node:FindFirstChild(wears[i])
+                    if exact then return exact end
+                    break
+                end
+            end
+            for _,name in ipairs(wears) do
+                local found=node:FindFirstChild(name)
+                if found then return found end
+            end
+            return node:FindFirstChildOfClass("Folder")
+        end
+        local function paint(model,source)
+            local whole=source:FindFirstChild("SurfaceAppearance")
+            for _,part in ipairs(model:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    local old=part:FindFirstChildOfClass("SurfaceAppearance")
+                    local look=source:FindFirstChild(part.Name)
+                    if not look and whole and old and not armParts[part.Name] then look=whole end
+                    if look and look:IsA("SurfaceAppearance") then
+                        if originals[part]==nil then originals[part]=old and old:Clone() or false end
+                        if old then old:Destroy() end
+                        look:Clone().Parent=part
+                    end
+                end
+            end
+        end
+        local function unpaint(model)
+            for _,part in ipairs(model:GetDescendants()) do
+                local saved=originals[part]
+                if saved~=nil then
+                    local current=part:FindFirstChildOfClass("SurfaceAppearance")
+                    if current then current:Destroy() end
+                    if saved then saved:Clone().Parent=part end
+                    originals[part]=nil
+                end
+            end
+            applied[model]=nil
+        end
+        local function equippedName()
+            local inventory=getModule("Controllers","InventoryController")
+            local getter=type(inventory)=="table" and inventory.peekCurrentEquippedForMovement
+            if type(getter)~="function" then return nil end
+            local ok,weapon=pcall(getter)
+            if ok and type(weapon)=="table" and weapon.Player==localPlayer then return weapon.Name end
+            return nil
+        end
+        local function finishFor(name)
+            if nameKind[name] then
+                if sel[nameKind[name]].model~="Stock" then return nil end  -- model not rebuilt yet
+                return weaponSkin[name]
+            end
+            if name==sel.knife.model then return sel.knife.skin~="Stock" and sel.knife.skin or nil,sel.knife.wear end
+            return weaponSkin[name]
+        end
+        local function paintModel(folder,model,view,name)
+            local skin,float
+            if active and name then skin,float=finishFor(name) end
+            local g=sel.glove
+            local glove=active and view=="Camera" and g.model~="Stock" and g.skin~="Stock" and g.skin or nil
+            local key=(skin or glove) and table.concat({tostring(name),tostring(skin),tostring(float),tostring(glove),tostring(g.model),#model:GetChildren()},"|") or nil
+            if applied[model]==key then return end
+            if applied[model] then unpaint(model) end
+            if skin then
+                local source=paintSource(folder,name,skin,view,float or 0)
+                if source then paint(model,source) end
+            end
+            if glove then
+                local source=paintSource(folder,g.model,glove,view,0)
+                if source then paint(model,source) end
+            end
+            applied[model]=key
+        end
+        local function paintStep()
+            local folder=skinFolder()
+            if not folder then return end
+            local camera=Workspace.CurrentCamera
+            if camera then
+                for _,child in ipairs(camera:GetChildren()) do
+                    if child:IsA("Model") then
+                        local name=child.Name
+                        if not folder:FindFirstChild(name) then name=equippedName() end
+                        paintModel(folder,child,"Camera",name)
+                    end
+                end
+            end
+            local character=localPlayer.Character
+            if character then
+                for _,child in ipairs(character:GetChildren()) do
+                    if child:IsA("Model") and folder:FindFirstChild(child.Name) then paintModel(folder,child,"Character",child.Name) end
+                end
+            end
+        end
+        local function unpaintAll()
+            for model in pairs(applied) do pcall(unpaint,model) end
+        end
+
         ---------------------------------------------------------------- teardown / status
         local function uninstall()
             for i=#hooks.fields,1,-1 do
@@ -9873,7 +10002,7 @@ do
         end
         local function shutdown()
             alive=false;active=false;q.Enabled=false
-            pcall(restoreInventory);pcall(uninstall);pcall(q.StopSchema)
+            pcall(unpaintAll);pcall(restoreInventory);pcall(uninstall);pcall(q.StopSchema)
             q.Ready=false;q.Status="off"
         end
         q.Shutdown=shutdown
@@ -9884,12 +10013,17 @@ do
             local k,g=sel.knife,sel.glove
             local count=0;for _ in pairs(weaponSkin) do count=count+1 end
             q.DebugSel=string.format("knife %s/%s %d%% · gloves %s/%s · weapons %d",k.model,k.skin,math.floor(k.wear*100+0.5),g.model,g.skin,count)
-            q.DebugHits=string.format("hits cam %d · weap %d · props %d · info %d · key %d",hits.cam,hits.weapon,hits.props,hits.info,hits.key)
+            q.DebugHits=string.format("hits cam %d · weap %d · props %d · info %d · key %d · skipped %d",hits.cam,hits.weapon,hits.props,hits.info,hits.key,hits.other)
             q.DebugSeen="seen: "..(#seenList>0 and table.concat(seenList,", ") or "-")
         end
 
         ---------------------------------------------------------------- loop
-        local lastSel,lastStatus,lastInv,lastTry,tries,complete,wasActive=0,0,0,0,0,false,false
+        local lastSel,lastStatus,lastInv,lastPaint,lastTry,tries,complete,wasActive=0,0,0,0,0,0,false,false
+        function q.Flush()   -- apply a pick right now instead of waiting for the ticks
+            pcall(refreshSelection)
+            if active then pcall(applyInventory);wasActive=true end
+            pcall(paintStep)
+        end
         local connection
         connection=RunService.Heartbeat:Connect(function()
             if not gui.Parent then connection:Disconnect();shutdown();return end
@@ -9904,6 +10038,7 @@ do
                 local ok,full=pcall(install)
                 complete=ok and full==true
             end
+            if (active or next(applied)) and now-lastPaint>=0.15 then lastPaint=now;pcall(paintStep) end
             if active then
                 wasActive=true
                 if now-lastInv>=kInventoryTick then lastInv=now;pcall(applyInventory) end
@@ -32676,10 +32811,42 @@ local function buildAirflow()
     slider(offsets,"Viewmodel Y",-100,100,1,worldExtra.ViewY,"",function(v)worldExtra.ViewY=v end)
     slider(offsets,"Viewmodel Z",-100,100,1,worldExtra.ViewZ,"",function(v)worldExtra.ViewZ=v end)
 
+    ;(function()
     local preview=state.skinPreview
     preview.ValidSkins={};preview.Catalog={}
     local skinsPage=sub(visuals,"Skin changer")
-    local skinPanel=left(skinsPage,"Skin changer","sparkles")
+    -- not wrapped by wire(): skins autosave to their own file, so window configs can't overwrite the picks
+    local skinPanel=skinsPage:AddLeftGroupbox({Name="Skin changer",Icon="sparkles"})
+
+    local kSkinFile="Noir_BloxStrike_skins.json"
+    local http=game:GetService("HttpService")
+    local saved={enabled=false,knifeModel="Stock",gloveModel="Stock",wear=0,knife={},glove={},weapons={}}
+    pcall(function()
+        if type(isfile)~="function" or not isfile(kSkinFile) then return end
+        local data=http:JSONDecode(readfile(kSkinFile))
+        if type(data)~="table" then return end
+        for key,value in pairs(saved) do
+            if type(data[key])==type(value) then saved[key]=data[key] end
+        end
+    end)
+    local saveSerial,syncing=0,false
+    local function writeSkins()
+        if type(writefile)~="function" then return end
+        local ok,err=pcall(function()writefile(kSkinFile,http:JSONEncode(saved))end)
+        if not ok then warn("[NOIR / Skins] save: "..tostring(err)) end
+    end
+    local function saveSkins()
+        saveSerial=saveSerial+1;local serial=saveSerial
+        task.delay(0.3,function()if serial==saveSerial then writeSkins() end end)
+    end
+    local function flush()if preview.Flush then pcall(preview.Flush) end end
+    preview.Enabled=saved.enabled;preview.KnifeModel=saved.knifeModel;preview.GloveModel=saved.gloveModel
+    preview.KnifeWear=math.clamp(saved.wear,0,1);preview.WeaponSkins=saved.weapons
+    local function savedPick(kind,model)
+        local bucket=kind=="weapon" and saved.weapons or saved[kind]
+        local value=bucket[model]
+        return type(value)=="string" and value or "Stock"
+    end
 
     local knifeModel,gloveModel,weaponModel,knifeGrid,gloveGrid,weaponGrid;local modelSignatures={}
     local gridState={knife={},glove={},weapon={}};local wearDirtyAt
@@ -32786,6 +32953,7 @@ local function buildAirflow()
             options=skinOptions(model)
         end
         local sig=tostring(model).."|"..table.concat(options,"\0")
+        grid:Set(savedPick(kind,model),true)
         if imagesOnly or st.sig~=sig then
             st.sig,st.options,st.model=sig,options,model
             local entries={}
@@ -32793,7 +32961,7 @@ local function buildAirflow()
             for _,finish in ipairs(options) do
                 entries[#entries+1]={value=finish,name=finish=="Stock" and "Stock" or prettySkin(finish),image=(not noImage) and function()return cardAsset(model,finish,kind) end or nil}
             end
-            grid:SetValues(entries,true,model=="Stock" or model=="None")
+            grid:SetValues(entries,true,true)
         end
     end
     local function refreshGrids()
@@ -32804,45 +32972,65 @@ local function buildAirflow()
             local widget,kind=item[1],item[2]
             if widget and type(widget.Refresh)=="function" then
                 local options=kind=="weapon" and preview.GetWeapons() or preview.GetModels(kind);local signature=table.concat(options,"\0")
-                if signature~=modelSignatures[kind] then modelSignatures[kind]=signature;widget:Refresh(options,true,false) end
+                if signature~=modelSignatures[kind] then
+                    modelSignatures[kind]=signature
+                    syncing=true
+                    pcall(widget.Refresh,widget,options,true,false)
+                    local want=kind=="knife" and saved.knifeModel or (kind=="glove" and saved.gloveModel or preview.WeaponName)
+                    if table.find(options,want) then pcall(widget.Set,widget,want,true) end
+                    if kind=="knife" then preview.KnifeModel=saved.knifeModel elseif kind=="glove" then preview.GloveModel=saved.gloveModel end
+                    syncing=false
+                end
             end
         end
     end
 
-    skinPanel:CreateToggle({Name="Skin changer",Desc="Local only; swaps knife / glove model and finish for both teams; re-equip after changing",CurrentValue=false,Callback=function(v)preview.Enabled=v;pcall(preview.Apply) end})
+    local skinToggle=skinPanel:CreateToggle({Name="Skin changer",Desc="Only you: knife / glove model and finish; autosaved",CurrentValue=saved.enabled,Callback=function(v)preview.Enabled=v;saved.enabled=v==true;saveSkins();flush() end})
+    table.insert(panicControls,skinToggle)
     skinPanel:CreateLabel({Text="Changer: off",Update=function()return "Changer: "..preview.Status end,UpdateRate=0.5})
     skinPanel:CreateLabel({Text="Catalog: fallback list",Update=function()return "Catalog: "..preview.SchemaStatus end,UpdateRate=1})
     skinPanel:CreateLabel({Text="Selection",Update=function()return preview.DebugSel end,UpdateRate=1})
     skinPanel:CreateLabel({Text="Hits",Update=function()return preview.DebugHits end,UpdateRate=1})
     skinPanel:CreateLabel({Text="Seen",Update=function()return preview.DebugSeen end,UpdateRate=1})
-    knifeModel=dropdown(skinPanel,"Knife model",preview.GetModels("knife"),preview.KnifeModel,function(v)preview.KnifeModel=type(v)=="string" and v or "Stock";refreshGrids() end)
-    slider(skinPanel,"Knife wear",0,100,1,0,"%",function(v)preview.KnifeWear=v/100;wearDirtyAt=os.clock() end)
-    gloveModel=dropdown(skinPanel,"Glove model",preview.GetModels("glove"),preview.GloveModel,function(v)preview.GloveModel=type(v)=="string" and v or "Stock";refreshGrids() end)
+    knifeModel=dropdown(skinPanel,"Knife model",preview.GetModels("knife"),preview.KnifeModel,function(v)
+        if syncing then return end
+        preview.KnifeModel=type(v)=="string" and v or "Stock";saved.knifeModel=preview.KnifeModel;saveSkins();refreshGrids();flush()
+    end)
+    slider(skinPanel,"Knife wear",0,100,1,math.floor(preview.KnifeWear*100+0.5),"%",function(v)preview.KnifeWear=v/100;saved.wear=v/100;saveSkins();wearDirtyAt=os.clock();flush() end)
+    gloveModel=dropdown(skinPanel,"Glove model",preview.GetModels("glove"),preview.GloveModel,function(v)
+        if syncing then return end
+        preview.GloveModel=type(v)=="string" and v or "Stock";saved.gloveModel=preview.GloveModel;saveSkins();refreshGrids();flush()
+    end)
     weaponModel=dropdown(skinPanel,"Weapon (experimental)",preview.GetWeapons(),"None",function(v)
+        if syncing then return end
         preview.WeaponName=type(v)=="string" and v or "None"
-        if weaponGrid then weaponGrid:Set(preview.WeaponSkins[preview.WeaponName] or "Stock",true) end
         refreshGrid("weapon")
+        if weaponGrid then weaponGrid:Set(savedPick("weapon",preview.WeaponName),true) end
     end)
     preview.KnifeInput=skinPanel:CreateInput({Name="Knife skin name (manual)",Desc="Optional override; Stock = use the picked card",CurrentValue="Stock",PlaceholderText="Exact game skin name",Callback=function(v)preview.KnifeSkin=tostring(v) end})
     preview.GloveInput=skinPanel:CreateInput({Name="Glove skin name (manual)",Desc="Optional override; Stock = use the picked card",CurrentValue="Stock",PlaceholderText="Exact game skin name",Callback=function(v)preview.GloveSkin=tostring(v) end})
 
     local skinCards=right(skinsPage,"Skins","image")
     local function pickCallback(kind)
-        return function()
+        return function(value)
             local inputKey,inputField=kind=="knife" and "KnifeSkin" or "GloveSkin",kind=="knife" and "KnifeInput" or "GloveInput"
             if preview[inputKey]~="Stock" then
                 preview[inputKey]="Stock"
                 local widget=preview[inputField]
                 if widget and type(widget.Set)=="function" then pcall(widget.Set,widget,"Stock",true) end
             end
-            scheduleSave()
+            local model=kind=="knife" and preview.KnifeModel or preview.GloveModel
+            if model~="Stock" and type(value)=="string" then saved[kind][model]=value;saveSkins() end
+            flush()
         end
     end
-    knifeGrid=skinCards:CreateSkinCards({Name="Knife skin",Height=250,Columns=3,Default="Stock",Flag="Noir_Skins_Knife_skin",Callback=pickCallback("knife")})
-    gloveGrid=skinCards:CreateSkinCards({Name="Glove skin",Height=250,Columns=3,Default="Stock",Flag="Noir_Skins_Glove_skin",Callback=pickCallback("glove")})
+    knifeGrid=skinCards:CreateSkinCards({Name="Knife skin",Height=250,Columns=3,Default="Stock",Callback=pickCallback("knife")})
+    gloveGrid=skinCards:CreateSkinCards({Name="Glove skin",Height=250,Columns=3,Default="Stock",Callback=pickCallback("glove")})
     weaponGrid=skinCards:CreateSkinCards({Name="Weapon skin (experimental)",Height=250,Columns=3,Default="Stock",Callback=function(v)
         local weapon=preview.WeaponName
-        if type(weapon)=="string" and weapon~="None" then preview.WeaponSkins[weapon]=v end
+        if type(weapon)=="string" and weapon~="None" and type(v)=="string" then
+            saved.weapons[weapon]=v;saveSkins();flush()
+        end
     end})
     preview.KnifeList=knifeGrid;preview.GloveList=gloveGrid
     skinCards:CreateLabel({Text="Pick a model on the left first; the grid shows that model's finishes"})
@@ -32861,6 +33049,7 @@ local function buildAirflow()
         end
     end)
 
+    end)()
     local tools=tab("Tools","settings")
     local bombPage=sub(tools,"Bomb")
     local bomb=left(bombPage,"Bomb ESP","bomb")
