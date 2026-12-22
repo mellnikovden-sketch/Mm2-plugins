@@ -6484,6 +6484,7 @@ do
             end
         end
     end
+    local feedbackIdle=false
     local function updateFeedback(now)
         local separate=lastKilled and q.SeparateKillFeedback
         local fade=separate and q.KillMarkerFade or q.MarkerFade
@@ -6503,6 +6504,9 @@ do
         end
         local markerColor=q.SourceFlashTiming and (flashKilled and q.KillColor or q.HitColor) or lastColor
         local flashColor=q.SeparateFlashColors and (flashKilled and q.KillFlashColor or q.HitFlashColor) or markerColor
+        local idle=not cross.Visible and flashAlpha<=0
+        if idle and feedbackIdle then updateWorldMarks(now);return end
+        feedbackIdle=idle
         flash.BackgroundTransparency=q.FlashStyle=="Full screen" and (1-flashAlpha) or 1;flash.BackgroundColor3=flashColor
         for _,edge in ipairs(edgeFlashes) do
             edge.BackgroundColor3=flashColor
@@ -9079,23 +9083,31 @@ do
         end
         return table.unpack(result,1,result.n)
     end
-    local strafeAngles={90,80,100,70,110}
+    local strafeAngles={90,75,105}
+    local bestAngle,bestAge,bestSide=90,0,0
+    local function strafeMove(degrees,dx,dz,side,sy,cy)
+        local angle=math.rad(degrees)*side
+        local c,s=math.cos(angle),math.sin(angle)
+        -- velocity direction rotated by the angle (positive side = same side as the perpendicular fallback)
+        local wx,wz=dx*c+dz*s,dz*c-dx*s
+        return Vector2.new(cy*wx-sy*wz,sy*wx+cy*wz)
+    end
     function state.bestStrafe(snapshot,current,command,dx,dz,side,sy,cy)
         if q.Blocked or type(command.Buttons)~="number" then return nil end
-        local bestMove,bestSpeed
+        -- simulation is expensive: search on every 4th input sample, reuse the angle in between
+        bestAge=bestAge+1
+        if side==bestSide and bestAge<4 then return strafeMove(bestAngle,dx,dz,side,sy,cy) end
+        local bestMove,bestSpeed,found
         for _,degrees in ipairs(strafeAngles) do
-            local angle=math.rad(degrees)*side
-            local c,s=math.cos(angle),math.sin(angle)
-            -- velocity direction rotated by the angle (positive side = same side as the perpendicular fallback)
-            local wx,wz=dx*c+dz*s,dz*c-dx*s
             local input=table.clone(command)
-            input.Move=Vector2.new(cy*wx-sy*wz,sy*wx+cy*wz)
+            input.Move=strafeMove(degrees,dx,dz,side,sy,cy)
             local ok,nextState=safeSimulation(predict,snapshot,current,input,command.Buttons)
             local velocity=ok and type(nextState)=="table" and nextState.Velocity
-            if typeof(velocity)~="Vector3" then return nil end
+            if typeof(velocity)~="Vector3" then bestSide=0;return nil end
             local speed=velocity.X*velocity.X+velocity.Z*velocity.Z
-            if not bestSpeed or speed>bestSpeed+1e-4 then bestMove,bestSpeed=input.Move,speed end
+            if not bestSpeed or speed>bestSpeed+1e-4 then bestMove,bestSpeed,found=input.Move,speed,degrees end
         end
+        bestAngle,bestAge,bestSide=found,0,side
         return bestMove
     end
     q.GetStatus=function()
@@ -13392,12 +13404,26 @@ table.insert(handle._listeners, function()
 running = false
 end)
 task.spawn(function()
+local first = true
 while running and text_.Parent do
+local shown, node = true, text_
+while node do
+if node:IsA("GuiObject") then
+if not node.Visible then shown = false break end
+elseif node:IsA("LayerCollector") then
+shown = node.Enabled
+break
+end
+node = node.Parent
+end
+if shown or first then
+first = false
 local ok, value = isolatedCall(opts.Update)
 if ok and value ~= nil then
 text_.Text = Library._rich(value)
 elseif not ok then
 warn("[AirFlow] label update error: " .. tostring(value))
+end
 end
 task.wait(rate)
 end
@@ -32329,23 +32355,23 @@ local function buildAirflow()
     -- this table decides which tab / page / column each control is actually drawn in.
     local LAYOUT={
         {"Combat","crosshair",{
-            {"Aimbot",{{"aim",1,"Silent Aim","target"},{"auto",2,"Auto shoot","zap"},{"pen",2,"Penetration","zap"},{"rage",3,"Rage","target"},{"fov",3,"FOV circle","eye"}}},
-            {"Trigger",{{"trg",1,"Triggerbot","crosshair"},{"trgt",2,"Trigger targeting","target"},{"trgd",3,"Spread drawing","eye"},{"close",3,"Close range","zap"}}},
-            {"Weapon",{{"gun",1,"Fire control","zap"},{"rel",2,"Reload","sliders"},{"buy",3,"Auto buy","shopping-cart"}}},
-            {"Obsidian",{{"obs",1,"Obsidian Aimbot","crosshair"},{"obsd",1,"Drag area","move"},{"obst",2,"Targeting","target"},{"obss",3,"Input shield","shield"}}}}},
+            {"Aimbot",{{"aim",1,"Silent Aim","target"},{"auto",2,"Auto shoot","zap"},{"pen",2,"Penetration","zap"},{"rage",2,"Rage","target"},{"fov",1,"FOV circle","eye"}}},
+            {"Trigger",{{"trg",1,"Triggerbot","crosshair"},{"trgt",2,"Trigger targeting","target"},{"trgd",1,"Spread drawing","eye"},{"close",2,"Close range","zap"}}},
+            {"Weapon",{{"gun",1,"Fire control","zap"},{"rel",2,"Reload","sliders"},{"buy",2,"Auto buy","shopping-cart"}}},
+            {"Obsidian",{{"obs",1,"Obsidian Aimbot","crosshair"},{"obsd",1,"Drag area","move"},{"obst",2,"Targeting","target"},{"obss",2,"Input shield","shield"}}}}},
         {"Visuals","eye",{
-            {"Players",{{"esp",1,"ESP","eye"},{"snd",1,"Sound and memory","users"},{"espe",2,"Elements","users"},{"espc",3,"Colors and markers","sliders"}}},
-            {"Radar",{{"radar",1,"Radar","target"},{"steps",2,"Footsteps","move"},{"stepi",3,"Footstep indicator","target"},{"spec",3,"Spectators","users"}}},
-            {"World",{{"light",1,"Lighting","sun"},{"post",2,"Post processing","sparkles"},{"cam",3,"Camera","camera"},{"sky",3,"Sky and weather","cloud"}}},
-            {"HUD",{{"cross",1,"Crosshair","target"},{"peni",2,"Penetration indicator","zap"},{"log",3,"Event log","info"}}},
-            {"Hit effects",{{"mark",1,"Markers and flash","target"},{"sfx",2,"Sounds","volume-2"},{"part",3,"Particles","sparkles"},{"bul",3,"Bullets","zap"}}},
-            {"Grenades",{{"nade",1,"Trajectory","target"},{"nadel",2,"Active grenades","eye"},{"nadez",3,"Zones","eye"}}},
-            {"Self",{{"body",1,"Body and removals","user"},{"view",2,"Viewmodel material","camera"},{"off",3,"Viewmodel offset","settings"}}}}},
+            {"Players",{{"esp",1,"ESP","eye"},{"snd",1,"Sound and memory","users"},{"espe",2,"Elements","users"},{"espc",2,"Colors and markers","sliders"}}},
+            {"Radar",{{"radar",1,"Radar","target"},{"steps",1,"Footsteps","move"},{"stepi",2,"Footstep indicator","target"},{"spec",2,"Spectators","users"}}},
+            {"World",{{"light",1,"Lighting","sun"},{"post",1,"Post processing","sparkles"},{"cam",2,"Camera","camera"},{"sky",2,"Sky and weather","cloud"}}},
+            {"HUD",{{"cross",1,"Crosshair","target"},{"peni",1,"Penetration indicator","zap"},{"log",2,"Event log","info"}}},
+            {"Hit effects",{{"mark",1,"Markers and flash","target"},{"sfx",2,"Sounds","volume-2"},{"part",2,"Particles","sparkles"},{"bul",2,"Bullets","zap"}}},
+            {"Grenades",{{"nade",1,"Trajectory","target"},{"nadel",1,"Active grenades","eye"},{"nadez",2,"Zones","eye"}}},
+            {"Self",{{"body",1,"Body and removals","user"},{"view",2,"Viewmodel material","camera"},{"off",2,"Viewmodel offset","settings"}}}}},
         {"Movement","move",{
-            {"Movement",{{"bhop",1,"Bhop and strafe","move"},{"tech",2,"Movement tech","zap"},{"util",3,"Utility","settings"}}},
-            {"Anti aim",{{"aa",1,"Anti Aim","shield"},{"aam",2,"Manual yaw","move"},{"aaa",3,"Air and duck","sliders"}}}}},
+            {"Movement",{{"bhop",1,"Bhop and strafe","move"},{"tech",2,"Movement tech","zap"},{"util",1,"Utility","settings"}}},
+            {"Anti aim",{{"aa",1,"Anti Aim","shield"},{"aam",2,"Manual yaw","move"},{"aaa",2,"Air and duck","sliders"}}}}},
         {"Misc","settings",{
-            {"Game",{{"bomb",1,"Bomb","bomb"},{"bombi",2,"Plant and defuse","target"},{"fx",3,"Smoke and flash","eye"}}}}}}
+            {"Game",{{"bomb",1,"Bomb","bomb"},{"bombi",1,"Plant and defuse","target"},{"fx",2,"Smoke and flash","eye"}}}}}}
 
     -- old group path -> {default panel, [control name]=panel}
     local ROUTE={}
@@ -32437,9 +32463,7 @@ local function buildAirflow()
                 if options.Name then
                     options.PanicName=options.Name
                     options.Name=DISPLAY[options.Name] or options.Name
-                    options.Desc=nil            -- narrow columns: captions only
                 end
-                if method=="CreateDropdown" then options.Stacked=true end
                 local target=panelFor(panel)
                 return target[method](target,options)
             end
