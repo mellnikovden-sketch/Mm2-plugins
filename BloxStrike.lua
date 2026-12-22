@@ -17681,13 +17681,9 @@ local columns = container._columnSet
 for _, child in ipairs(orderedChildren(container.List)) do
 if columns and child == columns.Holder then
 local left, right = orderedChildren(columns.Left), orderedChildren(columns.Right)
-local middle = orderedChildren(columns.Middle)
-for row = 1, math.max(#left, #right, #middle) do
+for row = 1, math.max(#left, #right) do
 if left[row] then
 reveal(left[row])
-end
-if middle[row] then
-reveal(middle[row])
 end
 if right[row] then
 reveal(right[row])
@@ -20349,8 +20345,7 @@ Parent = frame,
 }), 10)
 return frame
 end
-local set = { Holder = holder, Left = column(1), Middle = column(2), Right = column(3), Counts = { 0, 0, 0 }, Stacked = false }
-set.Middle.Visible = false
+local set = { Holder = holder, Left = column(1), Right = column(2), Counts = { 0, 0 }, Stacked = false }
 local window = self.Window
  
 local function relayout()
@@ -20358,22 +20353,18 @@ local width = holder.AbsoluteSize.X / window.Scale.Scale
 if width <= 0 then
 return
 end
-local three = set.Counts[3] > 0
-local stacked = width < (three and 560 or STACK_BELOW)
+local stacked = width < STACK_BELOW
 local gap = layout.Padding.Offset
-if stacked == set.Stacked and gap == set.Gap and three == set.Three then
+if stacked == set.Stacked and gap == set.Gap then
 return
 end
-set.Stacked, set.Gap, set.Three = stacked, gap, three
-set.Middle.Visible = three
+set.Stacked = stacked
+set.Gap = gap
 layout.FillDirection = stacked and Enum.FillDirection.Vertical or Enum.FillDirection.Horizontal
-local size = stacked and UDim2.new(1, 0, 0, 0)
-or (three and UDim2.new(1 / 3, -gap * 2 / 3, 0, 0) or UDim2.new(0.5, -gap / 2, 0, 0))
+local size = stacked and UDim2.new(1, 0, 0, 0) or UDim2.new(0.5, -gap / 2, 0, 0)
 set.Left.Size = size
-set.Middle.Size = size
 set.Right.Size = size
 end
-set.Relayout = relayout
 holder:GetPropertyChangedSignal("AbsoluteSize"):Connect(relayout)
 layout:GetPropertyChangedSignal("Padding"):Connect(relayout)
 task.defer(relayout)
@@ -20396,15 +20387,10 @@ if side == "Left" or side == 1 then
 side = 1
 elseif side == "Right" or side == 2 then
 side = 2
-elseif side == "Middle" then
-side = 3
 else
 side = set.Counts[1] <= set.Counts[2] and 1 or 2
 end
 set.Counts[side] += 1
-if side == 3 then
-task.defer(set.Relayout)
-end
 
 local box = create("Frame", {
 Size = UDim2.new(1, 0, 0, 0),
@@ -20412,7 +20398,7 @@ AutomaticSize = Enum.AutomaticSize.Y,
 BackgroundColor3 = Theme.Surface2,
 BorderSizePixel = 0,
 LayoutOrder = set.Counts[side],
-Parent = side == 1 and set.Left or (side == 2 and set.Right or set.Middle),
+Parent = side == 1 and set.Left or set.Right,
 })
 box:SetAttribute("NoDrag", true)
 corner(box, UDim.new(0, 10))
@@ -32202,7 +32188,7 @@ local function buildAirflow()
     local library=LoadAirflow()
     local window=library:CreateWindow({Name="NOIR",Title="Noir",LoadingTitle="Noir Creator",
         LoadingSubtitle="Blox Strike",Loading=false,UnsupportedExecutor=false,Home=false,Backdrop=false,
-        DefaultTheme="Cybrion",Size=UDim2.fromOffset(920,560),AdaptiveSize=true,
+        DefaultTheme="Cybrion",Size=UDim2.fromOffset(760,520),AdaptiveSize=true,
         ConfigurationSaving={Enabled=true,FolderName="Noir/Configs"},
         ToggleButton={Platform="Both",Icon="rbxassetid://106124864132557"}})
     state.airflow=window
@@ -32314,11 +32300,27 @@ local function buildAirflow()
     local function dropdown(group,name,options,default,fn)
         return group:CreateDropdown({Name=name,Options=options,CurrentOption=default,AllowNone=false,Callback=fn})
     end
-    local function gear() end
+    local function gear(control,settings)
+        local frame=control and control._frame
+        if not frame then return end
+        local icon=Instance.new("ImageButton")
+        icon.Name,icon.Image="SettingsIcon","rbxassetid://109485777305919"
+        icon.BackgroundTransparency,icon.AutoButtonColor,icon.ScaleType=1,false,Enum.ScaleType.Fit
+        icon.AnchorPoint,icon.Position,icon.Size=Vector2.new(1,0.5),UDim2.new(1,-61,0.5,0),UDim2.fromOffset(19,19)
+        icon.ImageColor3,icon.ZIndex,icon.Parent=Color3.fromRGB(166,216,177),frame.ZIndex+3,frame
+        icon.MouseButton1Click:Connect(function()
+            settings:SetCollapsed(not settings:IsCollapsed())
+            local ok=pcall(function() game:GetService("TweenService"):Create(icon,TweenInfo.new(0.25),{Rotation=icon.Rotation+90}):Play() end)
+            if not ok then icon.Rotation=icon.Rotation+90 end
+        end)
+    end
     local scope=setmetatable({},{__mode="k"})
     local function tag(value) return tostring(value):gsub("[^%w]+","_") end
     local function tab(name,icon)
         local result=window:CreateTab({Name=name,Icon=icon});scope[result]=tag(name);return result
+    end
+    local function sub(parent,name)
+        local result=parent:CreateSubTab({Name=name});scope[result]=(scope[parent] or "Page").."_"..tag(name);return result
     end
     local function wire(group,path)
         for _,method in ipairs({"CreateToggle","CreateSlider","CreateDropdown","CreateColorPicker","CreateKeybind","CreateInput"}) do
@@ -32342,7 +32344,7 @@ local function buildAirflow()
                     end
                 end
                 local element=original(self,options)
-                if method=="CreateToggle" and directPanicNames[options.PanicName or options.Name] then
+                if method=="CreateToggle" and directPanicNames[options.Name] then
                     table.insert(panicControls,element)
                 end
                 return element
@@ -32350,135 +32352,15 @@ local function buildAirflow()
         end
         return group
     end
-    local realTab,legacyTab,sub,left,right=(function()
-    -- Menu layout. Code below still declares controls under their old groups (that keeps saved flags valid);
-    -- this table decides which tab / page / column each control is actually drawn in.
-    local LAYOUT={
-        {"Combat","crosshair",{
-            {"Aimbot",{{"aim",1,"Silent Aim","target"},{"auto",2,"Auto shoot","zap"},{"pen",2,"Penetration","zap"},{"rage",2,"Rage","target"},{"fov",1,"FOV circle","eye"}}},
-            {"Trigger",{{"trg",1,"Triggerbot","crosshair"},{"trgt",2,"Trigger targeting","target"},{"trgd",1,"Spread drawing","eye"},{"close",2,"Close range","zap"}}},
-            {"Weapon",{{"gun",1,"Fire control","zap"},{"rel",2,"Reload","sliders"},{"buy",2,"Auto buy","shopping-cart"}}},
-            {"Obsidian",{{"obs",1,"Obsidian Aimbot","crosshair"},{"obsd",1,"Drag area","move"},{"obst",2,"Targeting","target"},{"obss",2,"Input shield","shield"}}}}},
-        {"Visuals","eye",{
-            {"Players",{{"esp",1,"ESP","eye"},{"snd",1,"Sound and memory","users"},{"espe",2,"Elements","users"},{"espc",2,"Colors and markers","sliders"}}},
-            {"Radar",{{"radar",1,"Radar","target"},{"steps",1,"Footsteps","move"},{"stepi",2,"Footstep indicator","target"},{"spec",2,"Spectators","users"}}},
-            {"World",{{"light",1,"Lighting","sun"},{"post",1,"Post processing","sparkles"},{"cam",2,"Camera","camera"},{"sky",2,"Sky and weather","cloud"}}},
-            {"HUD",{{"cross",1,"Crosshair","target"},{"peni",1,"Penetration indicator","zap"},{"log",2,"Event log","info"}}},
-            {"Hit effects",{{"mark",1,"Markers and flash","target"},{"sfx",2,"Sounds","volume-2"},{"part",2,"Particles","sparkles"},{"bul",2,"Bullets","zap"}}},
-            {"Grenades",{{"nade",1,"Trajectory","target"},{"nadel",1,"Active grenades","eye"},{"nadez",2,"Zones","eye"}}},
-            {"Self",{{"body",1,"Body and removals","user"},{"view",2,"Viewmodel material","camera"},{"off",2,"Viewmodel offset","settings"}}}}},
-        {"Movement","move",{
-            {"Movement",{{"bhop",1,"Bhop and strafe","move"},{"tech",2,"Movement tech","zap"},{"util",1,"Utility","settings"}}},
-            {"Anti aim",{{"aa",1,"Anti Aim","shield"},{"aam",2,"Manual yaw","move"},{"aaa",2,"Air and duck","sliders"}}}}},
-        {"Misc","settings",{
-            {"Game",{{"bomb",1,"Bomb","bomb"},{"bombi",1,"Plant and defuse","target"},{"fx",2,"Smoke and flash","eye"}}}}}}
-
-    -- old group path -> {default panel, [control name]=panel}
-    local ROUTE={}
-    local function route(path,default,moves)
-        local entry={default}
-        for panel,names in pairs(moves or {}) do for _,name in ipairs(names) do entry[name]=panel end end
-        ROUTE[path]=entry
+    local function left(page,name,icon,collapsed)
+        local g=page:AddLeftGroupbox({Name=name,Icon=icon,Collapsed=collapsed==true})
+        return wire(g,(scope[page] or "Tab").."_L_"..tag(name))
     end
-    route("Combat_Silent_L_Silent_Aim","aim",{auto={"Auto shoot","Auto scope","Wait for scope before auto shoot","Auto shoot: min interval","Auto shoot: lock time","Auto shoot: stop above speed","Scope wait: off"}})
-    route("Combat_Silent_L_Silent_targeting","aim",{fov={"Silent draw FOV","Silent FOV color","Silent FOV gradient","Silent FOV second color","Silent FOV fill","Silent FOV fill color","Silent FOV fill gradient","Silent FOV fill second color","Silent FOV fill opacity"}})
-    route("Combat_Silent_R_Rage_targeting","rage",{pen={"Wall minimum damage","Wall minimum damage value"}})
-    route("Combat_Silent_R_Penetration","pen");route("Combat_Silent_R_Force_Origin_settings","pen")
-    route("Combat_Obsidian_L_Obsidian_Aimbot","obs");route("Combat_Obsidian_L_Drag_area","obsd")
-    route("Combat_Obsidian_R_Targeting","obst");route("Combat_Obsidian_R_Input_shield","obss")
-    route("Combat_Weapon_L_Weapon_control","gun");route("Combat_Weapon_L_Weapon_modifiers","gun");route("Combat_Weapon_R_Reload","rel")
-    route("Combat_Trigger_L_Triggerbot","trg",{
-        trgt={"Trigger hitbox","Trigger multi hitbox","Trigger selected hitboxes","Trigger auto wall","Trigger wall minimum damage","Trigger minimum damage","Trigger minimum damage value","Trigger hitchance","Trigger hitchance minimum","Trigger sampled hitchance","Trigger targets: off"},
-        trgd={"Trigger draw spread","Trigger spread color","Trigger spread gradient","Trigger spread second color","Trigger spread fill","Trigger spread fill color","Trigger spread fill gradient","Trigger spread fill second color","Trigger spread fill opacity"}})
-    route("Combat_Trigger_R_Close_range","close")
-    route("Visuals_Radar_logs_L_Radar","radar");route("Visuals_Radar_logs_L_Radar_settings","radar")
-    route("Visuals_Radar_logs_R_Notifications","log");route("Visuals_Radar_logs_R_Spectators","spec")
-    route("Visuals_Stage_ESP_L_Stage_7_ESP","esp");route("Visuals_Stage_ESP_L_ESP_colors","espc");route("Visuals_Stage_ESP_R_ESP_elements","espe")
-    route("Visuals_Stage_ESP_L_Head_dot_settings","espc");route("Visuals_Stage_ESP_R_360_marker","espc")
-    route("Visuals_Footsteps_L_Footstep_ESP","steps");route("Visuals_Footsteps_R_360_footstep_indicator","stepi")
-    route("Visuals_World_L_Sound_and_memory","snd")
-    route("Visuals_World_L_Crosshair","cross",{peni={"Penetration indicator","Penetration: off","Penetrable color","Blocked color","Penetration indicator size"}})
-    route("Visuals_World_R_World_camera","cam")
-    route("Visuals_Lighting_L_Lighting","light");route("Visuals_Lighting_R_Post_processing","post")
-    route("Visuals_Bullet_FX_L_Local_bullet_effects","bul")
-    route("Visuals_Hit_feedback_L_Hit_kill_feedback","mark",{log={"Impact unavailable","Kill unavailable","Estimated hit damage","Damage estimate: off","Observed hit HP","Readable hit zones","Expanded kill log","Separate event logs","Log impact events","Log kill events"}})
-    route("Visuals_Hit_feedback_R_Feedback_effects","sfx",{part={"Source-style particles","Particles: off","Hit particles","Hit particle color","Kill particles","Kill particle color"}})
-    route("Visuals_Local_model_L_Local_character","body");route("Visuals_Local_model_R_Removals","body")
-    route("Visuals_Local_model_R_Viewmodel","view");route("Visuals_Local_model_L_Viewmodel_offsets","off")
-    route("Visuals_Grenades_L_Grenade_trajectory","nade")
-    route("Visuals_Grenades_R_Active_grenades","nadel",{nadez={"Grenade zones","Zone ground fill","Zone timer","Show smoke zones","Show fire zones","Zone labels","Separate zone label colors","Smoke label color","Fire label color","Zone fill opacity","Smoke zone color","Fire zone color","Zone line width"}})
-    route("Visuals_Sky_weather_L_Skybox","sky");route("Visuals_Sky_weather_R_Weather_effects","sky")
-    route("Tools_Bomb_L_Bomb_ESP","bomb");route("Tools_Bomb_R_Interactions","bombi");route("Tools_Effects_L_Effects","fx")
-    route("Tools_Movement_L_Movement","bhop",{
-        tech={"Prediction: off","Edge jump","Jump bug","Edge bug","Pixel surf assist","Source-style movement","Source movement: off"},
-        util={"Infinite jump (lobby)","Anti AFK","Auto peek","Auto peek: off"},
-        cam={"Third person"}})
-    route("Tools_Movement_R_Third_person_settings","cam")
-    route("Tools_Movement_R_AntiAim_New","aa",{
-        aam={"Manual yaw","Manual left / off","Manual right / off","Manual left key","Manual right key","Auto manual","Manual yaw angle"},
-        aaa={"Spin in air","Air spin speed","Air pitch","Fake duck","Duck rate"}})
-    route("Tools_Auto_buy_L_Auto_buy","buy")
-
-    -- shorter captions where the panel title already says it
-    local DISPLAY={["Silent verify targets"]="Verify targets",["Silent hitbox selection"]="Hitbox selection",["Silent selected hitboxes"]="Hitboxes",["Silent preferred hitbox"]="Preferred hitbox",
-        ["Silent FOV limit"]="FOV limit",["Silent FOV angle"]="FOV angle",["Silent draw FOV"]="Draw",["Silent FOV color"]="Color",["Silent FOV gradient"]="Gradient",["Silent FOV second color"]="Second color",
-        ["Silent FOV fill"]="Fill",["Silent FOV fill color"]="Fill color",["Silent FOV fill gradient"]="Fill gradient",["Silent FOV fill second color"]="Fill second",["Silent FOV fill opacity"]="Fill opacity",
-        ["Wait for scope before auto shoot"]="Wait for scope",["Auto shoot: min interval"]="Min interval",["Auto shoot: lock time"]="Lock time",["Auto shoot: stop above speed"]="Max own speed",
-        ["Trigger hitbox"]="Hitbox",["Trigger multi hitbox"]="Multi hitbox",["Trigger selected hitboxes"]="Hitboxes",["Trigger auto wall"]="Auto wall",["Trigger wall minimum damage"]="Wall min damage",
-        ["Trigger minimum damage"]="Min damage",["Trigger minimum damage value"]="Damage",["Trigger hitchance"]="Hitchance",["Trigger hitchance minimum"]="Chance",["Trigger sampled hitchance"]="Sampled chance",
-        ["Trigger draw spread"]="Draw",["Trigger spread color"]="Color",["Trigger spread gradient"]="Gradient",["Trigger spread second color"]="Second color",["Trigger spread fill"]="Fill",
-        ["Trigger spread fill color"]="Fill color",["Trigger spread fill gradient"]="Fill gradient",["Trigger spread fill second color"]="Fill second",["Trigger spread fill opacity"]="Fill opacity",
-        ["Trigger team check"]="Team check",["Trigger scoped only"]="Scoped only",["Trigger reaction delay"]="Reaction",["Trigger delay"]="Delay",["Trigger range"]="Range",["Trigger game firing direction"]="Game fire direction"}
-
-    local realTab=tab
-    local panelSlot={}   -- panel id -> {page, column, title, icon}
-    for _,spec in ipairs(LAYOUT) do
-        local top=realTab(spec[1],spec[2])
-        for _,pageSpec in ipairs(spec[3]) do
-            local page=top:CreateSubTab({Name=pageSpec[1]})
-            for _,panel in ipairs(pageSpec[2]) do panelSlot[panel[1]]={page=page,column=panel[2],title=panel[3],icon=panel[4]} end
-        end
+    local function right(page,name,icon,collapsed)
+        local g=page:AddRightGroupbox({Name=name,Icon=icon,Collapsed=collapsed==true})
+        return wire(g,(scope[page] or "Tab").."_R_"..tag(name))
     end
-    local built={}
-    local function panelFor(id)
-        local group=built[id]
-        if not group then
-            local slot=panelSlot[id]
-            group=wire(slot.page:Groupbox({Name=slot.title,Icon=slot.icon,Side=({"Left","Middle","Right"})[slot.column]}),"Panel_"..id)
-            built[id]=group
-        end
-        return group
-    end
-    -- stand-in for an old group: every control keeps its old flag and lands in its new panel
-    local function proxy(path)
-        local entry=ROUTE[path]
-        local group={IsCollapsed=function()return false end,SetCollapsed=function()end}
-        for _,method in ipairs({"CreateToggle","CreateSlider","CreateDropdown","CreateColorPicker","CreateKeybind","CreateInput","CreateButton","CreateLabel"}) do
-            group[method]=function(_,options)
-                local name=options.Name or options.Text or method
-                local panel=entry and (entry[name] or entry[1]) or "util"
-                if method~="CreateButton" and method~="CreateLabel" then
-                    options.Flag=options.Flag or ("Noir_"..path.."_"..tag(name))
-                end
-                if options.Name then
-                    options.PanicName=options.Name
-                    options.Name=DISPLAY[options.Name] or options.Name
-                end
-                local target=panelFor(panel)
-                return target[method](target,options)
-            end
-        end
-        return group
-    end
-    -- panels must be created in LAYOUT order, not in the order their first control happens to appear
-    for _,spec in ipairs(LAYOUT) do for _,pageSpec in ipairs(spec[3]) do for _,panel in ipairs(pageSpec[2]) do panelFor(panel[1]) end end end
-    local function legacyTab(name)local page={};scope[page]=tag(name);return page end
-    local function sub(parent,name)local page={};scope[page]=(scope[parent] or "Page").."_"..tag(name);return page end
-    local function left(page,name)return proxy((scope[page] or "Tab").."_L_"..tag(name)) end
-    local function right(page,name)return proxy((scope[page] or "Tab").."_R_"..tag(name)) end
-    return realTab,legacyTab,sub,left,right
-    end)()
-    local combat=legacyTab("Combat")
+    local combat=tab("Combat","crosshair")
     local silent=sub(combat,"Silent")
     local sa=left(silent,"Silent Aim","target")
     bridge(sa,"SILENT","Silent Aim 360°")
@@ -32651,7 +32533,7 @@ local function buildAirflow()
     closeCombat:CreateToggle({Name="Source-style close targeting",Desc="Opt-in: live roster, head-origin knife ray/sphere and nearest-root Zeus",CurrentValue=false,Callback=function(v)close.SourceMode=v end})
     closeCombat:CreateLabel({Text="Close range: off",Update=function()return "Close range: "..close.Status end,UpdateRate=0.5})
 
-    local visuals=legacyTab("Visuals")
+    local visuals=tab("Visuals","eye")
     local radarPage=sub(visuals,"Radar / logs")
     local rad=left(radarPage,"Radar","target")
     local radToggle=bridge(rad,"RADAR","Radar")
@@ -32903,7 +32785,7 @@ local function buildAirflow()
     ;(function()
     local preview=state.skinPreview
     preview.ValidSkins={};preview.Catalog={}
-    local skinsTab=realTab("Skinchanger","sparkles")
+    local skinsTab=tab("Skinchanger","sparkles")
     local showcase
     local kSkinFile="Noir_BloxStrike_skins.json"
     local http=game:GetService("HttpService")
@@ -33098,7 +32980,7 @@ local function buildAirflow()
     end)
     end)()
 
-    local tools=legacyTab("Tools")
+    local tools=tab("Tools","settings")
     local bombPage=sub(tools,"Bomb")
     local bomb=left(bombPage,"Bomb ESP","bomb")
     bridge(bomb,"BOMB ESP","Bomb ESP");bridge(bomb,"BOMB TIMER","Bomb timer")
@@ -33137,7 +33019,7 @@ local function buildAirflow()
     move:CreateLabel({Text="Auto peek: off",Update=function()return "Auto peek: "..state.autoPeek.Status end,UpdateRate=0.5})
     local aa=state.antiAim
      
-    local anti=right(movement,"AntiAim_New")
+    local anti=wire(movement:AddRightGroupbox({Name="Anti Aim",Icon="shield"}),(scope[movement] or "Tab").."_R_AntiAim_New")
     anti:CreateToggle({Name="Anti Aim",Desc="Movement commands; rejoin before testing",CurrentValue=false,Callback=aa.SetEnabled})
     anti:CreateLabel({Text="Anti Aim: off",Update=function()return aa.GetStatus()end,UpdateRate=0.5})
     anti:CreateLabel({Text="Reference: off",Update=function()return aa.GetDetails()end,UpdateRate=0.5})
@@ -33177,13 +33059,13 @@ local function buildAirflow()
     buy:CreateToggle({Name="Retry failed buy calls",Desc="Opt-in: up to three calls after errors; an error may follow a submitted request",CurrentValue=false,Callback=function(v)sh.BuyRetryErrors=v end})
     buy:CreateLabel({Text="Auto buy: off",Update=function()return "Auto buy: "..(sh.BuyStatus or "off") end,UpdateRate=0.5})
 
-    local settingsTab=realTab("Settings","settings")
-    local interface=wire(settingsTab:AddLeftGroupbox({Name="Interface",Icon="settings"}),"Settings_L_Interface")
+    local settingsTab=tab("Settings","settings")
+    local interface=left(settingsTab,"Interface","settings")
     interface:CreateKeybind({Name="Menu key",CurrentKeybind="RightControl",OnChanged=function(key)if key then window:SetKeybind(key) end end})
     dropdown(interface,"Toggle button",{"Mobile only","Mobile & PC"},"Mobile & PC",function(v)window:SetToggleButtonPlatform(v=="Mobile & PC" and "Both" or "Mobile") end)
     interface:CreateToggle({Name="Backdrop",CurrentValue=false,Callback=function(v)window:SetBackdrop(v) end})
      
-    local panic=wire(settingsTab:AddLeftGroupbox({Name="Panic",Icon="shield"}),"Settings_L_Panic")
+    local panic=left(settingsTab,"Panic","shield")
     local panicEnabled=false
     local panicButton=Instance.new("TextButton")
     panicButton.Name="NoirPanicButton"
@@ -33235,6 +33117,89 @@ local function buildAirflow()
         panicEnabled=v;panicButton.Visible=v and UserInputService.TouchEnabled
     end})
     panic:CreateKeybind({Name="Panic key",CurrentKeybind="RightShift",OnChanged=function()end,Callback=activatePanic})
+    -- FPS boost: visual-only, restored when switched off. Part Material is left alone (wall penetration reads it).
+    ;(function()
+        local Lighting=game:GetService("Lighting")
+        local boost={on=false,token=0,particles=true}
+        local saved=setmetatable({},{__mode="k"})
+        local connections={}
+        local function put(object,property,value)
+            pcall(function()
+                local current=object[property]
+                if current==value then return end
+                local record=saved[object]
+                if not record then record={};saved[object]=record end
+                if record[property]==nil then record[property]=current end
+                object[property]=value
+            end)
+        end
+        local function apply(object)
+            if object:IsA("BasePart") then
+                if not object:IsA("Terrain") then put(object,"CastShadow",false) end
+            elseif object:IsA("Decal") then -- Texture inherits from Decal
+                put(object,"Transparency",1)
+            elseif object:IsA("ParticleEmitter") or object:IsA("Trail") or object:IsA("Smoke") or object:IsA("Fire") or object:IsA("Sparkles") then
+                if boost.particles then put(object,"Enabled",false) end
+            elseif object:IsA("PostEffect") then
+                put(object,"Enabled",false)
+            elseif object:IsA("Atmosphere") then
+                put(object,"Density",0)
+            elseif object:IsA("Clouds") then
+                put(object,"Enabled",false)
+            end
+        end
+        local function skipped(object)
+            local camera=Workspace.CurrentCamera
+            local characters=Workspace:FindFirstChild("Characters")
+            return (camera and object:IsDescendantOf(camera)) or (characters and object:IsDescendantOf(characters))
+        end
+        local function disable()
+            boost.on=false;boost.token=boost.token+1
+            for _,connection in ipairs(connections) do connection:Disconnect() end
+            table.clear(connections)
+            for object,record in pairs(saved) do
+                for property,value in pairs(record) do pcall(function()object[property]=value end) end
+            end
+            table.clear(saved)
+        end
+        local function enable()
+            if boost.on then return end
+            boost.on=true;boost.token=boost.token+1
+            local token=boost.token
+            put(Lighting,"GlobalShadows",false)
+            local terrain=Workspace:FindFirstChildOfClass("Terrain")
+            if terrain then
+                put(terrain,"WaterWaveSize",0);put(terrain,"WaterWaveSpeed",0);put(terrain,"WaterReflectance",0)
+            end
+            pcall(function()put(settings().Rendering,"QualityLevel",Enum.QualityLevel.Level01)end)
+            for _,root in ipairs({Workspace,Lighting}) do
+                connections[#connections+1]=root.DescendantAdded:Connect(function(object)
+                    if boost.on and not skipped(object) then apply(object) end
+                end)
+            end
+            -- the map is processed in small batches so switching it on does not freeze the game
+            task.spawn(function()
+                for _,root in ipairs({Lighting,Workspace}) do
+                    for index,object in ipairs(root:GetDescendants()) do
+                        if token~=boost.token then return end
+                        if object.Parent and not skipped(object) then apply(object) end
+                        if index%400==0 then task.wait() end
+                    end
+                end
+            end)
+        end
+        local panel=right(settingsTab,"Performance","zap")
+        panel:CreateToggle({Name="FPS boost",Desc="Shadows, textures and post effects off",CurrentValue=false,Callback=function(value)
+            if value then enable() else disable() end
+        end})
+        panel:CreateToggle({Name="Boost: hide particles",Desc="Also hides game smoke and fire particles",CurrentValue=true,Callback=function(value)
+            boost.particles=value
+            if boost.on then disable();enable() end
+        end})
+        local watch;watch=RunService.Heartbeat:Connect(function()
+            if not gui.Parent then watch:Disconnect();disable() end
+        end)
+    end)()
     settingsTab:CreateConfigManager({Name="Configs",Side="Left"})
     settingsTab:CreateThemeManager({Name="Themes",Side="Right"})
      
