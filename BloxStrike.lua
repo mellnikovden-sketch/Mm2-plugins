@@ -2510,7 +2510,7 @@ end
 
  
 do
-    local movement = {bhop=false, autoBhop=false, autoStrafe=false, slowWalk=false, third=false, collision=true, distance=8, bhopReady=false, thirdReady=false, sourceStyle=false}
+    local movement = {bhop=false, autoBhop=false, autoStrafe=false, slowWalk=false, bhopStrafe=true, third=false, collision=true, distance=8, bhopReady=false, thirdReady=false, sourceStyle=false}
     state.movement = movement
     local bhopButton = makeToggle("BHOP", 30)
     local thirdButton = makeToggle("THIRD PERSON", 31)
@@ -2581,42 +2581,23 @@ do
         if movement.slowWalk and walking and grounded==true and type(command.Buttons)=="number" then
             command.Buttons=bit32.bor(command.Buttons,4)  
         end
-        if movement.autoStrafe and walking and grounded==false and typeof(command.Move)=="Vector2" then
-            local velocity=ms and ms.Velocity or character.GlobalVelocity
-            local yaw=tonumber(command.LookYaw) or (ms and tonumber(ms.LookYaw))
-            if typeof(velocity)=="Vector3" and yaw then
-                local vx,vz=velocity.X,velocity.Z
-                local speed=math.sqrt(vx*vx+vz*vz)
-                if speed>0.05 then
-                    local nx,nz=vz/speed,-vx/speed
-                    local sy,cy=math.sin(yaw),math.cos(yaw)
-                    local m=command.Move
-                    local wishX,wishZ=cy*m.X+sy*m.Y,-sy*m.X+cy*m.Y
-                    local side=wishX*nx+wishZ*nz
-                    if math.abs(side)>0.01 then strafeSide=side>0 and 1 or -1
-                    elseif lastStrafeYaw then
-                        local delta=math.atan2(math.sin(yaw-lastStrafeYaw),math.cos(yaw-lastStrafeYaw))
-                        if math.abs(delta)>0.0001 then strafeSide=delta>0 and 1 or -1 else strafeSide=-strafeSide end
-                    else strafeSide=-strafeSide end
-                    command.Move=Vector2.new((cy*nx-sy*nz)*strafeSide,(sy*nx+cy*nz)*strafeSide)
-                elseif command.Move.Magnitude<0.001 then
-                    strafeSide=-strafeSide;command.Move=Vector2.new(strafeSide,0)
-                end
-                lastStrafeYaw=yaw
-            end
-        else lastStrafeYaw=nil end
         if not bhopActive(character,command,walking) then lastGroundPulse=false;return end
-        if type(command.Buttons)~="number" or type(character.OnGround)~="boolean" then return end
-        local pulse=character.OnGround and not lastGroundPulse
+        -- the simulation state is a tick fresher than character.OnGround; a late jump loses speed to ground friction
+        local current=type(snapshot)=="table" and snapshot.State
+        local onGround=type(current)=="table" and current.OnGround
+        if type(onGround)~="boolean" then onGround=character.OnGround end
+        if type(command.Buttons)~="number" or type(onGround)~="boolean" then return end
+        local pulse=onGround and not lastGroundPulse
         lastGroundPulse=pulse
         command.Buttons=pulse and bit32.bor(command.Buttons,1) or bit32.band(command.Buttons,bit32.bnot(1))
     end
      
     local function applySourceStrafe(character,snapshot,command,predictionOverride)
-        if not movement.sourceStyle or not movement.autoStrafe or predictionOverride or not context.alive or context.blocked then return end
+        if predictionOverride or not context.alive or context.blocked then return end
         if type(character)~="table" or type(command)~="table" or typeof(command.Move)~="Vector2" then return end
         if character.Player and character.Player~=localPlayer then return end
         if character.Character and context.character and character.Character~=context.character then return end
+        if not movement.autoStrafe and not (movement.bhopStrafe and bhopActive(character,command,true)) then lastStrafeYaw=nil;return end
         local current=type(snapshot)=="table" and snapshot.State or character.MovementState
         if type(current)~="table" or current.OnGround~=false or (current.MovementMode~=nil and current.MovementMode~="Walking") then return end
         local velocity=current.Velocity or character.GlobalVelocity
@@ -2649,7 +2630,8 @@ do
             else side=-strafeSide end
         end
         strafeSide=side
-        command.Move=Vector2.new((cy*nx-sy*nz)*side,(sy*nx+cy*nz)*side)
+        local best=state.bestStrafe and state.bestStrafe(snapshot,current,command,vx/speed,vz/speed,side,sy,cy)
+        command.Move=best or Vector2.new((cy*nx-sy*nz)*side,(sy*nx+cy*nz)*side)
     end
     local attemptedClass,attemptedFunction
     local function installBhop(class)
@@ -9085,6 +9067,25 @@ do
             if message:find("lacking capability",1,true) or message:find("cannot access",1,true) then q.Blocked=true;q.BlockReason=message end
         end
         return table.unpack(result,1,result.n)
+    end
+    local strafeAngles={90,80,100,70,110}
+    function state.bestStrafe(snapshot,current,command,dx,dz,side,sy,cy)
+        if q.Blocked or type(command.Buttons)~="number" then return nil end
+        local bestMove,bestSpeed
+        for _,degrees in ipairs(strafeAngles) do
+            local angle=math.rad(degrees)*side
+            local c,s=math.cos(angle),math.sin(angle)
+            -- velocity direction rotated by the angle (positive side = same side as the perpendicular fallback)
+            local wx,wz=dx*c+dz*s,dz*c-dx*s
+            local input=table.clone(command)
+            input.Move=Vector2.new(cy*wx-sy*wz,sy*wx+cy*wz)
+            local ok,nextState=safeSimulation(predict,snapshot,current,input,command.Buttons)
+            local velocity=ok and type(nextState)=="table" and nextState.Velocity
+            if typeof(velocity)~="Vector3" then return nil end
+            local speed=velocity.X*velocity.X+velocity.Z*velocity.Z
+            if not bestSpeed or speed>bestSpeed+1e-4 then bestMove,bestSpeed=input.Move,speed end
+        end
+        return bestMove
     end
     q.GetStatus=function()
         if q.Blocked then return "Prediction: restricted; turn all prediction toggles off to retry" end
@@ -32963,6 +32964,7 @@ local function buildAirflow()
     local move=left(movement,"Movement","move")
     bridge(move,"BHOP","Bhop")
     move:CreateToggle({Name="Auto bhop",Desc="Jumps by itself while you move, no need to hold jump",CurrentValue=false,Callback=function(v)state.movement.autoBhop=v end})
+    move:CreateToggle({Name="Bhop speed strafe",Desc="Air strafes while bhopping to build speed",CurrentValue=true,Callback=function(v)state.movement.bhopStrafe=v end})
     move:CreateToggle({Name="Auto strafe",Desc="Airborne movement input; uses MovementV2",CurrentValue=false,Callback=function(v)state.movement.autoStrafe=v end})
     move:CreateToggle({Name="Slow walk",Desc="Uses the game's Walk input on ground",CurrentValue=false,Callback=function(v)state.movement.slowWalk=v end})
     move:CreateToggle({Name="Source-style movement",Desc="Opt-in: grounded Bhop and airborne strafe based on the source input state",CurrentValue=false,Callback=state.movement.SetSourceStyle})
