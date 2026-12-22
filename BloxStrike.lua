@@ -22834,269 +22834,202 @@ end
 return finishElement(self, opts, handle, parts.Frame, "Image")
 end
 
-function Tab:SkinCards(opts)
+function Tab:SkinShowcase(opts)
 opts = normalize(opts, { Title = "Name", Description = "Desc" })
-local metrics = metricsOf(self)
-local compact = metrics.Compact
-local viewHeight = math.clamp(tonumber(opts.Height) or 260, 120, 600)
-local columns = math.clamp(math.floor(tonumber(opts.Columns) or 3), 1, 6)
-local cellHeight = math.clamp(tonumber(opts.CellHeight) or 92, 60, 200)
-local gap = 6
-local inset = compact and 14 or 8
-local hasHead = type(opts.Name) == "string" and opts.Name ~= ""
-local titleTop = compact and 4 or 10
-local top = hasHead and (titleTop + 26) or inset
-local frame, frameStroke = card(self, "Frame", top + viewHeight + inset, opts)
-hoverStroke(frame, frameStroke)
-if hasHead then
-label({
-Position = UDim2.fromOffset(14, titleTop),
-Size = UDim2.new(1, -28, 0, metrics.TitleHeight),
-Text = opts.Name,
-TextSize = metrics.TextSize,
-Parent = frame,
+local window = self.Window
+local HEIGHT = 428
+local frame = create("Frame", {
+Size = UDim2.new(1, 0, 0, HEIGHT),
+BackgroundTransparency = 1,
+LayoutOrder = self:_nextOrder(),
+Parent = self.List,
+})
+frame:SetAttribute("NoDrag", true)
+
+local function panel(position, size, parent)
+local box = create("Frame", {
+Position = position,
+Size = size,
+BackgroundColor3 = Theme.Surface2,
+BorderSizePixel = 0,
+ClipsDescendants = true,
+Parent = parent or frame,
+})
+corner(box, UDim.new(0, 6))
+stroke(box, Theme.Stroke)
+return box
+end
+local function text(parent, value, position, size, textSize, align, color)
+return label({
+Position = position,
+Size = size,
+Text = value,
+TextSize = textSize,
+TextColor3 = color or Theme.Text,
+TextXAlignment = align or Enum.TextXAlignment.Left,
+TextTruncate = Enum.TextTruncate.AtEnd,
+Parent = parent,
 })
 end
-local scroller = create("ScrollingFrame", {
-Position = UDim2.fromOffset(inset, top),
-Size = UDim2.new(1, -inset * 2, 0, viewHeight),
+local function button(parent, position, size, value)
+local result = create("TextButton", {
+Position = position,
+Size = size,
 BackgroundColor3 = Theme.Surface3,
-BackgroundTransparency = 0.5,
+BorderSizePixel = 0,
+AutoButtonColor = false,
+Text = value or "",
+Parent = parent,
+})
+corner(result, UDim.new(0, 5))
+return result
+end
+
+-- top bar: master switch + engine status
+local bar = panel(UDim2.fromOffset(0, 0), UDim2.new(1, 0, 0, 34))
+local switch = button(bar, UDim2.fromOffset(5, 5), UDim2.fromOffset(150, 24))
+local switchText = text(switch, "", UDim2.new(), UDim2.fromScale(1, 1), 13, Enum.TextXAlignment.Center)
+local status = text(bar, "", UDim2.fromOffset(166, 0), UDim2.new(1, -174, 1, 0), 12, Enum.TextXAlignment.Right, Theme.Muted)
+
+local rows, previews = {}, {}
+local popup, popupRow, popupToken = nil, nil, 0
+local handle = {}
+
+local function closePopup()
+popupToken = popupToken + 1
+popupRow = nil
+if popup then
+popup:Destroy()
+popup = nil
+end
+end
+
+local function pretty(spec, value)
+if spec.text then
+return spec.text(value)
+end
+return tostring(value)
+end
+
+local function openPopup(spec, column)
+if popupRow == spec then
+closePopup()
+return
+end
+closePopup()
+popupRow = spec
+local token = popupToken
+popup = panel(UDim2.new((column - 1) / 3, column == 1 and 0 or 4, 0, 176), UDim2.new(1 / 3, -6, 0, HEIGHT - 176))
+popup.ZIndex = 5
+popup.Active = true
+local scroller = create("ScrollingFrame", {
+Position = UDim2.fromOffset(4, 4),
+Size = UDim2.new(1, -8, 1, -8),
+BackgroundTransparency = 1,
 BorderSizePixel = 0,
 ScrollBarThickness = 3,
 ScrollBarImageColor3 = Theme.Accent,
 ScrollingDirection = Enum.ScrollingDirection.Y,
 AutomaticCanvasSize = Enum.AutomaticSize.Y,
 CanvasSize = UDim2.new(),
-ClipsDescendants = true,
-Parent = frame,
+ZIndex = 5,
+Parent = popup,
 })
-corner(scroller, UDim.new(0, 6))
-stroke(scroller, Theme.Stroke)
-padding(scroller, 0, 0, gap, gap)
-create("UIGridLayout", {
-CellSize = UDim2.new(1 / columns, -((columns + 1) * gap + 4) / columns, 0, cellHeight),
-CellPadding = UDim2.fromOffset(gap, gap),
-HorizontalAlignment = Enum.HorizontalAlignment.Center,
-SortOrder = Enum.SortOrder.LayoutOrder,
-Parent = scroller,
-})
-
-local selected = opts.Default
-local handle = { Value = selected }
-local cells = {}
-local signature = nil
-local loadQueued = false
-
-local function applyState(item)
-local on = item.entry.value == selected
-if item.on ~= on then
-item.on = on
-item.stroke.Color = on and Theme.Accent or Theme.Stroke
-item.stroke.Thickness = on and 2 or 1
-item.cell.BackgroundColor3 = on and Theme.AccentDark or Theme.Surface2
-end
-end
-local function paint()
-for _, item in ipairs(cells) do
-applyState(item)
-end
-end
-
-
-local function loadVisible()
- 
-local rowHeight = cellHeight + gap
-local y = scroller.CanvasPosition.Y
-local firstRow = math.max(0, math.floor((y - gap) / rowHeight) - 1)
-local lastRow = math.floor((y + viewHeight) / rowHeight) + 1
-local from = firstRow * columns + 1
-local to = math.min(#cells, (lastRow + 1) * columns)
-for index = from, to do
-local item = cells[index]
-if item and not item.loaded then
-item.loaded = true
-local image = item.entry.image
-if type(image) == "function" then
-local ok, value = pcall(image)
-image = ok and value or nil
-end
-if type(image) == "string" and image ~= "" then
-item.image.Image = image
-item.image.ImageTransparency = 0
-end
-end
-end
-end
-local function queueLoad()
-if loadQueued then
-return
-end
-loadQueued = true
-task.defer(function()
-loadQueued = false
-if scroller.Parent then
-pcall(loadVisible)
-end
-end)
-end
-scroller:GetPropertyChangedSignal("CanvasPosition"):Connect(queueLoad)
-
-local function clear()
-for _, item in ipairs(cells) do
-item.cell:Destroy()
-end
-table.clear(cells)
-end
-
-local function choose(value, silent)
-if value == selected and handle.Value == value then
-return
-end
-selected = value
-handle.Value = value
-paint()
-if not silent then
-safeCall(opts.Callback, value)
-end
-end
-
-local buildToken = 0
-local function build(entries)
-clear()
-buildToken = buildToken + 1
-local token = buildToken
-local total = #entries
+create("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = scroller })
+local values = spec.options() or {}
+local current = spec.get()
 local function make(index)
-local entry = entries[index]
-local cell = create("TextButton", {
-Text = "",
-AutoButtonColor = false,
-BackgroundColor3 = Theme.Surface2,
-BorderSizePixel = 0,
-ClipsDescendants = true,
-LayoutOrder = index,
-Parent = scroller,
-})
-corner(cell, UDim.new(0, 6))
-local cellStroke = stroke(cell, Theme.Stroke)
-local image = create("ImageLabel", {
-Position = UDim2.fromOffset(4, 4),
-Size = UDim2.new(1, -8, 1, -26),
-BackgroundTransparency = 1,
-ImageTransparency = 1,
-ScaleType = Enum.ScaleType.Fit,
-Parent = cell,
-})
-label({
-Position = UDim2.new(0, 4, 1, -21),
-Size = UDim2.new(1, -8, 0, 18),
-Text = tostring(entry.name or entry.value),
-TextSize = 11,
-TextXAlignment = Enum.TextXAlignment.Center,
-Parent = cell,
-})
-local item = { entry = entry, cell = cell, stroke = cellStroke, image = image, loaded = false, on = false }
-cells[#cells + 1] = item
-applyState(item)
-cell.MouseButton1Click:Connect(function()
-choose(entry.value, false)
+local value = values[index]
+local item = button(scroller, UDim2.new(), UDim2.new(1, -5, 0, 26))
+item.LayoutOrder = index
+item.ZIndex = 6
+local caption = text(item, pretty(spec, value), UDim2.fromOffset(6, 0), UDim2.new(1, -12, 1, 0), 12, nil,
+value == current and Theme.Accent or Theme.Text)
+caption.ZIndex = 7
+item.MouseButton1Click:Connect(function()
+closePopup()
+safeCall(spec.set, value)
+handle:Refresh()
 end)
 end
- 
-local batch = 24
-for index = 1, math.min(total, batch) do
-make(index)
-end
-queueLoad()
-if total > batch then
+-- long skin lists are built in slices so opening does not hitch
 task.spawn(function()
-local index = batch + 1
-while index <= total do
-if token ~= buildToken or not scroller.Parent then
+for index = 1, #values do
+if token ~= popupToken or not scroller.Parent then
 return
 end
+make(index)
+if index % 40 == 0 then
 task.wait()
-if token ~= buildToken or not scroller.Parent then
-return
 end
-for k = index, math.min(total, index + batch - 1) do
-make(k)
-end
-index = index + batch
-queueLoad()
 end
 end)
 end
+
+for column, info in ipairs(opts.Columns) do
+local x = UDim2.new((column - 1) / 3, column == 1 and 0 or 4, 0, 42)
+local width = UDim2.new(1 / 3, -6, 0, 128)
+local top = panel(x, width)
+text(top, info.Title, UDim2.fromOffset(10, 4), UDim2.new(1, -20, 0, 20), 13)
+for index, spec in ipairs(info.Rows) do
+local y = 28 + (index - 1) * 32
+text(top, spec.label, UDim2.fromOffset(10, y), UDim2.new(0.34, -10, 0, 26), 12)
+local choice = button(top, UDim2.new(0.34, 2, 0, y), UDim2.new(0.66, -10, 0, 26))
+local value = text(choice, "", UDim2.fromOffset(7, 0), UDim2.new(1, -22, 1, 0), 12)
+text(choice, "v", UDim2.new(1, -15, 0, 0), UDim2.new(0, 10, 1, -2), 11, nil, Theme.Muted)
+choice.MouseButton1Click:Connect(function()
+openPopup(spec, column)
+end)
+rows[#rows + 1] = { spec = spec, value = value }
+end
+if info.Button then
+local action = button(top, UDim2.fromOffset(10, 28 + #info.Rows * 32), UDim2.new(1, -20, 0, 26))
+text(action, info.Button.text, UDim2.new(), UDim2.fromScale(1, 1), 12, Enum.TextXAlignment.Center)
+action.MouseButton1Click:Connect(function()
+closePopup()
+safeCall(info.Button.fn)
+handle:Refresh()
+end)
 end
 
-function handle:SetValues(entries, keepSelection, preserveMissing)
-if type(entries) ~= "table" then
-return
+local view = panel(UDim2.new(x.X.Scale, x.X.Offset, 0, 176), UDim2.new(1 / 3, -6, 0, HEIGHT - 176))
+text(view, info.PreviewTitle, UDim2.fromOffset(10, 4), UDim2.new(1, -20, 0, 20), 13)
+local image = create("ImageLabel", {
+Position = UDim2.fromOffset(8, 30),
+Size = UDim2.new(1, -16, 1, -62),
+BackgroundTransparency = 1,
+ScaleType = Enum.ScaleType.Fit,
+Parent = view,
+})
+local caption = text(view, "", UDim2.new(0, 6, 1, -28), UDim2.new(1, -12, 0, 20), 12, Enum.TextXAlignment.Center, Theme.Muted)
+previews[column] = { info = info, image = image, caption = caption }
 end
-local values = {}
-for index, entry in ipairs(entries) do
-values[index] = tostring(entry.value)
-end
-local newSignature = table.concat(values, "\0")
-if newSignature == signature and #cells == #entries then
 
-for index, entry in ipairs(entries) do
-local item = cells[index]
-item.entry = entry
-item.loaded = false
-item.image.Image = ""
-item.image.ImageTransparency = 1
+function handle:Refresh()
+local on = opts.Toggle.get() == true
+switchText.Text = on and "Skin changer: ON" or "Skin changer: OFF"
+switch.BackgroundColor3 = on and Theme.AccentDark or Theme.Surface3
+status.Text = opts.Status and opts.Status() or ""
+for _, row in ipairs(rows) do
+row.value.Text = pretty(row.spec, row.spec.get())
 end
-queueLoad()
-return
-end
-signature = newSignature
-build(entries)
-local found = false
-if keepSelection then
-for _, entry in ipairs(entries) do
-if entry.value == selected then
-found = true
-break
-end
-end
-end
-if found or (preserveMissing and selected ~= nil) then
-paint()
-else
-local first = entries[1] and entries[1].value or nil
-selected = nil
-handle.Value = nil
-choose(first, false)
+for _, preview in ipairs(previews) do
+local ok, asset, name = pcall(preview.info.Preview)
+preview.image.Image = ok and type(asset) == "string" and asset or ""
+preview.caption.Text = ok and tostring(name or "") or ""
 end
 end
 
-function handle:RefreshImages()
-for _, item in ipairs(cells) do
-item.loaded = false
-item.image.Image = ""
-item.image.ImageTransparency = 1
-end
-queueLoad()
-end
+switch.MouseButton1Click:Connect(function()
+safeCall(opts.Toggle.set, not (opts.Toggle.get() == true))
+handle:Refresh()
+end)
 
-function handle:Set(value, silent)
-choose(value, silent == true)
+handle:Refresh()
+return finishElement(self, opts, handle, frame, "SkinShowcase")
 end
-handle.SetValue = handle.Set
+Tab.CreateSkinShowcase = Tab.SkinShowcase
 
-function handle:Get()
-return selected
-end
-
-if opts.Values then
-handle:SetValues(opts.Values, true)
-end
-return finishElement(self, opts, handle, frame, "SkinCards")
-end
-Tab.CreateSkinCards = Tab.SkinCards
-Tab.AddSkinCards = Tab.SkinCards
 
 function Tab:Viewport(opts)
 local parts
@@ -32814,10 +32747,8 @@ local function buildAirflow()
     ;(function()
     local preview=state.skinPreview
     preview.ValidSkins={};preview.Catalog={}
-    local skinsPage=sub(visuals,"Skin changer")
-    -- not wrapped by wire(): skins autosave to their own file, so window configs can't overwrite the picks
-    local skinPanel=skinsPage:AddLeftGroupbox({Name="Skin changer",Icon="sparkles"})
-
+    local skinsTab=tab("Skinchanger","sparkles")
+    local showcase
     local kSkinFile="Noir_BloxStrike_skins.json"
     local http=game:GetService("HttpService")
     local saved={enabled=false,knifeModel="Stock",gloveModel="Stock",wear=0,knife={},glove={},weapons={}}
@@ -32848,8 +32779,6 @@ local function buildAirflow()
         return type(value)=="string" and value or "Stock"
     end
 
-    local knifeModel,gloveModel,weaponModel,knifeGrid,gloveGrid,weaponGrid;local modelSignatures={}
-    local gridState={knife={},glove={},weapon={}};local wearDirtyAt
 
     local function skinSortKey(name)
         return (tostring(name):gsub("%d+",function(n)
@@ -32938,118 +32867,81 @@ local function buildAirflow()
         return nil
     end
 
-    -- skin card grids (shitaro-style picker): rebuilt when the model / skin list changes, images-only refresh on wear change
-    local function refreshGrid(kind,imagesOnly)
-        local grid=kind=="knife" and knifeGrid or (kind=="glove" and gloveGrid or weaponGrid)
-        if not grid then return end
-        local model=kind=="knife" and preview.KnifeModel or (kind=="glove" and preview.GloveModel or preview.WeaponName)
-        local st=gridState[kind]
-        local options
-        if kind=="weapon" and (model==nil or model=="None") then
-            options={"Stock"}
-        elseif imagesOnly and st.options and st.model==model then
-            options=st.options
-        else
-            options=skinOptions(model)
-        end
-        local sig=tostring(model).."|"..table.concat(options,"\0")
-        grid:Set(savedPick(kind,model),true)
-        if imagesOnly or st.sig~=sig then
-            st.sig,st.options,st.model=sig,options,model
-            local entries={}
-            local noImage=kind=="weapon" and (model==nil or model=="None")
-            for _,finish in ipairs(options) do
-                entries[#entries+1]={value=finish,name=finish=="Stock" and "Stock" or prettySkin(finish),image=(not noImage) and function()return cardAsset(model,finish,kind) end or nil}
-            end
-            grid:SetValues(entries,true,true)
-        end
+    local function refresh()if showcase then pcall(showcase.Refresh,showcase) end end
+    local function apply()saveSkins();flush() end
+    preview.KnifeList={Get=function()return savedPick("knife",preview.KnifeModel) end}
+    preview.GloveList={Get=function()return savedPick("glove",preview.GloveModel) end}
+    preview.WeaponName="None"
+
+    local function finishText(value)return value=="Stock" and "Default" or prettySkin(value) end
+    local function modelText(value)return (value=="Stock" or value=="None") and "Default" or value end
+    local wearValues={0,0.11,0.26,0.41,0.7}
+    local wearNames={"Factory New","Minimal Wear","Field-Tested","Well-Worn","Battle-Scarred"}
+    local wearLimits={0.07,0.15,0.38,0.45,1}
+    local function wearText(value)
+        for i,limit in ipairs(wearLimits) do if value<=limit then return wearNames[i] end end
+        return wearNames[5]
     end
-    local function refreshGrids()
-        refreshGrid("knife");refreshGrid("glove");refreshGrid("weapon")
+    local function setEnabled(v)preview.Enabled=v==true;saved.enabled=preview.Enabled;apply() end
+    local function currentWeapon()
+        if preview.WeaponName=="None" then preview.WeaponName=preview.GetWeapons()[2] or "None" end
+        return preview.WeaponName
     end
-    local function refreshModels()
-        for _,item in ipairs({{knifeModel,"knife"},{gloveModel,"glove"},{weaponModel,"weapon"}}) do
-            local widget,kind=item[1],item[2]
-            if widget and type(widget.Refresh)=="function" then
-                local options=kind=="weapon" and preview.GetWeapons() or preview.GetModels(kind);local signature=table.concat(options,"\0")
-                if signature~=modelSignatures[kind] then
-                    modelSignatures[kind]=signature
-                    syncing=true
-                    pcall(widget.Refresh,widget,options,true,false)
-                    local want=kind=="knife" and saved.knifeModel or (kind=="glove" and saved.gloveModel or preview.WeaponName)
-                    if table.find(options,want) then pcall(widget.Set,widget,want,true) end
-                    if kind=="knife" then preview.KnifeModel=saved.knifeModel elseif kind=="glove" then preview.GloveModel=saved.gloveModel end
-                    syncing=false
-                end
-            end
-        end
+    local function weaponPick()return savedPick("weapon",currentWeapon()) end
+    local function previewOf(kind,model,finish)
+        if model=="None" then return nil,"Pick a weapon" end
+        skinOptions(model)   -- loads the catalog rows the image lookup reads
+        local name=(model=="Stock" and "Default" or model).." | "..finishText(finish)
+        return cardAsset(model,finish,kind),name
+    end
+    local function modelRows(kind,label,field,extra)
+        local rows={
+            {label=label,text=modelText,get=function()return preview[field] end,options=function()return preview.GetModels(kind) end,
+                set=function(v)preview[field]=v;saved[kind.."Model"]=v;apply() end},
+            {label="Skin",text=finishText,get=function()return savedPick(kind,preview[field]) end,options=function()return skinOptions(preview[field]) end,
+                set=function(v)if preview[field]~="Stock" then saved[kind][preview[field]]=v;apply() end end}}
+        if extra then rows[#rows+1]=extra end
+        return rows
     end
 
-    local skinToggle=skinPanel:CreateToggle({Name="Skin changer",Desc="Only you: knife / glove model and finish; autosaved",CurrentValue=saved.enabled,Callback=function(v)preview.Enabled=v;saved.enabled=v==true;saveSkins();flush() end})
-    table.insert(panicControls,skinToggle)
-    skinPanel:CreateLabel({Text="Changer: off",Update=function()return "Changer: "..preview.Status end,UpdateRate=0.5})
-    skinPanel:CreateLabel({Text="Catalog: fallback list",Update=function()return "Catalog: "..preview.SchemaStatus end,UpdateRate=1})
-    skinPanel:CreateLabel({Text="Selection",Update=function()return preview.DebugSel end,UpdateRate=1})
-    skinPanel:CreateLabel({Text="Hits",Update=function()return preview.DebugHits end,UpdateRate=1})
-    skinPanel:CreateLabel({Text="Seen",Update=function()return preview.DebugSeen end,UpdateRate=1})
-    knifeModel=dropdown(skinPanel,"Knife model",preview.GetModels("knife"),preview.KnifeModel,function(v)
-        if syncing then return end
-        preview.KnifeModel=type(v)=="string" and v or "Stock";saved.knifeModel=preview.KnifeModel;saveSkins();refreshGrids();flush()
-    end)
-    slider(skinPanel,"Knife wear",0,100,1,math.floor(preview.KnifeWear*100+0.5),"%",function(v)preview.KnifeWear=v/100;saved.wear=v/100;saveSkins();wearDirtyAt=os.clock();flush() end)
-    gloveModel=dropdown(skinPanel,"Glove model",preview.GetModels("glove"),preview.GloveModel,function(v)
-        if syncing then return end
-        preview.GloveModel=type(v)=="string" and v or "Stock";saved.gloveModel=preview.GloveModel;saveSkins();refreshGrids();flush()
-    end)
-    weaponModel=dropdown(skinPanel,"Weapon (experimental)",preview.GetWeapons(),"None",function(v)
-        if syncing then return end
-        preview.WeaponName=type(v)=="string" and v or "None"
-        refreshGrid("weapon")
-        if weaponGrid then weaponGrid:Set(savedPick("weapon",preview.WeaponName),true) end
-    end)
-    preview.KnifeInput=skinPanel:CreateInput({Name="Knife skin name (manual)",Desc="Optional override; Stock = use the picked card",CurrentValue="Stock",PlaceholderText="Exact game skin name",Callback=function(v)preview.KnifeSkin=tostring(v) end})
-    preview.GloveInput=skinPanel:CreateInput({Name="Glove skin name (manual)",Desc="Optional override; Stock = use the picked card",CurrentValue="Stock",PlaceholderText="Exact game skin name",Callback=function(v)preview.GloveSkin=tostring(v) end})
+    showcase=skinsTab:CreateSkinShowcase({
+        Toggle={get=function()return preview.Enabled end,set=setEnabled},
+        Status=function()return preview.Status end,
+        Columns={
+            {Title="Weapons",PreviewTitle="Weapon preview",
+                Rows={
+                    {label="Weapon",text=modelText,get=currentWeapon,options=function()return preview.GetWeapons() end,set=function(v)preview.WeaponName=v end},
+                    {label="Skin",text=finishText,get=weaponPick,options=function()return currentWeapon()=="None" and {"Stock"} or skinOptions(currentWeapon()) end,
+                        set=function(v)if currentWeapon()~="None" then saved.weapons[currentWeapon()]=v;apply() end end}},
+                Preview=function()return previewOf("weapon",currentWeapon(),weaponPick()) end},
+            {Title="Knives",PreviewTitle="Knife preview",
+                Rows=modelRows("knife","Knife","KnifeModel",
+                    {label="Wear",text=wearText,get=function()return preview.KnifeWear end,options=function()return wearValues end,
+                        set=function(v)preview.KnifeWear=v;saved.wear=v;apply() end}),
+                Preview=function()return previewOf("knife",preview.KnifeModel,savedPick("knife",preview.KnifeModel)) end},
+            {Title="Gloves",PreviewTitle="Glove preview",
+                Rows=modelRows("glove","Gloves","GloveModel"),
+                Button={text="Reset all skins",fn=function()
+                    preview.KnifeModel="Stock";preview.GloveModel="Stock";preview.KnifeWear=0
+                    saved.knifeModel="Stock";saved.gloveModel="Stock";saved.wear=0
+                    table.clear(saved.knife);table.clear(saved.glove);table.clear(saved.weapons)
+                    apply()
+                end},
+                Preview=function()return previewOf("glove",preview.GloveModel,savedPick("glove",preview.GloveModel)) end}}})
+    table.insert(panicControls,{Set=function(_,v)setEnabled(v);refresh() end})
 
-    local skinCards=right(skinsPage,"Skins","image")
-    local function pickCallback(kind)
-        return function(value)
-            local inputKey,inputField=kind=="knife" and "KnifeSkin" or "GloveSkin",kind=="knife" and "KnifeInput" or "GloveInput"
-            if preview[inputKey]~="Stock" then
-                preview[inputKey]="Stock"
-                local widget=preview[inputField]
-                if widget and type(widget.Set)=="function" then pcall(widget.Set,widget,"Stock",true) end
-            end
-            local model=kind=="knife" and preview.KnifeModel or preview.GloveModel
-            if model~="Stock" and type(value)=="string" then saved[kind][model]=value;saveSkins() end
-            flush()
-        end
-    end
-    knifeGrid=skinCards:CreateSkinCards({Name="Knife skin",Height=250,Columns=3,Default="Stock",Callback=pickCallback("knife")})
-    gloveGrid=skinCards:CreateSkinCards({Name="Glove skin",Height=250,Columns=3,Default="Stock",Callback=pickCallback("glove")})
-    weaponGrid=skinCards:CreateSkinCards({Name="Weapon skin (experimental)",Height=250,Columns=3,Default="Stock",Callback=function(v)
-        local weapon=preview.WeaponName
-        if type(weapon)=="string" and weapon~="None" and type(v)=="string" then
-            saved.weapons[weapon]=v;saveSkins();flush()
-        end
-    end})
-    preview.KnifeList=knifeGrid;preview.GloveList=gloveGrid
-    skinCards:CreateLabel({Text="Pick a model on the left first; the grid shows that model's finishes"})
-
-    pcall(preview.SyncSchema);refreshModels();refreshGrids()
-    local lastSkinRefresh=0;local seenSchema=preview.SchemaVersion;local skinListConnection
+    pcall(preview.SyncSchema);refresh()
+    local lastSchema,lastStatusAt=0,0;local seenSchema=preview.SchemaVersion;local skinListConnection
     skinListConnection=RunService.Heartbeat:Connect(function()
         if not gui.Parent then skinListConnection:Disconnect();return end
         local now=os.clock()
-        if wearDirtyAt and now-wearDirtyAt>0.3 then wearDirtyAt=nil;if knifeGrid then pcall(knifeGrid.RefreshImages,knifeGrid) end end
-        if now-lastSkinRefresh<4 then return end;lastSkinRefresh=now
+        if now-lastStatusAt>=1 then lastStatusAt=now;refresh() end
+        if now-lastSchema<4 then return end;lastSchema=now
         pcall(preview.SyncSchema)
-        if preview.SchemaVersion~=seenSchema then
-            seenSchema=preview.SchemaVersion;optionsCache={}
-            pcall(refreshModels);pcall(refreshGrids)
-        end
+        if preview.SchemaVersion~=seenSchema then seenSchema=preview.SchemaVersion;optionsCache={};refresh() end
     end)
-
     end)()
+
     local tools=tab("Tools","settings")
     local bombPage=sub(tools,"Bomb")
     local bomb=left(bombPage,"Bomb ESP","bomb")
