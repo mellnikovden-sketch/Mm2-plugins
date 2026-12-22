@@ -33123,6 +33123,7 @@ local function buildAirflow()
         local boost={on=false,token=0,particles=true}
         local saved=setmetatable({},{__mode="k"})
         local connections={}
+        local removed={} -- SurfaceAppearance has no Enabled: detach and reattach later
         local function put(object,property,value)
             pcall(function()
                 local current=object[property]
@@ -33135,7 +33136,25 @@ local function buildAirflow()
         end
         local function apply(object)
             if object:IsA("BasePart") then
-                if not object:IsA("Terrain") then put(object,"CastShadow",false) end
+                if not object:IsA("Terrain") then
+                    put(object,"CastShadow",false)
+                    put(object,"Reflectance",0)
+                    if object:IsA("MeshPart") then put(object,"TextureID","") end
+                end
+            elseif object:IsA("SurfaceAppearance") then
+                -- deferred: parent is locked while DescendantAdded is firing
+                local token=boost.token
+                task.defer(function()
+                    local parent=object.Parent
+                    if token~=boost.token or not parent then return end
+                    if pcall(function()object.Parent=nil end) then removed[object]=parent end
+                end)
+            elseif object:IsA("SpecialMesh") then
+                put(object,"TextureId","")
+            elseif object:IsA("PointLight") or object:IsA("SpotLight") or object:IsA("SurfaceLight") or object:IsA("Beam") then
+                put(object,"Enabled",false)
+            elseif object:IsA("Explosion") then
+                put(object,"Visible",false)
             elseif object:IsA("Decal") then -- Texture inherits from Decal
                 put(object,"Transparency",1)
             elseif object:IsA("ParticleEmitter") or object:IsA("Trail") or object:IsA("Smoke") or object:IsA("Fire") or object:IsA("Sparkles") then
@@ -33161,12 +33180,16 @@ local function buildAirflow()
                 for property,value in pairs(record) do pcall(function()object[property]=value end) end
             end
             table.clear(saved)
+            for object,parent in pairs(removed) do pcall(function()object.Parent=parent end) end
+            table.clear(removed)
         end
         local function enable()
             if boost.on then return end
             boost.on=true;boost.token=boost.token+1
             local token=boost.token
             put(Lighting,"GlobalShadows",false)
+            put(Lighting,"EnvironmentDiffuseScale",0)
+            put(Lighting,"EnvironmentSpecularScale",0)
             local terrain=Workspace:FindFirstChildOfClass("Terrain")
             if terrain then
                 put(terrain,"WaterWaveSize",0);put(terrain,"WaterWaveSpeed",0);put(terrain,"WaterReflectance",0)
@@ -33180,16 +33203,17 @@ local function buildAirflow()
             -- the map is processed in small batches so switching it on does not freeze the game
             task.spawn(function()
                 for _,root in ipairs({Lighting,Workspace}) do
-                    for index,object in ipairs(root:GetDescendants()) do
+                    local slice=os.clock()
+                    for _,object in ipairs(root:GetDescendants()) do
                         if token~=boost.token then return end
                         if object.Parent and not skipped(object) then apply(object) end
-                        if index%400==0 then task.wait() end
+                        if os.clock()-slice>0.002 then task.wait();slice=os.clock() end -- 2 ms per frame
                     end
                 end
             end)
         end
         local panel=right(settingsTab,"Performance","zap")
-        panel:CreateToggle({Name="FPS boost",Desc="Shadows, textures and post effects off",CurrentValue=false,Callback=function(value)
+        panel:CreateToggle({Name="FPS boost",Desc="Shadows, lights, textures, reflections and post effects off",CurrentValue=false,Callback=function(value)
             if value then enable() else disable() end
         end})
         panel:CreateToggle({Name="Boost: hide particles",Desc="Also hides game smoke and fire particles",CurrentValue=true,Callback=function(value)
