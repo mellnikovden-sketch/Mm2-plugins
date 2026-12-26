@@ -48,77 +48,54 @@ local _CoreGui        = (typeof(game) == "Instance" and game:GetService("CoreGui
 local _Players        = (typeof(game) == "Instance" and game:GetService("Players")) or Players
 local _LocalPlayer    = _Players and _Players.LocalPlayer
 
-local BAC_KEYWORDS = {
-    "bac", "anticheat", "security", "telemetry", "detection",
-    "report", "audit", "integrity", "flag", "violation", "cheat",
-    "ac_remote", "clientcheck", "heartbeat", "validation"
-}
-
-local function match_bac_name(str)
-    if not str or _type(str) ~= "string" then return false end
-    local lower = _string_lower(str)
-    for _, kw in _ipairs(BAC_KEYWORDS) do
-        if _string_find(lower, kw, 1, true) then
-            return true
+local function create_hidden_instance(ClassName)
+    if _type(ClassName) ~= "string" then return end
+    local instance = _Instance.new(ClassName)
+    if _type(_gethui) == "function" then
+        local ok, h = _pcall(_gethui)
+        if ok and h and typeof(h) == "Instance" then
+            instance.Parent = h
         end
     end
-    return false
+    return instance
 end
 
 local is_bac_remote = _newcclosure(function(obj)
     if not obj then return false end
-    local okN, name = _pcall(function() return obj.Name end)
-    if okN and match_bac_name(name) then return true end
-
-    local okP, p = _pcall(function() return obj.Parent end)
-    if not okP or not p then return false end
-
-    for _ = 1, 8 do
+    local ok, p = _pcall(function() return obj.Parent end)
+    if not ok then return false end
+    for _ = 1, 6 do
         if p == nil or p == _game then break end
-        local ok2, pName = _pcall(function() return p.Name end)
-        if ok2 and match_bac_name(pName) then return true end
+        local ok2, name = _pcall(function() return p.Name end)
+        if ok2 and (name == "BAC" or name == "Anticheat" or name == "AntiCheat") then return true end
         local ok3, pp = _pcall(function() return p.Parent end)
         if not ok3 then break end
         p = pp
     end
+    local okName, objName = _pcall(function() return obj.Name end)
+    if okName and (objName == "BAC" or objName == "BAC_Remote" or objName == "Anticheat") then return true end
     return false
 end)
 
 local old_namecall
 old_namecall = _hookmetamethod(_game, "__namecall", _newcclosure(function(self, ...)
     local method = _getnamecall()
-    if method then
-        local mLower = _string_lower(method)
-        if (mLower == "fireserver" or mLower == "invokeserver") and is_bac_remote(self) then
+    if method and (_string_lower(method) == "fireserver" or _string_lower(method) == "invokeserver") then
+        if is_bac_remote(self) then
             return nil
         end
     end
     return old_namecall(self, ...)
 end))
 
-if _hookfunction then
-    local testRemote = _Instance.new("RemoteEvent")
-    local rawFire = testRemote.FireServer
-    if rawFire then
-        local old_fire
-        old_fire = _hookfunction(rawFire, _newcclosure(function(self, ...)
-            if is_bac_remote(self) then
-                return nil
-            end
-            return old_fire(self, ...)
-        end))
-    end
-    testRemote:Destroy()
-
-    if _LocalPlayer and _LocalPlayer.Kick then
-        local old_kick
-        old_kick = _hookfunction(_LocalPlayer.Kick, _newcclosure(function(self, ...)
-            if self == _LocalPlayer then
-                return nil
-            end
-            return old_kick(self, ...)
-        end))
-    end
+if _hookfunction and _LocalPlayer and _LocalPlayer.Kick then
+    local old_kick
+    old_kick = _hookfunction(_LocalPlayer.Kick, _newcclosure(function(self, ...)
+        if self == _LocalPlayer then
+            return nil
+        end
+        return old_kick(self, ...)
+    end))
 end
 
 local hide_imgui = _newcclosure(function()
@@ -129,14 +106,23 @@ local hide_imgui = _newcclosure(function()
         for _, child in _ipairs(children) do
             local okc, cls = _pcall(function() return child.ClassName end)
             local okn, name = _pcall(function() return child.Name end)
-            local n = _string_lower(okn and name or "")
+            local n = okn and name or ""
             local is_screen = okc and cls == "ScreenGui"
-            local is_imgui = _string_find(n, "imgui", 1, true) or _string_find(n, "noir", 1, true) or _string_find(n, "obsidian", 1, true)
+            local is_imgui = n:find("ImGui") or n:find("imgui") or n:find("IMGUI") or n:find("Noir")
+            if is_screen and not is_imgui then
+                local okp, parent = _pcall(function() return child.Parent end)
+                if okp and parent ~= _gethui() then
+                    local okpn, pname = _pcall(function() return parent.Name end)
+                    if okpn and (pname:find("ImGui") or pname:find("imgui") or pname:find("Noir")) then
+                        is_imgui = true
+                    end
+                end
+            end
             if is_screen and is_imgui then
                 if _type(_gethui) == "function" then
-                    local okHui, hui = _pcall(_gethui)
-                    if okHui and hui and typeof(hui) == "Instance" then
-                        _pcall(function() child.Parent = hui end)
+                    local okH, h = _pcall(_gethui)
+                    if okH and h and typeof(h) == "Instance" then
+                        _pcall(function() child.Parent = h end)
                     end
                 end
             else
