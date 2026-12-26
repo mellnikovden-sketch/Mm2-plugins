@@ -25,23 +25,140 @@ local setfenv           = setfenv
 local rawget            = rawget
 local rawset            = rawset
 
+local _hookmetamethod = hookmetamethod
 local _newcclosure    = newcclosure
+local _getgenv        = getgenv
+local _getrenv        = getrenv
 local _gethui         = gethui
+local _getfenv        = getfenv
+local _rawget         = rawget
+local _rawset         = rawset
+local _type           = type
 local _pcall          = pcall
+local _game           = game
 local _Instance       = Instance
+local _getnamecall    = getnamecallmethod
+local _ipairs         = ipairs
+local _pairs          = pairs
+local _tostring       = tostring
+local _select         = select
+local _setmetatable   = setmetatable
+local _getmetatable   = getmetatable
+local _rawlen         = rawlen
+local _next           = next
+local _unpack         = table.unpack or unpack
+local _CoreGui        = CoreGui
+local _Players        = Players
 
 local function create_hidden_instance(ClassName)
-    if typeof(ClassName) ~= "string" then return end
-    local instance = _Instance.new(ClassName)
-    if typeof(_gethui) == "function" then
-        local ok, h = _pcall(_gethui)
-        if ok and h and typeof(h) == "Instance" then
-            instance.Parent = h
-            return instance
-        end
+    if _type(ClassName) ~= "string" then
+        _getrenv().warn("need to be string")
+        return
     end
+    local instance = _Instance.new(ClassName)
+    instance.Parent = _gethui()
     return instance
 end
+
+local create_hidden = _newcclosure(create_hidden_instance)
+create_hidden("ScreenGui")
+
+local is_bac_remote = _newcclosure(function(obj)
+    local ok, p = _pcall(function() return obj.Parent end)
+    if not ok then return false end
+    for _ = 1, 6 do
+        if p == nil then break end
+        local ok2, name = _pcall(function() return p.Name end)
+        if ok2 and name == "BAC" then return true end
+        local ok3, pp = _pcall(function() return p.Parent end)
+        if not ok3 then break end
+        p = pp
+    end
+    return false
+end)
+
+local old_namecall
+old_namecall = _hookmetamethod(_game, "__namecall", _newcclosure(function(self, ...)
+    local method = _getnamecall()
+    if method == "FireServer" and is_bac_remote(self) then
+        return nil
+    end
+    return old_namecall(self, ...)
+end))
+
+local hide_imgui = _newcclosure(function()
+    local function scan(root)
+        if not root then return end
+        local ok, children = _pcall(function() return root:GetChildren() end)
+        if not ok then return end
+        for _, child in _ipairs(children) do
+            local okc, cls = _pcall(function() return child.ClassName end)
+            local okn, name = _pcall(function() return child.Name end)
+            local n = okn and name or ""
+            local is_screen = okc and cls == "ScreenGui"
+            local is_imgui = n:find("ImGui") or n:find("imgui") or n:find("IMGUI")
+            if is_screen and not is_imgui then
+                local okp, parent = _pcall(function() return child.Parent end)
+                if okp and parent ~= _gethui() then
+                    local okpn, pname = _pcall(function() return parent.Name end)
+                    if okpn and (pname:find("ImGui") or pname:find("imgui")) then
+                        is_imgui = true
+                    end
+                end
+            end
+            if is_screen and is_imgui then
+                _pcall(function() child.Parent = _gethui() end)
+            else
+                scan(child)
+            end
+        end
+    end
+    _pcall(function() scan(_CoreGui) end)
+    _pcall(function()
+        local lp = _Players.LocalPlayer
+        if lp then
+            local pg = lp:FindFirstChild("PlayerGui")
+            if pg then scan(pg) end
+        end
+    end)
+end)
+
+local HIDE = {
+    "getgenv","hookfunction","hookmetamethod","getrawmetatable",
+    "setreadonly","make_writeable","getrenv","gethui","newcclosure",
+    "getnamecallmethod","setnamecallmethod","getcallingscript",
+    "getconnections","firetouchinterest","fireclickdetector",
+    "getnilinstances","getinstances","getloadedmodules","getscripts",
+    "getsenv","getreg","getgc","islclosure","iscclosure","checkcaller",
+    "is_executor","identifyexecutor","getexecutorname","clonefunction",
+    "ImGui","imgui","IMGUI","getcustomasset","gethiddenproperty",
+    "sethiddenproperty","setrawmetatable","getproperties","getattributes",
+    "setattributes","getrunningscripts","getscriptbytecode","getscripthash",
+    "getscriptclosure","getcallingscript","getloadedmodules","getnilinstances",
+}
+
+local scrub_env = _newcclosure(function()
+    for i = 0, 12 do
+        local ok, env = _pcall(_getfenv, i)
+        if ok and _type(env) == "table" then
+            for _, name in _ipairs(HIDE) do
+                if _rawget(env, name) ~= nil then
+                    _rawset(env, name, nil)
+                end
+            end
+        end
+    end
+end)
+
+scrub_env()
+hide_imgui()
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        _pcall(hide_imgui)
+    end
+end)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -3909,23 +4026,6 @@ local function install(bullet, sendFunction)
         local wrap = newcclosure or function(f) return f end
         ok, result = pcall(function()
             oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
-                if getnamecallmethod() == "FireServer" then
-                    local okP, p = pcall(function() return self.Parent end)
-                    if okP and p and p.Name == "BAC" then
-                        local args = {...}
-                        local isDetection = false
-                        for _, a in ipairs(args) do
-                            local sa = tostring(a):lower()
-                            if sa:find("ban") or sa:find("detect") or sa:find("cheat") or sa:find("hook") or sa:find("flag") or sa:find("violat") then
-                                isDetection = true
-                                break
-                            end
-                        end
-                        if isDetection then
-                            return nil
-                        end
-                    end
-                end
                 if self == remote and getnamecallmethod() == "FireServer" then
                     saLog("FireServer(ShootWeapon), redirected="..tostring(state.redirected))
                     restoreCamera()
