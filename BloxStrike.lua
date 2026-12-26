@@ -25,14 +25,10 @@ local setfenv           = setfenv
 local rawget            = rawget
 local rawset            = rawset
 
-local _hookfunction   = hookfunction
 local _newcclosure    = newcclosure
 local _gethui         = gethui
 local _pcall          = pcall
-local _game           = game
 local _Instance       = Instance
-local _Players        = (typeof(game) == "Instance" and game:GetService("Players")) or Players
-local _LocalPlayer    = _Players and _Players.LocalPlayer
 
 local function create_hidden_instance(ClassName)
     if typeof(ClassName) ~= "string" then return end
@@ -45,16 +41,6 @@ local function create_hidden_instance(ClassName)
         end
     end
     return instance
-end
-
-if _hookfunction and _LocalPlayer and _LocalPlayer.Kick then
-    local old_kick
-    old_kick = _hookfunction(_LocalPlayer.Kick, _newcclosure(function(self, ...)
-        if self == _LocalPlayer then
-            return nil
-        end
-        return old_kick(self, ...)
-    end))
 end
 
 local Players = game:GetService("Players")
@@ -78,7 +64,7 @@ local config = {
     teamCheck = true,
     originRadius = 6,
     silentVerifyTargets = true,
-    silentHitboxSelection = false, silentParts = {Head=true,Chest=true,Stomach=true,Arms=true}, silentPreferred = "Head",
+    silentHitboxSelection = false, silentParts = {Head=true,Chest=true,Stomach=true,Arms=true}, silentPreferred = "Chest",
     silentFovLimit = true, silentFovAngle = 45,
 }
 
