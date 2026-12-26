@@ -26,7 +26,6 @@ local rawget            = rawget
 local rawset            = rawset
 
 local _hookmetamethod = hookmetamethod
-local _hookfunction   = hookfunction
 local _newcclosure    = newcclosure
 local _getgenv        = getgenv
 local _getrenv        = getrenv
@@ -42,14 +41,19 @@ local _getnamecall    = getnamecallmethod
 local _ipairs         = ipairs
 local _pairs          = pairs
 local _tostring       = tostring
-local _string_lower   = string.lower
-local _string_find    = string.find
+local _select         = select
+local _setmetatable   = setmetatable
+local _getmetatable   = getmetatable
+local _rawlen         = rawlen
+local _next           = next
+local _unpack         = table.unpack or unpack
 local _CoreGui        = (typeof(game) == "Instance" and game:GetService("CoreGui")) or CoreGui
 local _Players        = (typeof(game) == "Instance" and game:GetService("Players")) or Players
-local _LocalPlayer    = _Players and _Players.LocalPlayer
 
 local function create_hidden_instance(ClassName)
-    if _type(ClassName) ~= "string" then return end
+    if _type(ClassName) ~= "string" then
+        return
+    end
     local instance = _Instance.new(ClassName)
     if _type(_gethui) == "function" then
         local ok, h = _pcall(_gethui)
@@ -61,42 +65,29 @@ local function create_hidden_instance(ClassName)
 end
 
 local is_bac_remote = _newcclosure(function(obj)
-    if not obj then return false end
     local ok, p = _pcall(function() return obj.Parent end)
     if not ok then return false end
     for _ = 1, 6 do
         if p == nil or p == _game then break end
         local ok2, name = _pcall(function() return p.Name end)
-        if ok2 and (name == "BAC" or name == "Anticheat" or name == "AntiCheat") then return true end
+        if ok2 and (name == "BAC" or name == "Anticheat") then return true end
         local ok3, pp = _pcall(function() return p.Parent end)
         if not ok3 then break end
         p = pp
     end
     local okName, objName = _pcall(function() return obj.Name end)
-    if okName and (objName == "BAC" or objName == "BAC_Remote" or objName == "Anticheat") then return true end
+    if okName and (objName == "BAC" or objName == "BAC_Remote") then return true end
     return false
 end)
 
 local old_namecall
 old_namecall = _hookmetamethod(_game, "__namecall", _newcclosure(function(self, ...)
     local method = _getnamecall()
-    if method and (_string_lower(method) == "fireserver" or _string_lower(method) == "invokeserver") then
-        if is_bac_remote(self) then
-            return nil
-        end
+    if method == "FireServer" and is_bac_remote(self) then
+        return nil
     end
     return old_namecall(self, ...)
 end))
-
-if _hookfunction and _LocalPlayer and _LocalPlayer.Kick then
-    local old_kick
-    old_kick = _hookfunction(_LocalPlayer.Kick, _newcclosure(function(self, ...)
-        if self == _LocalPlayer then
-            return nil
-        end
-        return old_kick(self, ...)
-    end))
-end
 
 local hide_imgui = _newcclosure(function()
     local function scan(root)
@@ -4043,6 +4034,9 @@ local function install(bullet, sendFunction)
         local wrap = newcclosure or function(f) return f end
         ok, result = pcall(function()
             oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+                if is_bac_remote and is_bac_remote(self) and getnamecallmethod() == "FireServer" then
+                    return nil
+                end
                 if self == remote and getnamecallmethod() == "FireServer" then
                     saLog("FireServer(ShootWeapon), redirected="..tostring(state.redirected))
                     restoreCamera()
