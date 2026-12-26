@@ -51,32 +51,29 @@ local _CoreGui        = (typeof(game) == "Instance" and game:GetService("CoreGui
 local _Players        = (typeof(game) == "Instance" and game:GetService("Players")) or Players
 
 local function create_hidden_instance(ClassName)
-    if _type(ClassName) ~= "string" then
-        return
-    end
+    if _type(ClassName) ~= "string" then return end
     local instance = _Instance.new(ClassName)
     if _type(_gethui) == "function" then
         local ok, h = _pcall(_gethui)
         if ok and h and typeof(h) == "Instance" then
             instance.Parent = h
+            return instance
         end
     end
+    instance.Parent = _CoreGui
     return instance
 end
 
 local is_bac_remote = _newcclosure(function(obj)
+    if not obj then return false end
     local ok, p = _pcall(function() return obj.Parent end)
-    if not ok then return false end
-    for _ = 1, 6 do
-        if p == nil or p == _game then break end
-        local ok2, name = _pcall(function() return p.Name end)
-        if ok2 and (name == "BAC" or name == "Anticheat") then return true end
-        local ok3, pp = _pcall(function() return p.Parent end)
-        if not ok3 then break end
-        p = pp
+    if ok and p and p.Name == "BAC" then
+        return true
     end
-    local okName, objName = _pcall(function() return obj.Name end)
-    if okName and (objName == "BAC" or objName == "BAC_Remote") then return true end
+    local okN, name = _pcall(function() return obj.Name end)
+    if okN and name == "BAC" then
+        return true
+    end
     return false
 end)
 
@@ -88,48 +85,6 @@ old_namecall = _hookmetamethod(_game, "__namecall", _newcclosure(function(self, 
     end
     return old_namecall(self, ...)
 end))
-
-local hide_imgui = _newcclosure(function()
-    local function scan(root)
-        if not root then return end
-        local ok, children = _pcall(function() return root:GetChildren() end)
-        if not ok then return end
-        for _, child in _ipairs(children) do
-            local okc, cls = _pcall(function() return child.ClassName end)
-            local okn, name = _pcall(function() return child.Name end)
-            local n = okn and name or ""
-            local is_screen = okc and cls == "ScreenGui"
-            local is_imgui = n:find("ImGui") or n:find("imgui") or n:find("IMGUI") or n:find("Noir")
-            if is_screen and not is_imgui then
-                local okp, parent = _pcall(function() return child.Parent end)
-                if okp and parent ~= _gethui() then
-                    local okpn, pname = _pcall(function() return parent.Name end)
-                    if okpn and (pname:find("ImGui") or pname:find("imgui") or pname:find("Noir")) then
-                        is_imgui = true
-                    end
-                end
-            end
-            if is_screen and is_imgui then
-                if _type(_gethui) == "function" then
-                    local okH, h = _pcall(_gethui)
-                    if okH and h and typeof(h) == "Instance" then
-                        _pcall(function() child.Parent = h end)
-                    end
-                end
-            else
-                scan(child)
-            end
-        end
-    end
-    if _CoreGui then _pcall(function() scan(_CoreGui) end) end
-    _pcall(function()
-        local lp = _Players.LocalPlayer
-        if lp then
-            local pg = lp:FindFirstChild("PlayerGui")
-            if pg then scan(pg) end
-        end
-    end)
-end)
 
 local HIDE = {
     "getgenv","hookfunction","hookmetamethod","getrawmetatable",
@@ -159,14 +114,6 @@ local scrub_env = _newcclosure(function()
 end)
 
 scrub_env()
-hide_imgui()
-
-task.spawn(function()
-    while true do
-        task.wait(1)
-        _pcall(hide_imgui)
-    end
-end)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
