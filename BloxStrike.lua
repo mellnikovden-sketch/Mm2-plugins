@@ -72,14 +72,14 @@ end
 
 local config = {
     enabled = false,
-    fullCircle = true,
-    maxDistance = 2000,
+    fullCircle = false,
+    maxDistance = 1500,
     visibilityCheck = true,
     teamCheck = true,
     originRadius = 6,
-    silentVerifyTargets = false,
+    silentVerifyTargets = true,
     silentHitboxSelection = false, silentParts = {Head=true,Chest=true,Stomach=true,Arms=true}, silentPreferred = "Head",
-    silentFovLimit = false, silentFovAngle = 30,
+    silentFovLimit = true, silentFovAngle = 45,
 }
 
 local state = {
