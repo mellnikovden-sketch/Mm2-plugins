@@ -26,6 +26,7 @@ local rawget            = rawget
 local rawset            = rawset
 
 local _hookmetamethod = hookmetamethod
+local _hookfunction   = hookfunction
 local _newcclosure    = newcclosure
 local _getgenv        = getgenv
 local _getrenv        = getrenv
@@ -41,35 +42,41 @@ local _getnamecall    = getnamecallmethod
 local _ipairs         = ipairs
 local _pairs          = pairs
 local _tostring       = tostring
-local _select         = select
-local _setmetatable   = setmetatable
-local _getmetatable   = getmetatable
-local _rawlen         = rawlen
-local _next           = next
-local _unpack         = table.unpack or unpack
-local _CoreGui        = CoreGui
-local _Players        = Players
+local _string_lower   = string.lower
+local _string_find    = string.find
+local _CoreGui        = (typeof(game) == "Instance" and game:GetService("CoreGui")) or CoreGui
+local _Players        = (typeof(game) == "Instance" and game:GetService("Players")) or Players
+local _LocalPlayer    = _Players and _Players.LocalPlayer
 
-local function create_hidden_instance(ClassName)
-    if _type(ClassName) ~= "string" then
-        _getrenv().warn("need to be string")
-        return
+local BAC_KEYWORDS = {
+    "bac", "anticheat", "security", "telemetry", "detection",
+    "report", "audit", "integrity", "flag", "violation", "cheat",
+    "ac_remote", "clientcheck", "heartbeat", "validation"
+}
+
+local function match_bac_name(str)
+    if not str or _type(str) ~= "string" then return false end
+    local lower = _string_lower(str)
+    for _, kw in _ipairs(BAC_KEYWORDS) do
+        if _string_find(lower, kw, 1, true) then
+            return true
+        end
     end
-    local instance = _Instance.new(ClassName)
-    instance.Parent = _gethui()
-    return instance
+    return false
 end
 
-local create_hidden = _newcclosure(create_hidden_instance)
-create_hidden("ScreenGui")
-
 local is_bac_remote = _newcclosure(function(obj)
-    local ok, p = _pcall(function() return obj.Parent end)
-    if not ok then return false end
-    for _ = 1, 6 do
-        if p == nil then break end
-        local ok2, name = _pcall(function() return p.Name end)
-        if ok2 and name == "BAC" then return true end
+    if not obj then return false end
+    local okN, name = _pcall(function() return obj.Name end)
+    if okN and match_bac_name(name) then return true end
+
+    local okP, p = _pcall(function() return obj.Parent end)
+    if not okP or not p then return false end
+
+    for _ = 1, 8 do
+        if p == nil or p == _game then break end
+        local ok2, pName = _pcall(function() return p.Name end)
+        if ok2 and match_bac_name(pName) then return true end
         local ok3, pp = _pcall(function() return p.Parent end)
         if not ok3 then break end
         p = pp
@@ -80,11 +87,39 @@ end)
 local old_namecall
 old_namecall = _hookmetamethod(_game, "__namecall", _newcclosure(function(self, ...)
     local method = _getnamecall()
-    if method == "FireServer" and is_bac_remote(self) then
-        return nil
+    if method then
+        local mLower = _string_lower(method)
+        if (mLower == "fireserver" or mLower == "invokeserver") and is_bac_remote(self) then
+            return nil
+        end
     end
     return old_namecall(self, ...)
 end))
+
+if _hookfunction then
+    local testRemote = _Instance.new("RemoteEvent")
+    local rawFire = testRemote.FireServer
+    if rawFire then
+        local old_fire
+        old_fire = _hookfunction(rawFire, _newcclosure(function(self, ...)
+            if is_bac_remote(self) then
+                return nil
+            end
+            return old_fire(self, ...)
+        end))
+    end
+    testRemote:Destroy()
+
+    if _LocalPlayer and _LocalPlayer.Kick then
+        local old_kick
+        old_kick = _hookfunction(_LocalPlayer.Kick, _newcclosure(function(self, ...)
+            if self == _LocalPlayer then
+                return nil
+            end
+            return old_kick(self, ...)
+        end))
+    end
+end
 
 local hide_imgui = _newcclosure(function()
     local function scan(root)
@@ -94,26 +129,22 @@ local hide_imgui = _newcclosure(function()
         for _, child in _ipairs(children) do
             local okc, cls = _pcall(function() return child.ClassName end)
             local okn, name = _pcall(function() return child.Name end)
-            local n = okn and name or ""
+            local n = _string_lower(okn and name or "")
             local is_screen = okc and cls == "ScreenGui"
-            local is_imgui = n:find("ImGui") or n:find("imgui") or n:find("IMGUI")
-            if is_screen and not is_imgui then
-                local okp, parent = _pcall(function() return child.Parent end)
-                if okp and parent ~= _gethui() then
-                    local okpn, pname = _pcall(function() return parent.Name end)
-                    if okpn and (pname:find("ImGui") or pname:find("imgui")) then
-                        is_imgui = true
+            local is_imgui = _string_find(n, "imgui", 1, true) or _string_find(n, "noir", 1, true) or _string_find(n, "obsidian", 1, true)
+            if is_screen and is_imgui then
+                if _type(_gethui) == "function" then
+                    local okHui, hui = _pcall(_gethui)
+                    if okHui and hui and typeof(hui) == "Instance" then
+                        _pcall(function() child.Parent = hui end)
                     end
                 end
-            end
-            if is_screen and is_imgui then
-                _pcall(function() child.Parent = _gethui() end)
             else
                 scan(child)
             end
         end
     end
-    _pcall(function() scan(_CoreGui) end)
+    if _CoreGui then _pcall(function() scan(_CoreGui) end) end
     _pcall(function()
         local lp = _Players.LocalPlayer
         if lp then
@@ -138,7 +169,7 @@ local HIDE = {
 }
 
 local scrub_env = _newcclosure(function()
-    for i = 0, 12 do
+    for i = 1, 12 do
         local ok, env = _pcall(_getfenv, i)
         if ok and _type(env) == "table" then
             for _, name in _ipairs(HIDE) do
@@ -19776,7 +19807,7 @@ local folder = self:_backgroundFolder()
 if type(listfiles) == "function" and type(isfolder) == "function" and isfolder(folder) then
 local files = {}
 for _, path in ipairs(listfiles(folder)) do
-local name = path:match("([^/\\]+)$")
+local name = path:match("([^/\]+)$")
 local ext = name and name:match("%.(%w+)$")
 if ext and Library._imageExtensions[ext:lower()] then
 table.insert(files, name)
