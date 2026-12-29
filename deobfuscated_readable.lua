@@ -1,45 +1,5 @@
--- Globals the dump references but never defines. Without them the script errors out.
--- The ESPFlag*/GetCharacter* bodies are reconstructed by guess, not recovered from the original.
-cheatname = cheatname or "flohaxx"
-Legitbot = Legitbot or {}
-
-ESPFlagTypes = ESPFlagTypes or {} -- FILL: list of flag definitions, lost in the dump
-ESPFlagAnimationCache = ESPFlagAnimationCache or setmetatable({}, { __mode = "k" })
-
-ESPFlagAttribute = ESPFlagAttribute or function(inst, name)
-	return inst and inst:GetAttribute(name)
-end
-
-ESPFlagDecode = ESPFlagDecode or function(value)
-	return value
-end
-
-ESPFlagTruthy = ESPFlagTruthy or function(value)
-	return value ~= nil and value ~= false and value ~= 0 and value ~= ""
-end
-
-GetCharacterAnimator = GetCharacterAnimator or function(character)
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	return humanoid and humanoid:FindFirstChildOfClass("Animator")
-end
-
-GetCharacterHealth = GetCharacterHealth or function(character)
-	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	return humanoid and humanoid.Health or 0
-end
-
-ESPFlagAnimation = ESPFlagAnimation or function(character, keyword)
-	local animator = GetCharacterAnimator(character)
-	if not animator then
-		return false
-	end
-	for _, track in animator:GetPlayingAnimationTracks() do
-		if string.find(string.lower(track.Name), keyword, 1, true) then
-			return true
-		end
-	end
-	return false
-end
+-- Put flohaxx_data.bin into the executor workspace folder (Delta/Workspace).
+local DATA = buffer.fromstring(readfile("flohaxx_data.bin"))
 
 return setmetatable({
 	[14757] = function(S, S, S, S, S)
@@ -60634,4 +60594,4 @@ return setmetatable({
 			end;
 		end;
 	end
-}, {}):jE(...);
+}, {}):jE(DATA)(...);
