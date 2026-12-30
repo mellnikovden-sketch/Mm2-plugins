@@ -25,140 +25,23 @@ local setfenv           = setfenv
 local rawget            = rawget
 local rawset            = rawset
 
-local _hookmetamethod = hookmetamethod
 local _newcclosure    = newcclosure
-local _getgenv        = getgenv
-local _getrenv        = getrenv
 local _gethui         = gethui
-local _getfenv        = getfenv
-local _rawget         = rawget
-local _rawset         = rawset
-local _type           = type
 local _pcall          = pcall
-local _game           = game
 local _Instance       = Instance
-local _getnamecall    = getnamecallmethod
-local _ipairs         = ipairs
-local _pairs          = pairs
-local _tostring       = tostring
-local _select         = select
-local _setmetatable   = setmetatable
-local _getmetatable   = getmetatable
-local _rawlen         = rawlen
-local _next           = next
-local _unpack         = table.unpack or unpack
-local _CoreGui        = CoreGui
-local _Players        = Players
 
 local function create_hidden_instance(ClassName)
-    if _type(ClassName) ~= "string" then
-        _getrenv().warn("need to be string")
-        return
-    end
+    if typeof(ClassName) ~= "string" then return end
     local instance = _Instance.new(ClassName)
-    instance.Parent = _gethui()
+    if typeof(_gethui) == "function" then
+        local ok, h = _pcall(_gethui)
+        if ok and h and typeof(h) == "Instance" then
+            instance.Parent = h
+            return instance
+        end
+    end
     return instance
 end
-
-local create_hidden = _newcclosure(create_hidden_instance)
-create_hidden("ScreenGui")
-
-local is_bac_remote = _newcclosure(function(obj)
-    local ok, p = _pcall(function() return obj.Parent end)
-    if not ok then return false end
-    for _ = 1, 6 do
-        if p == nil then break end
-        local ok2, name = _pcall(function() return p.Name end)
-        if ok2 and name == "BAC" then return true end
-        local ok3, pp = _pcall(function() return p.Parent end)
-        if not ok3 then break end
-        p = pp
-    end
-    return false
-end)
-
-local old_namecall
-old_namecall = _hookmetamethod(_game, "__namecall", _newcclosure(function(self, ...)
-    local method = _getnamecall()
-    if method == "FireServer" and is_bac_remote(self) then
-        return nil
-    end
-    return old_namecall(self, ...)
-end))
-
-local hide_imgui = _newcclosure(function()
-    local function scan(root)
-        if not root then return end
-        local ok, children = _pcall(function() return root:GetChildren() end)
-        if not ok then return end
-        for _, child in _ipairs(children) do
-            local okc, cls = _pcall(function() return child.ClassName end)
-            local okn, name = _pcall(function() return child.Name end)
-            local n = okn and name or ""
-            local is_screen = okc and cls == "ScreenGui"
-            local is_imgui = n:find("ImGui") or n:find("imgui") or n:find("IMGUI")
-            if is_screen and not is_imgui then
-                local okp, parent = _pcall(function() return child.Parent end)
-                if okp and parent ~= _gethui() then
-                    local okpn, pname = _pcall(function() return parent.Name end)
-                    if okpn and (pname:find("ImGui") or pname:find("imgui")) then
-                        is_imgui = true
-                    end
-                end
-            end
-            if is_screen and is_imgui then
-                _pcall(function() child.Parent = _gethui() end)
-            else
-                scan(child)
-            end
-        end
-    end
-    _pcall(function() scan(_CoreGui) end)
-    _pcall(function()
-        local lp = _Players.LocalPlayer
-        if lp then
-            local pg = lp:FindFirstChild("PlayerGui")
-            if pg then scan(pg) end
-        end
-    end)
-end)
-
-local HIDE = {
-    "getgenv","hookfunction","hookmetamethod","getrawmetatable",
-    "setreadonly","make_writeable","getrenv","gethui","newcclosure",
-    "getnamecallmethod","setnamecallmethod","getcallingscript",
-    "getconnections","firetouchinterest","fireclickdetector",
-    "getnilinstances","getinstances","getloadedmodules","getscripts",
-    "getsenv","getreg","getgc","islclosure","iscclosure","checkcaller",
-    "is_executor","identifyexecutor","getexecutorname","clonefunction",
-    "ImGui","imgui","IMGUI","getcustomasset","gethiddenproperty",
-    "sethiddenproperty","setrawmetatable","getproperties","getattributes",
-    "setattributes","getrunningscripts","getscriptbytecode","getscripthash",
-    "getscriptclosure","getcallingscript","getloadedmodules","getnilinstances",
-}
-
-local scrub_env = _newcclosure(function()
-    for i = 0, 12 do
-        local ok, env = _pcall(_getfenv, i)
-        if ok and _type(env) == "table" then
-            for _, name in _ipairs(HIDE) do
-                if _rawget(env, name) ~= nil then
-                    _rawset(env, name, nil)
-                end
-            end
-        end
-    end
-end)
-
-scrub_env()
-hide_imgui()
-
-task.spawn(function()
-    while true do
-        task.wait(1)
-        _pcall(hide_imgui)
-    end
-end)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -3732,422 +3615,201 @@ do
     end)
 end
 
-state.gunMods={NoSpread=false,NoRecoil=false,SpreadReady=false,RecoilReady=false}
-local hook = state.hookfn
-if type(hook) ~= "function" or type(getgc) ~= "function" then
-    state.message = "Нет hookfunction/getgc"
-    refreshButton()
-    warn("[Silent Aim] Executor не поддерживает hookfunction или getgc; остальные функции доступны")
+state.gunMods = {NoSpread=false, NoRecoil=false, SpreadReady=true, RecoilReady=true}
+
+local PLAYING_TEAMS = { ["Terrorists"] = true, ["Counter-Terrorists"] = true }
+local sightParams = RaycastParams.new()
+sightParams.FilterType = Enum.RaycastFilterType.Exclude
+sightParams.CollisionGroup = "Bullet"
+
+local function isEnemyTeam(team)
+    local myTeam = localPlayer:GetAttribute("Team")
+    if not PLAYING_TEAMS[myTeam] or not PLAYING_TEAMS[team] then
+        return false
+    end
+    return Workspace:GetAttribute("Gamemode") == "Deathmatch" or team ~= myTeam
 end
 
-function state.netTools.sendOf(net)
-    local packet = type(net) == "table" and type(net.Inventory) == "table" and net.Inventory.ShootWeapon
-    return type(packet) == "table" and type(packet.Send) == "function" and packet.Send or nil
+local function isAlive(character)
+    return character:IsDescendantOf(Workspace)
+        and character:GetAttribute("Dead") ~= true
+        and character:GetAttribute("ClientCharacterPresentationVisible") ~= false
+        and (tonumber(character:GetAttribute("Health")) or 1) > 0
 end
 
-local function lookupNetworkSend()
-    local net = getModule("Database", "Security", "Remotes")
-    local send = state.netTools.sendOf(net)
-    if not send then
-        net = state.netTools.discover()
-        send = state.netTools.sendOf(net)
-    end
-    if type(net) == "table" then state.net = net end
-    return send
-end
-
-function state.netTools.findRemote()
-    local function isRemote(d) return d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") end
-    local nr = ReplicatedStorage:FindFirstChild("NetworkRemotes")
-    local inv = nr and nr:FindFirstChild("Inventory")
-    local r = inv and inv:FindFirstChild("ShootWeapon")
-    if r and isRemote(r) then return r end
-    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-        if d.Name == "ShootWeapon" and isRemote(d) then return d end
-    end
-    return nil
-end
-
-local function findBulletClass()
-    if state.bulletClass then return state.bulletClass end
-    local ok, objects = pcall(getgc, true)
-    if not ok or type(objects) ~= "table" then return nil end
-    for _, item in ipairs(objects) do
-        if type(item) == "table"
-            and type(rawget(item, "create")) == "function"
-            and type(rawget(item, "getTrueSpread")) == "function"
-            and type(rawget(item, "getSpreadForConfig")) == "function"
-        then
-            state.bulletClass = item
-            return item
-        end
-    end
-
-    for _, item in ipairs(objects) do
-        if type(item) == "table" and type(rawget(item, "create")) == "function"
-            and (type(rawget(item, "_performRaycast")) == "function"
-                or type(rawget(item, "getTrueSpread")) == "function"
-                or type(rawget(item, "getBaseSpread")) == "function")
-        then
-            return item
-        end
-    end
-    return nil
-end
-
-local function redirectCamera()
-    if state.closeRangeShot then return end
-
-    if state.restoreThirdEye then pcall(state.restoreThirdEye) end
-    local target, camera = state.target, Workspace.CurrentCamera
-    if not config.enabled or not target or not target.Parent or not camera then return end
-    local ok, position = pcall(predictedPoint, target)
-    if not ok then return end
-    local selected=state.ragePoint
-    if selected and selected.part==target then
-        local good,point=pcall(function()return target.CFrame:PointToWorldSpace(selected.offset)+(position-target.Position)end)
-        if good and typeof(point)=="Vector3" then position=point end
-    end
-    local origin = camera.CFrame.Position
-    if (position - origin).Magnitude < 0.001 then return end
-    if not state.savedView then
-        state.camera = camera
-        state.savedView = camera.CFrame
-    end
-    camera.CFrame = CFrame.lookAt(origin, position)
-    state.redirected = true
-end
-
-local spreadHooks={}
-local function ensureSpread(bullet)
-    if type(hook)~="function" or type(bullet)~="table" then return false end
-    local count=0
-    for _,name in ipairs({"getTrueSpread","getSpreadForConfig","getMovementSpreadForConfig","getBaseSpreadForConfig","getBaseSpread"}) do
-        local fn=rawget(bullet,name)
-        if type(fn)=="function" then
-            if spreadHooks[fn] then count+=1 else
-                local previous
-                local ok,original=pcall(function()
-                    return hook(fn,function(...)
-                        local result=table.pack(previous(...))
-                        if (state.redirected or state.gunMods.NoSpread) and type(result[1])=="number" then result[1]=0 end
-                        return table.unpack(result,1,result.n)
-                    end)
-                end)
-                if ok and type(original)=="function" then previous=original;spreadHooks[fn]=true;count+=1 end
+local function listEnemies()
+    local enemies = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        local character = player.Character
+        if player ~= localPlayer and character and player:GetAttribute("Dead") == false then
+            if (not config.teamCheck or isEnemyTeam(player:GetAttribute("Team"))) and isAlive(character) then
+                table.insert(enemies, character)
             end
         end
     end
-    state.gunMods.SpreadReady=count>0
-    return count>0
-end
-
-state.saN = {create=0, send=0}
-state.saBuf = {}
-state.saDebug = false
-function state.saOut(line)
-    if not state.saDebug then return end
-    local b = state.saBuf
-    if #b < 300 then b[#b+1] = string.format("%.3f ", os.clock()) .. line end
-    warn("[SA]", line)
-    pcall(function() if writefile then writefile("sa_diag.txt", table.concat(b, "\n")) end end)
-end
-function state.saFmt(v, depth)
-    depth = depth or 0
-    local t = typeof(v)
-    if t == "Vector3" then return string.format("V3(%.4f,%.4f,%.4f)", v.X, v.Y, v.Z)
-    elseif t == "CFrame" then
-        local p, l = v.Position, v.LookVector
-        return string.format("CF(pos %.2f,%.2f,%.2f look %.4f,%.4f,%.4f)", p.X, p.Y, p.Z, l.X, l.Y, l.Z)
-    elseif t == "buffer" then
-        local n = buffer.len(v)
-        local parts = {}
-        for i = 0, math.min(n, 64) - 1 do parts[#parts+1] = string.format("%02x", buffer.readu8(v, i)) end
-        return "buffer[" .. n .. "]=" .. table.concat(parts)
-    elseif t == "table" then
-        if depth >= 2 then return "table" end
-        local parts, c = {}, 0
-        for k, x in pairs(v) do
-            c += 1
-            if c > 8 then parts[#parts+1] = "..." break end
-            parts[#parts+1] = tostring(k) .. "=" .. state.saFmt(x, depth + 1)
-        end
-        return "{" .. table.concat(parts, ", ") .. "}"
-    elseif t == "Instance" then return "Inst(" .. v.ClassName .. ":" .. v.Name .. ")"
-    elseif t == "number" or t == "string" or t == "boolean" or t == "nil" then return tostring(v)
-    end
-    return t
-end
-function state.saArgs(...)
-    local parts = {}
-    for i = 1, select("#", ...) do parts[#parts+1] = i .. ":" .. state.saFmt((select(i, ...)), 0) end
-    return table.concat(parts, " | ")
-end
-function state.saTrace()
-    return (debug.traceback("", 3):gsub("\n", " <- "))
-end
-
-function state.saFix(args)
-    local saved, aim = state.savedView, state.saAimLook
-    if not (state.redirected and saved and aim) then return 0 end
-    local orig = saved.LookVector
-    local changed = 0
-    local function walk(t, depth)
-        for k, v in pairs(t) do
-            local tv = typeof(v)
-            if tv == "Vector3" then
-                if k == "AimDirection" or (math.abs(v.Magnitude - 1) < 0.02 and v:Dot(orig) > 0.9995) then t[k] = aim; changed += 1 end
-            elseif tv == "table" and depth < 2 then walk(v, depth + 1) end
+    local characters = Workspace:FindFirstChild("Characters")
+    local bots = characters and characters:GetChildren() or {}
+    for _, bot in ipairs(bots) do
+        if bot:IsA("Model") and bot:GetAttribute("Bot") == true then
+            if (not config.teamCheck or isEnemyTeam(bot:GetAttribute("Team"))) and isAlive(bot) then
+                table.insert(enemies, bot)
+            end
         end
     end
-    walk(args, 0)
-    return changed
-end
-
-state.spreadFix = true
-state.spreadPending = {}
-state.spreadStats = {rays = 0, sent = 0}
-function state.spreadBasis(dir)
-    local up = math.abs(dir.Y) > 0.9999 and Vector3.new(1, 0, 0) or Vector3.new(0, 1, 0)
-    return CFrame.lookAlong(Vector3.new(0, 0, 0), dir, up)
-end
-function state.spreadOnRays(rays, weapon, player, _, seq, _, aim)
-    if not (config.enabled and state.spreadFix) or type(rays) ~= "table" or #rays ~= 1 then return end
-    local addon = environment.NoirSpread
-    if addon and addon.on then return end
-    if typeof(player) == "Instance" and player ~= localPlayer then return end
-    local target = state.target
-    if typeof(target) ~= "Instance" or not target.Parent or typeof(aim) ~= "Vector3" then return end
-    local ray = rays[1]
-
-    local point = target.Position
-    local selected = state.ragePoint
-    if type(selected) == "table" and selected.part == target then
-        local good, p = pcall(function() return target.CFrame:PointToWorldSpace(selected.offset) end)
-        if good and typeof(p) == "Vector3" then point = p end
-    end
-    local to = point - ray.Origin
-    if to.Magnitude < 0.01 or aim.Magnitude < 0.01 then return end
-    local d, a0 = to.Unit, aim.Unit
-    local L = state.spreadBasis(a0):VectorToObjectSpace(ray.Direction)
-    local a = d
-    for _ = 1, 16 do a = (a + (d - state.spreadBasis(a):VectorToWorldSpace(L))).Unit end
-    if a.X ~= a.X or a.Y ~= a.Y or a.Z ~= a.Z then return end
-    local key = tostring(type(weapon) == "table" and weapon.Identifier) .. ":" .. tostring(seq)
-    local now = os.clock()
-    for k, v in pairs(state.spreadPending) do if now - v.at > 3 then state.spreadPending[k] = nil end end
-    state.spreadPending[key] = {aim = a, at = now}
-    state.spreadStats.rays += 1
-    ray.Direction = d
-end
-function state.installSpread()
-    if state.spreadHooked then return true end
-    if type(hook) ~= "function" then return false end
-    local inst
-    local movement = ReplicatedStorage:FindFirstChild("MovementV2")
-    local direct = movement and movement:FindFirstChild("ShotBallistics")
-    if direct and direct:IsA("ModuleScript") then inst = direct end
-    if not inst then
-        for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-            if d.Name == "ShotBallistics" and d:IsA("ModuleScript") then inst = d break end
-        end
-    end
-    local ok, shot = pcall(function() return inst and require(inst) end)
-    local build = ok and type(shot) == "table" and shot.BuildShotRays or nil
-    if type(build) ~= "function" then return false end
-    local old
-    pcall(function()
-        old = hook(build, function(...)
-            local rays = old(...)
-            pcall(state.spreadOnRays, rays, ...)
-            return rays
+    if state.horde and state.horde.GetLiveShells then
+        pcall(function()
+            for _, zombie in ipairs(state.horde.GetLiveShells()) do
+                table.insert(enemies, zombie)
+            end
         end)
-    end)
-    state.spreadHooked = type(old) == "function"
-    return state.spreadHooked
-end
-
-local function saLog(...)
-    local now=os.clock()
-    if now-(state.saLogAt or -1)<0.4 then return end
-    state.saLogAt=now
-    warn("[SA]",...)
-end
-local function install(bullet, sendFunction)
-    local previousSend
-    local ok, result
-    if type(sendFunction) == "function" then
-        ok, result = pcall(function()
-            return hook(sendFunction, function(...)
-                local sn = state.saN
-                sn.send += 1
-                local packed = table.pack(...)
-                if sn.send <= 40 then
-                    local cam = Workspace.CurrentCamera
-                    local okA, a = pcall(state.saArgs, ...)
-                    state.saOut(string.format("send#%d redirected=%s camlook=%s savedlook=%s aim=%s args=%s", sn.send, tostring(state.redirected),
-                        state.saFmt(cam and cam.CFrame.LookVector), state.saFmt(state.savedView and state.savedView.LookVector), state.saFmt(state.saAimLook), okA and a or "?"))
-                    if sn.send <= 2 then state.saOut("send trace: " .. state.saTrace()) end
-                end
-                if config.enabled and state.spreadFix and type(packed[1]) == "table" then
-                    local pk = packed[1]
-                    local key = tostring(pk.Identifier) .. ":" .. tostring(pk.Seq)
-                    local pending = state.spreadPending[key]
-                    if pending then
-                        state.spreadPending[key] = nil
-                        pcall(function() pk.AimDirection = pending.aim end)
-                        state.saAimLook = pending.aim
-                        state.spreadStats.sent += 1
-                    end
-                    if sn.send == 6 and state.spreadStats.rays > 0 and state.spreadStats.sent == 0 then
-                        warn("[SA] компенсация спреда: ключ пакета не совпал (Identifier/Seq), AimDirection не подменён")
-                    end
-                end
-                local fixedN = 0
-                if config.enabled then
-                    local okF, c = pcall(state.saFix, packed)
-                    if okF and c then fixedN = c end
-                end
-                if fixedN > 0 and sn.send <= 40 then state.saOut(string.format("send#%d FIX: подменил направлений=%d", sn.send, fixedN)) end
-                restoreCamera()
-                local result=table.pack(previousSend(table.unpack(packed, 1, packed.n)))
-                if state.autoPeek then state.autoPeek.OnShot() end
-                return table.unpack(result,1,result.n)
-            end)
-        end)
-        if not ok or type(result) ~= "function" then return false, "Не удалось перехватить Send" end
-        previousSend = result
-    else
-        local remote = state.netTools.findRemote()
-        if not remote or type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
-            return false, "Нет Send и нет hookmetamethod"
-        end
-        local oldNamecall
-        local wrap = newcclosure or function(f) return f end
-        ok, result = pcall(function()
-            oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
-                if self == remote and getnamecallmethod() == "FireServer" then
-                    saLog("FireServer(ShootWeapon), redirected="..tostring(state.redirected))
-                    restoreCamera()
-                    local packed = table.pack(oldNamecall(self, ...))
-                    if state.autoPeek then pcall(state.autoPeek.OnShot) end
-                    return table.unpack(packed, 1, packed.n)
-                end
-                return oldNamecall(self, ...)
-            end))
-        end)
-        if not ok or type(oldNamecall) ~= "function" then return false, "Не удалось перехватить FireServer" end
     end
+    return enemies
+end
 
-    local previousCreate
-    ok, result = pcall(function()
-        return hook(bullet.create, function(...)
-            if config.enabled then pcall(redirectCamera) end
-            local cn = state.saN
-            cn.create += 1
-            do
-                local cam = Workspace.CurrentCamera
-                if state.redirected and cam then state.saAimLook = cam.CFrame.LookVector end
-                if cn.create <= 40 then
-                    local okA, a = pcall(state.saArgs, ...)
-                    state.saOut(string.format("create#%d enabled=%s target=%s redirected=%s look=%s args=%s", cn.create, tostring(config.enabled),
-                        tostring(state.target and state.target.Name), tostring(state.redirected), state.saFmt(cam and cam.CFrame.LookVector), okA and a or "?"))
-                    if cn.create <= 2 then state.saOut("create trace: " .. state.saTrace()) end
+local function lookFrame(direction)
+    local up = math.abs(direction.Y) > 0.9999 and Vector3.new(1, 0, 0) or Vector3.new(0, 1, 0)
+    return CFrame.lookAlong(Vector3.new(0, 0, 0), direction, up)
+end
+
+local function aimThroughSpread(spread, wanted)
+    local aim = wanted
+    for _ = 1, 16 do
+        local bulletDirection = lookFrame(aim):VectorToWorldSpace(spread)
+        local axis = bulletDirection:Cross(wanted)
+        if axis.Magnitude < 1e-6 then
+            break
+        end
+        local correction = CFrame.fromAxisAngle(axis.Unit, bulletDirection:Angle(wanted))
+        aim = correction:VectorToWorldSpace(aim).Unit
+    end
+    return aim
+end
+
+local function directionToEnemy(origin, look, range)
+    if state.rayIgnore then
+        pcall(function()
+            sightParams.FilterDescendantsInstances = state.rayIgnore()
+        end)
+    end
+    local bestDirection = nil
+    local maxAngle = (config.silentFovLimit and config.silentFovAngle) or (config.fullCircle and 90 or 45)
+    local bestAngle = math.rad(maxAngle)
+    local aimPart = config.silentPreferred or "Head"
+
+    for _, enemy in ipairs(listEnemies()) do
+        local part = enemy:FindFirstChild(aimPart) or enemy:FindFirstChild("Head") or enemy:FindFirstChild("UpperTorso") or enemy.PrimaryPart
+        if part and part:IsA("BasePart") then
+            local offset = part.Position - origin
+            local angle = look:Angle(offset)
+            if offset.Magnitude > 0.1 and offset.Magnitude <= range and angle < bestAngle then
+                local hit = if config.visibilityCheck then Workspace:Raycast(origin, offset, sightParams) else nil
+                if not hit or hit.Instance:IsDescendantOf(enemy) then
+                    bestDirection, bestAngle = offset.Unit, angle
+                    state.target = part
                 end
             end
-            local resultPack = table.pack(pcall(previousCreate, ...))
-            if not resultPack[1] then
-                restoreCamera()
-                error(resultPack[2], 0)
-            end
-            return table.unpack(resultPack, 2, resultPack.n)
-        end)
-    end)
-    if not ok or type(result) ~= "function" then return false, "Не удалось перехватить create" end
-    previousCreate = result
-    pcall(state.installSpread)
-    if not state.spreadHooked then warn("[SA] ShotBallistics.BuildShotRays не найден: спред не компенсируется, выстрелы будут разлетаться") end
-
-    if type(bullet._performRaycast) == "function" then
-        local previousRay
-        local good, old = pcall(function()
-            return hook(bullet._performRaycast, function(...)
-                local function calculate(...)
-                local camera, target = Workspace.CurrentCamera, state.target
-                if not (extras.forceOrigin and config.enabled and state.redirected and camera and target and target.Parent) then
-                    return previousRay(...)
-                end
-                local oldView = camera.CFrame
-                local okPoint, aim = pcall(predictedPoint, target)
-                if not okPoint then return previousRay(...) end
-                local selected=state.ragePoint;local selectedPoint=target.Position
-                if selected and selected.part==target then
-                    local good,point=pcall(function()return target.CFrame:PointToWorldSpace(selected.offset)end)
-                    if good and typeof(point)=="Vector3" then selectedPoint=point;aim+=point-target.Position end
-                end
-                local origin = oldView.Position
-
-                if config.silentVerifyTargets and config.visibilityCheck then
-                    local characters=Workspace:FindFirstChild("Characters")
-                    if characters and target.Parent:IsA("Model") then silentLOSFor(target.Parent,characters) end
-                end
-                local blocked = Workspace:Raycast(origin, selectedPoint-origin, losParams)
-                if not blocked then return previousRay(...) end
-                local shifted = findShiftedOrigin(origin, target, camera, selectedPoint)
-                if not shifted or (aim-shifted).Magnitude < 0.01 then return previousRay(...) end
-                if Workspace:Raycast(shifted, aim-shifted, losParams) then return previousRay(...) end
-                local moved = pcall(function() camera.CFrame = CFrame.lookAt(shifted, aim) end)
-                if not moved then return previousRay(...) end
-                local resultPack = table.pack(pcall(previousRay, ...))
-                pcall(function() camera.CFrame = oldView end)
-                if not resultPack[1] then error(resultPack[2], 0) end
-                return table.unpack(resultPack, 2, resultPack.n)
-                end
-                local resultPack=table.pack(calculate(...))
-                local bulletObject=select(1,...)
-                if state.noteLocalRay and type(bulletObject)=="table" then
-                    local weapon=bulletObject.Weapon
-                    if type(weapon)=="table" and weapon.Player==localPlayer then pcall(state.noteLocalRay,resultPack[1]) end
-                end
-                return table.unpack(resultPack,1,resultPack.n)
-            end)
-        end)
-        if good and type(old) == "function" then previousRay = old; state.forceReady = true; state.hitReady=true end
+        end
     end
-    state.forceFailed = not state.forceReady
-    refreshExtras()
+    return bestDirection
+end
 
-    ensureSpread(bullet)
-    return true
+local shot = { weapon = nil, sequence = nil, aim = nil }
+local originalCreate = nil
+local originalSend = nil
+
+local function redirectBullet(bullet, predicted)
+    local camera = Workspace.CurrentCamera
+    local weapon = bullet and bullet.Weapon
+    if not (camera and weapon) then return predicted end
+
+    local look = camera.CFrame.LookVector
+    local origin = (predicted and predicted.Origin) or camera.CFrame.Position
+    local spread = (predicted and lookFrame(look):VectorToObjectSpace(predicted.Direction)) or nil
+
+    if shot.weapon ~= weapon or shot.sequence ~= weapon.ShotSeq then
+        shot.weapon, shot.sequence = weapon, weapon.ShotSeq
+        local range = (bullet.Properties and tonumber(bullet.Properties.Range)) or 500
+        local wanted = directionToEnemy(origin, look, range)
+        if wanted and spread and bullet.Properties and bullet.Properties.BulletsPerShot == 1 then
+            wanted = aimThroughSpread(spread, wanted)
+        end
+        shot.aim = wanted
+    end
+
+    if not shot.aim then
+        return predicted
+    end
+
+    local direction = (spread and lookFrame(shot.aim):VectorToWorldSpace(spread)) or shot.aim
+    return { Origin = origin, Direction = direction }
+end
+
+local function createBullet(bullet, aimingOptions, isAiming, predicted)
+    if not config.enabled then
+        return originalCreate(bullet, aimingOptions, isAiming, predicted)
+    end
+    local ok, redirected = pcall(redirectBullet, bullet, predicted)
+    return originalCreate(bullet, aimingOptions, isAiming, (ok and redirected) or predicted)
+end
+
+local function sendShot(message)
+    if config.enabled and shot.aim and shot.weapon and type(message) == "table" and message.AimDirection and message.Identifier == shot.weapon.Identifier then
+        if message.Seq == shot.sequence then
+            message.AimDirection = shot.aim
+        end
+    end
+    return originalSend(message)
 end
 
 task.spawn(function()
-    local lastBullet, lastSend, lastRemote
     local started = os.clock()
     while gui.Parent do
-        local okBullet, bullet = pcall(findBulletClass)
-        local okSend, send = pcall(lookupNetworkSend)
-        lastBullet, lastSend = okBullet and bullet or nil, okSend and send or nil
-        lastRemote = (not lastSend) and type(hookmetamethod) == "function" and state.netTools.findRemote() or nil
-        if lastBullet and (lastSend or lastRemote) then
-            local installed, why = install(lastBullet, lastSend)
-            state.ready = installed
-            state.message = installed and "Готово" or why
-            warn("[SA] install="..tostring(installed).." send="..tostring(lastSend~=nil).." remote="..tostring(lastRemote~=nil))
-            refreshButton()
-            if not installed then warn("[Silent Aim] " .. tostring(why)) end
-            if installed and not lastSend then warn("[Silent Aim] Send не найден, камера восстанавливается через FireServer(ShootWeapon)") end
-            return
+        local ok, res = pcall(function()
+            local components = ReplicatedStorage:FindFirstChild("Components")
+            local weaponClasses = components and components:FindFirstChild("Weapon") and components.Weapon:FindFirstChild("Classes")
+            local bulletModule = weaponClasses and weaponClasses:FindFirstChild("Bullet")
+            local remotesModule = ReplicatedStorage:FindFirstChild("Database") and ReplicatedStorage.Database:FindFirstChild("Security") and ReplicatedStorage.Database.Security:FindFirstChild("Remotes")
+            local rayIgnoreModule = components and components:FindFirstChild("Common") and components.Common:FindFirstChild("GetRayIgnore")
+            local hordeController = ReplicatedStorage:FindFirstChild("Controllers") and ReplicatedStorage.Controllers:FindFirstChild("HordeController")
+
+            return {
+                bullet = bulletModule and require(bulletModule),
+                remotes = remotesModule and require(remotesModule),
+                rayIgnore = rayIgnoreModule and require(rayIgnoreModule),
+                horde = hordeController and require(hordeController)
+            }
+        end)
+
+        if ok and res and res.bullet and res.remotes then
+            local bulletClass = res.bullet
+            local shootPacket = res.remotes.Inventory and res.remotes.Inventory.ShootWeapon
+
+            if bulletClass and type(bulletClass.create) == "function" and shootPacket and type(shootPacket.Send) == "function" then
+                if not originalCreate then
+                    originalCreate = bulletClass.create
+                    bulletClass.create = createBullet
+                end
+                if not originalSend then
+                    originalSend = shootPacket.Send
+                    shootPacket.Send = sendShot
+                end
+                state.bulletClass = bulletClass
+                state.rayIgnore = res.rayIgnore
+                state.horde = res.horde
+                state.ready = true
+                state.message = "Готово"
+                refreshButton()
+                return
+            end
         end
-        if os.clock() - started > 20 then break end
+
+        if os.clock() - started > 30 then
+            state.message = "Модули не найдены"
+            refreshButton()
+            break
+        end
         task.wait(0.5)
     end
-    state.message = lastBullet and "Нет Send/ShootWeapon" or "Нет Bullet"
-    refreshButton()
-    warn("[Silent Aim] bullet=" .. tostring(lastBullet ~= nil) .. " send=" .. tostring(lastSend ~= nil)
-        .. " remote=" .. tostring(lastRemote ~= nil) .. " net=" .. tostring(state.net ~= nil)
-        .. " hookmetamethod=" .. tostring(type(hookmetamethod) == "function")
-        .. " | версия игры либо возможности executor могут отличаться")
 end)
 
 do
