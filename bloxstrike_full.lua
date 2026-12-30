@@ -367,6 +367,120 @@ task.spawn(function()
 end)
 -- ===== end of Noir Bhop =====
 
+-- ===== Noir Auto Shoot: fires when a visible enemy is near the crosshair =====
+task.spawn(function()
+    -- Stop: getgenv().NoirShoot.unload()
+    local CONFIG = {
+        radius = 90,         -- pixels from screen center
+        maxDistance = 600,   -- studs
+        reactionDelay = 0.08,
+    }
+    local RunService = game:GetService("RunService") -- OK
+    local Players = game:GetService("Players")       -- OK
+    local env = (type(getgenv) == "function" and getgenv()) or _G
+    if env.NoirShoot then env.NoirShoot.unload() end
+
+    -- Never require() these modules here: it broke the game's inventory.
+    -- Pick up the tables the game has already loaded instead.
+    if type(getgc) ~= "function" then -- VERIFY: print(type(getgc))
+        warn("[NoirShoot] getgc is missing")
+        return
+    end
+    local fire, inventory
+    for _ = 1, 5 do
+        for _, object in getgc(true) do
+            if type(object) == "table" then
+                if type(rawget(object, "getCurrentEquipped")) == "function" then
+                    inventory = object
+                elseif rawget(object, "Name") == "Fire" and rawget(object, "Category") == "Weapon Keys"
+                    and type(rawget(object, "Callback")) == "function" then
+                    fire = object
+                end
+            end
+        end
+        if fire and inventory then break end
+        task.wait(2)
+    end
+    if not (fire and inventory) then
+        warn("[NoirShoot] modules not found, fire:", fire ~= nil, "inventory:", inventory ~= nil)
+        return
+    end
+    print("[NoirShoot] ready")
+
+    local input = { UserInputType = Enum.UserInputType.Touch, KeyCode = Enum.KeyCode.Unknown } -- VERIFY: fake input accepted
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local held, pressedAt, seenSince = false, 0, nil
+
+    local function release()
+        if not held then return end
+        held = false
+        local good, err = pcall(fire.Callback, Enum.UserInputState.End, input)
+        if not good then warn("[NoirShoot]", err) end
+    end
+
+    local function hasTarget()
+        local camera = workspace.CurrentCamera
+        local targets = env.NoirESP and env.NoirESP.targets -- enemy list comes from the ESP block
+        if not camera or not targets then return false end
+        local origin = camera.CFrame.Position
+        local middle = camera.ViewportSize / 2
+        params.FilterDescendantsInstances = { camera, Players.LocalPlayer.Character }
+
+        for model in targets do
+            local part = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart") -- VERIFY: part names
+            if part and model:GetAttribute("Dead") ~= true then
+                local point = camera:WorldToViewportPoint(part.Position)
+                local offset = (Vector2.new(point.X, point.Y) - middle).Magnitude
+                local delta = part.Position - origin
+                if point.Z > 0 and offset <= CONFIG.radius and delta.Magnitude <= CONFIG.maxDistance then
+                    local hit = workspace:Raycast(origin, delta, params)
+                    if not hit or hit.Instance:IsDescendantOf(model) then return true end
+                end
+            end
+        end
+        return false
+    end
+
+    local function step()
+        local weapon = inventory.getCurrentEquipped()
+        local props = weapon and weapon.Properties
+        if not props or props.Class ~= "Weapon" or (weapon.Rounds or 0) <= 0 or not hasTarget() then
+            seenSince = nil
+            release()
+            return
+        end
+
+        local now = os.clock()
+        seenSince = seenSince or now
+        if now - seenSince < CONFIG.reactionDelay then return end
+
+        if not held then
+            held, pressedAt = true, now
+            fire.Callback(Enum.UserInputState.Begin, input)
+        elseif not props.Automatic and props.ShootingOptions ~= "Revolver"
+            and now - pressedAt >= math.max(tonumber(props.FireRate) or 0.15, 0.05) then
+            release() -- semi-auto: let go, press again next frame
+        end
+    end
+
+    local connection = RunService.Heartbeat:Connect(function()
+        local good, err = pcall(step)
+        if not good then
+            release()
+            warn("[NoirShoot]", err)
+        end
+    end)
+
+    env.NoirShoot = {
+        unload = function()
+            connection:Disconnect()
+            release()
+            env.NoirShoot = nil
+        end,
+    }
+end)
+-- ===== end of Noir Auto Shoot =====
 
 local function executorName(): string
 	if type(identifyexecutor) == "function" then
