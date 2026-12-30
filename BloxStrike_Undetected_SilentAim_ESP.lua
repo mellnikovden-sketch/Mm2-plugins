@@ -5,7 +5,7 @@ local SETTINGS = {
 	visibleOnly = true,
 
 	autoShoot = true,
-	autoShootDelay = 0.05,
+	autoShootDelay = 0.15,
 
 	esp = true,
 	boxes = true,
@@ -96,6 +96,7 @@ local loaded, game_ = pcall(function()
 		remotes = require(ReplicatedStorage.Database.Security.Remotes),
 		rayIgnore = require(components.Common.GetRayIgnore),
 		horde = require(ReplicatedStorage.Controllers.HordeController),
+		inventory = controllers and controllers:FindFirstChild("InventoryController") and require(controllers.InventoryController),
 		mobileAuto = controllers and controllers:FindFirstChild("MobileAutoShootController") and require(controllers.MobileAutoShootController),
 	}
 end)
@@ -130,6 +131,32 @@ local function isAlive(character)
 		and character:GetAttribute("Dead") ~= true
 		and character:GetAttribute("ClientCharacterPresentationVisible") ~= false
 		and (tonumber(character:GetAttribute("Health")) or 1) > 0
+end
+
+local function getEquippedWeapon()
+	if game_.inventory and type(game_.inventory.peekCurrentEquippedForMovement) == "function" then
+		local ok, w = pcall(game_.inventory.peekCurrentEquippedForMovement)
+		if ok and type(w) == "table" and w.Player == localPlayer and not w.IsDestroyed and w.IsEquipped == true then
+			return w
+		end
+	end
+	return nil
+end
+
+local function canFireWeapon(weapon)
+	if not weapon then return false end
+	if weapon.IsDestroyed or weapon.IsEquipped == false or weapon.IsReloading == true then return false end
+
+	local props = weapon.Properties
+	if type(props) ~= "table" or props.Class ~= "Weapon" then return false end
+
+	local rounds = tonumber(weapon.Rounds) or tonumber(weapon.Ammo) or 1
+	if rounds <= 0 then return false end
+
+	local char = localPlayer.Character
+	if not char or char:GetAttribute("Dead") == true then return false end
+
+	return true
 end
 
 local function listEnemies()
@@ -256,7 +283,7 @@ shootPacket.Send = sendShot
 local lastAutoShot = 0
 local autoShooting = false
 
-local function triggerShot()
+local function triggerShot(weapon)
 	if autoShooting then return end
 	autoShooting = true
 	task.spawn(function()
@@ -266,14 +293,14 @@ local function triggerShot()
 			fired = true
 		elseif type(mouse1press) == "function" and type(mouse1release) == "function" then
 			pcall(mouse1press)
-			task.wait(0.03)
+			task.wait(0.04)
 			pcall(mouse1release)
 			fired = true
 		end
 		if not fired and VirtualInputManager then
 			pcall(function()
 				VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
-				task.wait(0.03)
+				task.wait(0.04)
 				VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
 			end)
 			fired = true
@@ -285,7 +312,7 @@ local function triggerShot()
 				game_.mobileAuto.SetManualFireHeld(false)
 			end)
 		end
-		task.wait(0.02)
+		task.wait(0.05)
 		autoShooting = false
 	end)
 end
@@ -445,12 +472,20 @@ mainConnection = RunService.RenderStepped:Connect(function()
 	local look = cam.CFrame.LookVector
 
 	if SETTINGS.autoShoot and SETTINGS.silentAim then
-		local now = os.clock()
-		if now - lastAutoShot >= SETTINGS.autoShootDelay then
-			local aimDir, targetEnemy = directionToEnemy(origin, look, 500)
-			if aimDir and targetEnemy then
-				lastAutoShot = now
-				triggerShot()
+		local weapon = getEquippedWeapon()
+		if canFireWeapon(weapon) then
+			local now = os.clock()
+			local props = weapon.Properties
+			local fireRate = (type(props) == "table" and tonumber(props.FireRate)) or 8
+			local minDelay = math.max(1 / fireRate, tonumber(SETTINGS.autoShootDelay) or 0.12)
+
+			if now - lastAutoShot >= minDelay then
+				local range = (props and tonumber(props.Range)) or 500
+				local aimDir, targetEnemy = directionToEnemy(origin, look, range)
+				if aimDir and targetEnemy then
+					lastAutoShot = now
+					triggerShot(weapon)
+				end
 			end
 		end
 	end
