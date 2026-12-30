@@ -75,14 +75,14 @@ do
 
     local TEAMS = { ["Terrorists"] = true, ["Counter-Terrorists"] = true }
     local CALM = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(0, 255, 230)),
-        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(170, 80, 255)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 255, 230)),
+        ColorSequenceKeypoint.new(0, Color3.new(1, 1, 1)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(120, 120, 120)),
+        ColorSequenceKeypoint.new(1, Color3.new(1, 1, 1)),
     })
     local DANGER = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 40, 60)),
-        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 200, 40)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 40, 60)),
+        ColorSequenceKeypoint.new(0, Color3.new(1, 1, 1)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(0, 0, 0)),
+        ColorSequenceKeypoint.new(1, Color3.new(1, 1, 1)),
     })
 
     local gui = Instance.new("ScreenGui")
@@ -118,7 +118,6 @@ do
         e.box = make("Frame", gui, { BackgroundTransparency = 1, Visible = false })
         local stroke = make("UIStroke", e.box, { Thickness = 2, Color = Color3.new(1, 1, 1) })
         e.gradient = make("UIGradient", stroke, { Color = CALM })
-        make("UICorner", e.box, { CornerRadius = UDim.new(0, 6) })
 
         local back = make("Frame", e.box, {
             BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(15, 15, 20),
@@ -131,8 +130,8 @@ do
                 Size = UDim2.fromScale(1, 1),
             })
         end
-        e.trail = fill(Color3.new(1, 1, 1))  -- white "damage ghost" behind the bar
-        e.bar = fill(Color3.new(0, 1, 0))
+        e.trail = fill(Color3.fromRGB(110, 110, 110)) -- grey "damage ghost"
+        e.bar = fill(Color3.new(1, 1, 1))
 
         e.name = text(e.box, {
             AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 0, -3),
@@ -223,7 +222,7 @@ do
             local point = view / 2 + dir * (math.min(view.X, view.Y) * 0.36)
             e.arrow.Position = UDim2.fromOffset(point.X, point.Y)
             e.arrow.Rotation = math.deg(math.atan2(dir.Y, dir.X)) + 90 -- glyph points up at 0
-            e.arrow.TextColor3 = danger and Color3.fromRGB(255, 60, 60) or Color3.fromRGB(0, 255, 230)
+            e.arrow.TextColor3 = Color3.new(1, 1, 1)
             e.box.Visible, e.arrow.Visible = false, true
             return
         end
@@ -239,7 +238,7 @@ do
         e.gradient.Color = danger and DANGER or CALM
         e.gradient.Rotation = (now * 140) % 360
         e.gem.Rotation = (now * 180) % 360
-        e.gem.BackgroundColor3 = danger and Color3.fromRGB(255, 60, 60) or Color3.fromRGB(0, 255, 230)
+        e.gem.BackgroundColor3 = Color3.new(1, 1, 1)
 
         local humanoid = model:FindFirstChildOfClass("Humanoid")
         local health = tonumber(model:GetAttribute("Health")) or (humanoid and humanoid.Health) or 0
@@ -250,7 +249,6 @@ do
         e.ghost = ratio > e.ghost and ratio or e.ghost + (ratio - e.ghost) * math.min(dt * 3, 1)
         e.trail.Size = UDim2.fromScale(1, e.ghost)
         e.bar.Size = UDim2.fromScale(1, ratio)
-        e.bar.BackgroundColor3 = Color3.fromHSV(ratio * 0.33, 0.85, 1)
 
         local meters = math.floor(distance * 0.28)
         if meters ~= e.meters then
@@ -261,7 +259,6 @@ do
         if hp ~= e.hpShown then
             e.hpShown = hp
             e.hp.Text = (ratio <= 0.3 and "☠ FINISH " or "♥ ") .. hp
-            e.hp.TextColor3 = e.bar.BackgroundColor3
         end
         e.hp.TextTransparency = ratio <= 0.3 and math.abs(math.sin(now * 6)) * 0.6 or 0
     end
@@ -295,6 +292,75 @@ do
     }
 end
 -- ===== end of Noir ESP =====
+
+-- ===== Noir Bhop: hold the jump button =====
+task.spawn(function()
+    -- Stop: getgenv().NoirBhop.unload()
+    local ReplicatedStorage = game:GetService("ReplicatedStorage") -- OK
+    local RunService = game:GetService("RunService")               -- OK
+    local env = (type(getgenv) == "function" and getgenv()) or _G
+    if env.NoirBhop then env.NoirBhop.unload() end
+
+    local ok, controller = pcall(function()
+        return require(ReplicatedStorage.Controllers.CharacterController) -- OK: path from decompiled Jump action
+    end)
+    if not ok or type(controller) ~= "table" or type(controller.jump) ~= "function" then
+        warn("[NoirBhop] CharacterController.jump not found:", controller)
+        return
+    end
+
+    local alive, holding, seen, last = true, false, false, 0
+    local original = controller.jump
+
+    local function track(state)
+        if not alive then return end
+        if not seen then
+            seen = true
+            print("[NoirBhop] jump button captured")
+        end
+        if state ~= nil then holding = state == true end -- true = pressed, false = released
+    end
+
+    local wrapped = false
+    if not table.isfrozen(controller) then
+        controller.jump = function(state, ...)
+            track(state)
+            return original(state, ...)
+        end
+        wrapped = true
+    elseif type(hookfunction) == "function" then -- VERIFY: print(type(hookfunction))
+        local old
+        old = hookfunction(controller.jump, function(state, ...)
+            track(state)
+            return old(state, ...)
+        end)
+        original = old
+    else
+        warn("[NoirBhop] module is frozen and hookfunction is missing")
+        return
+    end
+
+    local connection = RunService.Heartbeat:Connect(function()
+        if holding and os.clock() - last >= 0.03 then
+            last = os.clock()
+            local good, err = pcall(original) -- no argument = one press, same as mouse wheel
+            if not good then
+                holding = false
+                warn("[NoirBhop]", err)
+            end
+        end
+    end)
+
+    env.NoirBhop = {
+        unload = function()
+            alive, holding = false, false
+            connection:Disconnect()
+            if wrapped then controller.jump = original end
+            env.NoirBhop = nil
+        end,
+    }
+end)
+-- ===== end of Noir Bhop =====
 
 local function executorName(): string
 	if type(identifyexecutor) == "function" then
