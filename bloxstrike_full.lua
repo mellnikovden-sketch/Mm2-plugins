@@ -59,198 +59,240 @@ end
 
 -- ===== Noir ESP (independent from silent aim) =====
 do
--- Noir ESP (mobile): starts on execute, no buttons.
--- Stop: getgenv().NoirESP.unload()
-local CONFIG = {
-    maxDistance = 1500, -- studs
-    boxColor = Color3.fromRGB(255, 70, 90),
-    defaultMaxHealth = 100,
-}
+    -- Stop: getgenv().NoirESP.unload()
+    local CONFIG = {
+        maxDistance = 1500,   -- studs
+        dangerDistance = 60,  -- studs, box turns red
+        scanInterval = 0.2,   -- seconds between enemy list rebuilds
+        defaultMaxHealth = 100,
+    }
 
-local Players = game:GetService("Players")       -- OK
-local RunService = game:GetService("RunService") -- OK
-local localPlayer = Players.LocalPlayer
-local env = (type(getgenv) == "function" and getgenv()) or _G -- VERIFY: getgenv
+    local Players = game:GetService("Players")       -- OK
+    local RunService = game:GetService("RunService") -- OK
+    local localPlayer = Players.LocalPlayer
+    local env = (type(getgenv) == "function" and getgenv()) or _G
+    if env.NoirESP then env.NoirESP.unload() end
 
-if env.NoirESP then env.NoirESP.unload() end
+    local TEAMS = { ["Terrorists"] = true, ["Counter-Terrorists"] = true }
+    local CALM = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(0, 255, 230)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(170, 80, 255)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 255, 230)),
+    })
+    local DANGER = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 40, 60)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 200, 40)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 40, 60)),
+    })
 
-local TEAMS = { ["Terrorists"] = true, ["Counter-Terrorists"] = true }
-local cache = {}
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "NoirESP"
+    gui.IgnoreGuiInset = true
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 999
+    local ok = pcall(function()
+        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui") -- VERIFY: gethui
+    end)
+    if not ok then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
 
-local gui = Instance.new("ScreenGui") -- render surface only, nothing clickable
-gui.Name = "NoirESP"
-gui.IgnoreGuiInset = true -- match WorldToViewportPoint coordinates
-gui.ResetOnSpawn = false
-gui.DisplayOrder = 999
-local ok = pcall(function()
-    gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui") -- VERIFY: gethui
-end)
-if not ok then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
-
-local function frame(parent, color)
-    local f = Instance.new("Frame")
-    f.BorderSizePixel = 0
-    f.BackgroundColor3 = color
-    f.Parent = parent
-    return f
-end
-
-local function outline(obj)
-    local s = Instance.new("UIStroke")
-    s.Color = Color3.new(0, 0, 0)
-    s.Thickness = 1
-    s.Parent = obj
-end
-
-local function label(parent)
-    local t = Instance.new("TextLabel")
-    t.BackgroundTransparency = 1
-    t.Font = Enum.Font.GothamBold
-    t.TextSize = 11
-    t.TextColor3 = Color3.new(1, 1, 1)
-    t.TextStrokeTransparency = 0.3
-    t.Parent = parent
-    return t
-end
-
-local function newEntry()
-    local root = Instance.new("Folder")
-    root.Parent = gui
-    local e = { root = root, corners = {} }
-    e.fill = frame(root, CONFIG.boxColor)
-    e.fill.BackgroundTransparency = 0.9
-    for i = 1, 8 do
-        e.corners[i] = frame(root, CONFIG.boxColor)
-        outline(e.corners[i])
+    local function make(class, parent, props)
+        local obj = Instance.new(class)
+        for key, value in props do obj[key] = value end
+        obj.Parent = parent
+        return obj
     end
-    e.barBack = frame(root, Color3.fromRGB(20, 20, 20))
-    outline(e.barBack)
-    e.bar = frame(e.barBack, Color3.new(0, 1, 0))
-    e.bar.AnchorPoint = Vector2.new(0, 1)
-    e.bar.Position = UDim2.fromScale(0, 1) -- fills bottom-up
-    e.hp = label(root)
-    e.hp.TextXAlignment = Enum.TextXAlignment.Right
-    e.name = label(root)
-    return e
-end
 
-local function place(obj, x, y, w, h)
-    obj.Position = UDim2.fromOffset(x, y)
-    obj.Size = UDim2.fromOffset(w, h)
-end
+    local function text(parent, props)
+        local t = make("TextLabel", parent, {
+            BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 11,
+            TextColor3 = Color3.new(1, 1, 1), TextStrokeTransparency = 0.3,
+        })
+        for key, value in props do t[key] = value end
+        return t
+    end
 
-local function setVisible(e, state)
-    for _, child in e.root:GetChildren() do child.Visible = state end
-end
+    local cache = {}
 
-local function isEnemy(team)
-    local mine = localPlayer:GetAttribute("Team")
-    if not TEAMS[mine] or not TEAMS[team] then return false end
-    return workspace:GetAttribute("Gamemode") == "Deathmatch" or team ~= mine
-end
+    local function newEntry(title)
+        local e = { title = title, ghost = 1, meters = -1, hpShown = -1 }
+        e.box = make("Frame", gui, { BackgroundTransparency = 1, Visible = false })
+        local stroke = make("UIStroke", e.box, { Thickness = 2, Color = Color3.new(1, 1, 1) })
+        e.gradient = make("UIGradient", stroke, { Color = CALM })
+        make("UICorner", e.box, { CornerRadius = UDim.new(0, 6) })
 
-local function isAlive(model)
-    return model:IsDescendantOf(workspace)
-        and model:GetAttribute("Dead") ~= true
-        and model:GetAttribute("ClientCharacterPresentationVisible") ~= false
-        and (tonumber(model:GetAttribute("Health")) or 1) > 0
-end
-
-local function listEnemies()
-    local list = {}
-    for _, player in Players:GetPlayers() do
-        local char = player.Character
-        if player ~= localPlayer and char and player:GetAttribute("Dead") ~= true
-            and isEnemy(player:GetAttribute("Team")) and isAlive(char) then
-            list[char] = player.DisplayName
+        local back = make("Frame", e.box, {
+            BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(15, 15, 20),
+            Position = UDim2.new(0, -8, 0, 0), Size = UDim2.new(0, 4, 1, 0),
+        })
+        local function fill(color)
+            return make("Frame", back, {
+                BorderSizePixel = 0, BackgroundColor3 = color,
+                AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1),
+                Size = UDim2.fromScale(1, 1),
+            })
         end
+        e.trail = fill(Color3.new(1, 1, 1))  -- white "damage ghost" behind the bar
+        e.bar = fill(Color3.new(0, 1, 0))
+
+        e.name = text(e.box, {
+            AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 0, -3),
+            Size = UDim2.fromOffset(200, 13),
+        })
+        e.hp = text(e.box, {
+            AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 1, 3),
+            Size = UDim2.fromOffset(120, 13),
+        })
+        e.gem = make("Frame", e.box, {
+            BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.new(0.5, 0, 0, -23), Size = UDim2.fromOffset(7, 7),
+        })
+        e.arrow = text(gui, {
+            Text = "▲", TextSize = 20, AnchorPoint = Vector2.new(0.5, 0.5),
+            Size = UDim2.fromOffset(24, 24), Visible = false,
+        })
+        return e
     end
-    local bots = workspace:FindFirstChild("Characters")
-    if bots then
-        for _, bot in bots:GetChildren() do
-            if bot:IsA("Model") and bot:GetAttribute("Bot") == true
-                and isEnemy(bot:GetAttribute("Team")) and isAlive(bot) then
-                list[bot] = bot.Name
+
+    local function destroy(model)
+        cache[model].box:Destroy()
+        cache[model].arrow:Destroy()
+        cache[model] = nil
+    end
+
+    local function isEnemy(team)
+        local mine = localPlayer:GetAttribute("Team")
+        if not TEAMS[mine] or not TEAMS[team] then return false end
+        return workspace:GetAttribute("Gamemode") == "Deathmatch" or team ~= mine
+    end
+
+    local function isAlive(model)
+        return model:IsDescendantOf(workspace)
+            and model:GetAttribute("Dead") ~= true
+            and model:GetAttribute("ClientCharacterPresentationVisible") ~= false
+            and (tonumber(model:GetAttribute("Health")) or 1) > 0
+    end
+
+    local function scan()
+        local list = {}
+        for _, player in Players:GetPlayers() do
+            local char = player.Character
+            if player ~= localPlayer and char and player:GetAttribute("Dead") ~= true
+                and isEnemy(player:GetAttribute("Team")) and isAlive(char) then
+                list[char] = player.DisplayName
             end
         end
-    end
-    return list
-end
-
-local function draw(e, model, title, camera)
-    local part = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
-    if not part then return setVisible(e, false) end
-
-    local pos = part.Position
-    local center = camera:WorldToViewportPoint(pos) -- Z <= 0 means behind; Y grows downward
-    local distance = (camera.CFrame.Position - pos).Magnitude
-    if center.Z <= 0 or distance > CONFIG.maxDistance then return setVisible(e, false) end
-
-    local top = camera:WorldToViewportPoint(pos + Vector3.new(0, 2.8, 0))
-    local bottom = camera:WorldToViewportPoint(pos - Vector3.new(0, 3, 0))
-    local h = math.max(math.abs(bottom.Y - top.Y), 8)
-    local w = h * 0.55
-    local x, y = center.X - w / 2, top.Y
-    local lw, lh, t = math.max(w * 0.28, 3), math.max(h * 0.2, 3), 1.5
-
-    setVisible(e, true)
-    place(e.fill, x, y, w, h)
-    local c = e.corners
-    place(c[1], x, y, lw, t)
-    place(c[2], x, y, t, lh)
-    place(c[3], x + w - lw, y, lw, t)
-    place(c[4], x + w - t, y, t, lh)
-    place(c[5], x, y + h - t, lw, t)
-    place(c[6], x, y + h - lh, t, lh)
-    place(c[7], x + w - lw, y + h - t, lw, t)
-    place(c[8], x + w - t, y + h - lh, t, lh)
-
-    local humanoid = model:FindFirstChildOfClass("Humanoid")
-    local health = tonumber(model:GetAttribute("Health")) or (humanoid and humanoid.Health) or 0
-    local maxHealth = tonumber(model:GetAttribute("MaxHealth")) -- VERIFY: print(model:GetAttributes())
-        or (humanoid and humanoid.MaxHealth) or CONFIG.defaultMaxHealth
-    local ratio = math.clamp(health / math.max(maxHealth, 1), 0, 1)
-
-    place(e.barBack, x - 6, y, 2, h)
-    e.bar.Size = UDim2.fromScale(1, ratio)
-    e.bar.BackgroundColor3 = Color3.fromHSV(ratio * 0.33, 0.85, 1) -- red to green
-    e.hp.Text = tostring(math.floor(health + 0.5))
-    e.hp.TextColor3 = e.bar.BackgroundColor3
-    place(e.hp, x - 39, y + h * (1 - ratio) - 6, 30, 12)
-
-    e.name.Text = string.format("%s [%dm]", title, math.floor(distance * 0.28))
-    place(e.name, center.X - 100, y - 15, 200, 13)
-end
-
-local function render()
-    local camera = workspace.CurrentCamera
-    if not camera then return end
-    local enemies = listEnemies()
-    for model, e in cache do
-        if not enemies[model] then
-            e.root:Destroy()
-            cache[model] = nil
+        local bots = workspace:FindFirstChild("Characters")
+        if bots then
+            for _, bot in bots:GetChildren() do
+                if bot:IsA("Model") and bot:GetAttribute("Bot") == true
+                    and isEnemy(bot:GetAttribute("Team")) and isAlive(bot) then
+                    list[bot] = bot.Name
+                end
+            end
+        end
+        for model in cache do
+            if not list[model] then destroy(model) end
+        end
+        for model, title in list do
+            cache[model] = cache[model] or newEntry(title)
         end
     end
-    for model, title in enemies do
-        cache[model] = cache[model] or newEntry()
-        local good, err = pcall(draw, cache[model], model, title, camera)
-        if not good then
-            setVisible(cache[model], false)
-            warn("[NoirESP]", err)
+
+    local function draw(e, model, camera, dt, now)
+        local part = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+        if not part or not model:IsDescendantOf(workspace) then
+            e.box.Visible, e.arrow.Visible = false, false
+            return
         end
+        local pos = part.Position
+        local distance = (camera.CFrame.Position - pos).Magnitude
+        if distance > CONFIG.maxDistance then
+            e.box.Visible, e.arrow.Visible = false, false
+            return
+        end
+
+        local danger = distance < CONFIG.dangerDistance
+        local view = camera.ViewportSize
+        local center = camera:WorldToViewportPoint(pos) -- Z <= 0 is behind, Y grows downward
+
+        if center.Z <= 0 or center.X < 0 or center.X > view.X or center.Y < 0 or center.Y > view.Y then
+            -- off screen: arrow on a ring around the crosshair
+            local rel = camera.CFrame:PointToObjectSpace(pos) -- +X right, +Y up
+            local dir = Vector2.new(rel.X, -rel.Y)            -- flip to screen space
+            dir = dir.Magnitude > 0.001 and dir.Unit or Vector2.new(0, 1)
+            local point = view / 2 + dir * (math.min(view.X, view.Y) * 0.36)
+            e.arrow.Position = UDim2.fromOffset(point.X, point.Y)
+            e.arrow.Rotation = math.deg(math.atan2(dir.Y, dir.X)) + 90 -- glyph points up at 0
+            e.arrow.TextColor3 = danger and Color3.fromRGB(255, 60, 60) or Color3.fromRGB(0, 255, 230)
+            e.box.Visible, e.arrow.Visible = false, true
+            return
+        end
+
+        local top = camera:WorldToViewportPoint(pos + Vector3.new(0, 2.8, 0))
+        local bottom = camera:WorldToViewportPoint(pos - Vector3.new(0, 3, 0))
+        local h = math.max(math.abs(bottom.Y - top.Y), 8)
+        local w = h * 0.55
+        e.box.Position = UDim2.fromOffset(center.X - w / 2, top.Y)
+        e.box.Size = UDim2.fromOffset(w, h)
+        e.box.Visible, e.arrow.Visible = true, false
+
+        e.gradient.Color = danger and DANGER or CALM
+        e.gradient.Rotation = (now * 140) % 360
+        e.gem.Rotation = (now * 180) % 360
+        e.gem.BackgroundColor3 = danger and Color3.fromRGB(255, 60, 60) or Color3.fromRGB(0, 255, 230)
+
+        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        local health = tonumber(model:GetAttribute("Health")) or (humanoid and humanoid.Health) or 0
+        local maxHealth = tonumber(model:GetAttribute("MaxHealth")) -- VERIFY: print(model:GetAttributes())
+            or (humanoid and humanoid.MaxHealth) or CONFIG.defaultMaxHealth
+        local ratio = math.clamp(health / math.max(maxHealth, 1), 0, 1)
+
+        e.ghost = ratio > e.ghost and ratio or e.ghost + (ratio - e.ghost) * math.min(dt * 3, 1)
+        e.trail.Size = UDim2.fromScale(1, e.ghost)
+        e.bar.Size = UDim2.fromScale(1, ratio)
+        e.bar.BackgroundColor3 = Color3.fromHSV(ratio * 0.33, 0.85, 1)
+
+        local meters = math.floor(distance * 0.28)
+        if meters ~= e.meters then
+            e.meters = meters
+            e.name.Text = e.title .. " · " .. meters .. "m"
+        end
+        local hp = math.floor(health + 0.5)
+        if hp ~= e.hpShown then
+            e.hpShown = hp
+            e.hp.Text = (ratio <= 0.3 and "☠ FINISH " or "♥ ") .. hp
+            e.hp.TextColor3 = e.bar.BackgroundColor3
+        end
+        e.hp.TextTransparency = ratio <= 0.3 and math.abs(math.sin(now * 6)) * 0.6 or 0
     end
-end
 
-local function unload()
-    RunService:UnbindFromRenderStep("NoirESP")
-    gui:Destroy()
-    table.clear(cache)
-    env.NoirESP = nil
-end
+    local nextScan = 0
+    local connection = RunService.RenderStepped:Connect(function(dt)
+        local camera = workspace.CurrentCamera
+        if not camera then return end
+        local now = os.clock()
+        if now >= nextScan then
+            nextScan = now + CONFIG.scanInterval
+            local good, err = pcall(scan)
+            if not good then warn("[NoirESP]", err) end
+        end
+        for model, e in cache do
+            local good, err = pcall(draw, e, model, camera, dt, now)
+            if not good then
+                e.box.Visible, e.arrow.Visible = false, false
+                warn("[NoirESP]", err)
+            end
+        end
+    end)
 
-RunService:BindToRenderStep("NoirESP", Enum.RenderPriority.Camera.Value + 1, render)
-env.NoirESP = { unload = unload }
+    env.NoirESP = {
+        unload = function()
+            connection:Disconnect()
+            gui:Destroy()
+            table.clear(cache)
+            env.NoirESP = nil
+        end,
+    }
 end
 -- ===== end of Noir ESP =====
 
