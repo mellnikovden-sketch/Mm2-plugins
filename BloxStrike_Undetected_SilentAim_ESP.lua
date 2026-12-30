@@ -1,11 +1,12 @@
 local SETTINGS = {
 	silentAim = true,
 	aimPart = "Head",
-	maxAngle = 75,
+	maxAngle = 35,
 	visibleOnly = true,
 
 	autoShoot = true,
 	autoShootDelay = 0.15,
+	sniperScopeOnly = true,
 
 	esp = true,
 	boxes = true,
@@ -143,6 +144,11 @@ local function getEquippedWeapon()
 	return nil
 end
 
+local function isSniperWeapon(weapon)
+	local props = weapon and weapon.Properties
+	return type(props) == "table" and (props.HasScope == true or props.AimingOptions == "SniperScope")
+end
+
 local function canFireWeapon(weapon)
 	if not weapon then return false end
 	if weapon.IsDestroyed or weapon.IsEquipped == false or weapon.IsReloading == true then return false end
@@ -240,22 +246,32 @@ local shot = { weapon = nil, sequence = nil, aim = nil }
 
 local function redirectBullet(bullet, predicted)
 	local camera = Workspace.CurrentCamera
-	local weapon = bullet.Weapon
+	local weapon = bullet and bullet.Weapon
+	if not (camera and weapon) then return predicted end
+
 	local look = camera.CFrame.LookVector
 	local origin = if predicted then predicted.Origin else camera.CFrame.Position
 	local spread = if predicted then lookFrame(look):VectorToObjectSpace(predicted.Direction) else nil
 
 	if shot.weapon ~= weapon or shot.sequence ~= weapon.ShotSeq then
 		shot.weapon, shot.sequence = weapon, weapon.ShotSeq
-		local wanted = directionToEnemy(origin, look, bullet.Properties.Range or 500)
-		if wanted and spread and bullet.Properties.BulletsPerShot == 1 then
-			wanted = aimThroughSpread(spread, wanted)
+		local range = (bullet.Properties and tonumber(bullet.Properties.Range)) or 500
+		local wanted = directionToEnemy(origin, look, range)
+
+		if wanted and spread and bullet.Properties and bullet.Properties.BulletsPerShot == 1 then
+			local isSniper = isSniperWeapon(weapon)
+			local isScoped = weapon.IsAiming == true
+			if not isSniper or isScoped then
+				wanted = aimThroughSpread(spread, wanted)
+			end
 		end
 		shot.aim = wanted
 	end
+
 	if not shot.aim then
 		return predicted
 	end
+
 	local direction = if spread then lookFrame(shot.aim):VectorToWorldSpace(spread) else shot.aim
 	return { Origin = origin, Direction = direction }
 end
@@ -474,17 +490,20 @@ mainConnection = RunService.RenderStepped:Connect(function()
 	if SETTINGS.autoShoot and SETTINGS.silentAim then
 		local weapon = getEquippedWeapon()
 		if canFireWeapon(weapon) then
-			local now = os.clock()
-			local props = weapon.Properties
-			local fireRate = (type(props) == "table" and tonumber(props.FireRate)) or 8
-			local minDelay = math.max(1 / fireRate, tonumber(SETTINGS.autoShootDelay) or 0.12)
+			local isSniper = isSniperWeapon(weapon)
+			if not (isSniper and SETTINGS.sniperScopeOnly and weapon.IsAiming ~= true) then
+				local now = os.clock()
+				local props = weapon.Properties
+				local fireRate = (type(props) == "table" and tonumber(props.FireRate)) or 8
+				local minDelay = math.max(1 / fireRate, tonumber(SETTINGS.autoShootDelay) or 0.15)
 
-			if now - lastAutoShot >= minDelay then
-				local range = (props and tonumber(props.Range)) or 500
-				local aimDir, targetEnemy = directionToEnemy(origin, look, range)
-				if aimDir and targetEnemy then
-					lastAutoShot = now
-					triggerShot(weapon)
+				if now - lastAutoShot >= minDelay then
+					local range = (props and tonumber(props.Range)) or 500
+					local aimDir, targetEnemy = directionToEnemy(origin, look, range)
+					if aimDir and targetEnemy then
+						lastAutoShot = now
+						triggerShot(weapon)
+					end
 				end
 			end
 		end
