@@ -7,6 +7,7 @@ local SETTINGS = {
 	autoShoot = true,
 	autoShootDelay = 0.15,
 	sniperScopeOnly = true,
+	antiFlashCheck = true,
 
 	esp = true,
 	boxes = true,
@@ -134,6 +135,37 @@ local function isAlive(character)
 		and (tonumber(character:GetAttribute("Health")) or 1) > 0
 end
 
+local function isPlayerFlashed()
+	if not SETTINGS.antiFlashCheck then return false end
+	if localPlayer:GetAttribute("Flashed") == true or localPlayer:GetAttribute("IsFlashed") == true then
+		return true
+	end
+	local alpha = tonumber(localPlayer:GetAttribute("FlashAlpha")) or tonumber(localPlayer:GetAttribute("FlashPower")) or 0
+	if alpha > 0.45 then
+		return true
+	end
+	local char = localPlayer.Character
+	if char then
+		if char:GetAttribute("Flashed") == true or (tonumber(char:GetAttribute("FlashAlpha")) or 0) > 0.45 then
+			return true
+		end
+	end
+	local pGui = localPlayer:FindFirstChild("PlayerGui")
+	local mainGui = pGui and pGui:FindFirstChild("MainGui")
+	if mainGui then
+		for _, name in ipairs({"Flashbang", "Flash", "Blind", "FlashEffect"}) do
+			local fGui = mainGui:FindFirstChild(name)
+			if fGui then
+				local frame = fGui:IsA("Frame") and fGui or fGui:FindFirstChildWhichIsA("Frame")
+				if frame and frame.Visible and frame.BackgroundTransparency < 0.45 then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
 local function getEquippedWeapon()
 	if game_.inventory and type(game_.inventory.peekCurrentEquippedForMovement) == "function" then
 		local ok, w = pcall(game_.inventory.peekCurrentEquippedForMovement)
@@ -161,6 +193,8 @@ local function canFireWeapon(weapon)
 
 	local char = localPlayer.Character
 	if not char or char:GetAttribute("Dead") == true then return false end
+
+	if isPlayerFlashed() then return false end
 
 	return true
 end
@@ -195,6 +229,8 @@ local function listEnemies()
 end
 
 local function directionToEnemy(origin, look, range)
+	if isPlayerFlashed() then return nil, nil end
+
 	if game_.rayIgnore then
 		pcall(function()
 			sightParams.FilterDescendantsInstances = game_.rayIgnore()
@@ -247,7 +283,7 @@ local shot = { weapon = nil, sequence = nil, aim = nil }
 local function redirectBullet(bullet, predicted)
 	local camera = Workspace.CurrentCamera
 	local weapon = bullet and bullet.Weapon
-	if not (camera and weapon) then return predicted end
+	if not (camera and weapon) or isPlayerFlashed() then return predicted end
 
 	local look = camera.CFrame.LookVector
 	local origin = if predicted then predicted.Origin else camera.CFrame.Position
@@ -277,7 +313,7 @@ local function redirectBullet(bullet, predicted)
 end
 
 local function createBullet(bullet, aimingOptions, isAiming, predicted)
-	if not SETTINGS.silentAim then
+	if not SETTINGS.silentAim or isPlayerFlashed() then
 		return originalCreate(bullet, aimingOptions, isAiming, predicted)
 	end
 	local ok, redirected = pcall(redirectBullet, bullet, predicted)
@@ -285,7 +321,7 @@ local function createBullet(bullet, aimingOptions, isAiming, predicted)
 end
 
 local function sendShot(message)
-	if SETTINGS.silentAim and shot.aim and shot.weapon and message.AimDirection and message.Identifier == shot.weapon.Identifier then
+	if SETTINGS.silentAim and not isPlayerFlashed() and shot.aim and shot.weapon and message.AimDirection and message.Identifier == shot.weapon.Identifier then
 		if message.Seq == shot.sequence then
 			message.AimDirection = shot.aim
 		end
@@ -300,7 +336,7 @@ local lastAutoShot = 0
 local autoShooting = false
 
 local function triggerShot(weapon)
-	if autoShooting then return end
+	if autoShooting or isPlayerFlashed() then return end
 	autoShooting = true
 	task.spawn(function()
 		local fired = false
@@ -487,7 +523,7 @@ mainConnection = RunService.RenderStepped:Connect(function()
 	local origin = cam.CFrame.Position
 	local look = cam.CFrame.LookVector
 
-	if SETTINGS.autoShoot and SETTINGS.silentAim then
+	if SETTINGS.autoShoot and SETTINGS.silentAim and not isPlayerFlashed() then
 		local weapon = getEquippedWeapon()
 		if canFireWeapon(weapon) then
 			local isSniper = isSniperWeapon(weapon)
