@@ -4,6 +4,9 @@ local SETTINGS = {
 	maxAngle = 75,
 	visibleOnly = true,
 
+	autoShoot = true,
+	autoShootDelay = 0.05,
+
 	esp = true,
 	boxes = true,
 	names = true,
@@ -41,6 +44,9 @@ local RunService = game:GetService("RunService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
+local VirtualInputManager = nil
+pcall(function() VirtualInputManager = game:GetService("VirtualInputManager") end)
+
 local localPlayer = Players.LocalPlayer
 local Camera = Workspace.CurrentCamera
 
@@ -84,11 +90,13 @@ end
 
 local loaded, game_ = pcall(function()
 	local components = ReplicatedStorage.Components
+	local controllers = ReplicatedStorage:FindFirstChild("Controllers")
 	return {
 		bullet = require(components.Weapon.Classes.Bullet),
 		remotes = require(ReplicatedStorage.Database.Security.Remotes),
 		rayIgnore = require(components.Common.GetRayIgnore),
 		horde = require(ReplicatedStorage.Controllers.HordeController),
+		mobileAuto = controllers and controllers:FindFirstChild("MobileAutoShootController") and require(controllers.MobileAutoShootController),
 	}
 end)
 
@@ -161,6 +169,8 @@ local function directionToEnemy(origin, look, range)
 	end
 	local bestDirection = nil
 	local bestAngle = math.rad(SETTINGS.maxAngle)
+	local bestTarget = nil
+
 	for _, enemy in ipairs(listEnemies()) do
 		local part = enemy:FindFirstChild(SETTINGS.aimPart) or enemy:FindFirstChild("Head") or enemy:FindFirstChild("UpperTorso") or enemy.PrimaryPart
 		if part and part:IsA("BasePart") then
@@ -170,11 +180,12 @@ local function directionToEnemy(origin, look, range)
 				local hit = if SETTINGS.visibleOnly then Workspace:Raycast(origin, offset, sightParams) else nil
 				if not hit or hit.Instance:IsDescendantOf(enemy) then
 					bestDirection, bestAngle = offset.Unit, angle
+					bestTarget = enemy
 				end
 			end
 		end
 	end
-	return bestDirection
+	return bestDirection, bestTarget
 end
 
 local function lookFrame(direction)
@@ -241,6 +252,43 @@ end
 
 game_.bullet.create = createBullet
 shootPacket.Send = sendShot
+
+local lastAutoShot = 0
+local autoShooting = false
+
+local function triggerShot()
+	if autoShooting then return end
+	autoShooting = true
+	task.spawn(function()
+		local fired = false
+		if type(mouse1click) == "function" then
+			pcall(mouse1click)
+			fired = true
+		elseif type(mouse1press) == "function" and type(mouse1release) == "function" then
+			pcall(mouse1press)
+			task.wait(0.03)
+			pcall(mouse1release)
+			fired = true
+		end
+		if not fired and VirtualInputManager then
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+				task.wait(0.03)
+				VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+			end)
+			fired = true
+		end
+		if not fired and game_.mobileAuto and type(game_.mobileAuto.SetManualFireHeld) == "function" then
+			pcall(function()
+				game_.mobileAuto.SetManualFireHeld(true)
+				task.wait(0.04)
+				game_.mobileAuto.SetManualFireHeld(false)
+			end)
+		end
+		task.wait(0.02)
+		autoShooting = false
+	end)
+end
 
 local drawings = {}
 local highlights = {}
@@ -328,15 +376,31 @@ local function get2DBounds(model, cam)
 
 	local head = model:FindFirstChild("Head")
 	local rootPos = root.Position
-	local headPos = (head and head:IsA("BasePart")) and head.Position or (rootPos + Vector3.new(0, 1.8, 0))
 
-	local top3D = headPos + Vector3.new(0, 0.8, 0)
-	local bottom3D = rootPos - Vector3.new(0, 3.2, 0)
+	local minY = rootPos.Y - 2.8
+	local maxY = (head and head:IsA("BasePart")) and (head.Position.Y + 0.7) or (rootPos.Y + 2.4)
+
+	local legParts = {"LeftFoot", "RightFoot", "LeftLowerLeg", "RightLowerLeg", "LeftUpperLeg", "RightUpperLeg", "LowerTorso"}
+	for _, pName in ipairs(legParts) do
+		local p = model:FindFirstChild(pName)
+		if p and p:IsA("BasePart") then
+			local py = p.Position.Y - (p.Size.Y / 2)
+			if py < minY then minY = py end
+		end
+	end
+
+	if head and head:IsA("BasePart") then
+		local hy = head.Position.Y + (head.Size.Y / 2) + 0.25
+		if hy > maxY then maxY = hy end
+	end
+
+	local top3D = Vector3.new(rootPos.X, maxY, rootPos.Z)
+	local bottom3D = Vector3.new(rootPos.X, minY, rootPos.Z)
 
 	local top2D, onTop = cam:WorldToViewportPoint(top3D)
 	local bottom2D, onBottom = cam:WorldToViewportPoint(bottom3D)
 
-	if (not onTop and not onBottom) or top2D.Z <= 0 then return nil end
+	if top2D.Z <= 0 or bottom2D.Z <= 0 or (not onTop and not onBottom) then return nil end
 
 	local height = math.abs(bottom2D.Y - top2D.Y)
 	if height < 8 then return nil end
@@ -372,8 +436,25 @@ local function updateHighlight(enemy, color, enabled)
 	end
 end
 
-local espConnection
-espConnection = RunService.RenderStepped:Connect(function()
+local mainConnection
+mainConnection = RunService.RenderStepped:Connect(function()
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+
+	local origin = cam.CFrame.Position
+	local look = cam.CFrame.LookVector
+
+	if SETTINGS.autoShoot and SETTINGS.silentAim then
+		local now = os.clock()
+		if now - lastAutoShot >= SETTINGS.autoShootDelay then
+			local aimDir, targetEnemy = directionToEnemy(origin, look, 500)
+			if aimDir and targetEnemy then
+				lastAutoShot = now
+				triggerShot()
+			end
+		end
+	end
+
 	if not SETTINGS.esp then
 		for _, box in pairs(drawings) do
 			hideEspBox(box)
@@ -383,9 +464,6 @@ espConnection = RunService.RenderStepped:Connect(function()
 		end
 		return
 	end
-
-	local cam = Workspace.CurrentCamera
-	if not cam then return end
 
 	local enemies = listEnemies()
 	local activeMap = {}
@@ -509,9 +587,9 @@ globals.bloxStrikeSilentAim = {
 		if shootPacket.Send == sendShot then
 			shootPacket.Send = originalSend
 		end
-		if espConnection then
-			espConnection:Disconnect()
-			espConnection = nil
+		if mainConnection then
+			mainConnection:Disconnect()
+			mainConnection = nil
 		end
 		for _, box in pairs(drawings) do
 			destroyEspBox(box)
@@ -525,4 +603,4 @@ globals.bloxStrikeSilentAim = {
 	end,
 }
 
-notify("BLOXSTRIKE", "Silent Aim + ESP Active! 100% Undetected")
+notify("BLOXSTRIKE", "Silent Aim + Auto Shoot + ESP Active!")
