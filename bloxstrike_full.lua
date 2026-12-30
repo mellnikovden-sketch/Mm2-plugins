@@ -371,52 +371,56 @@ end)
 task.spawn(function()
     -- Stop: getgenv().NoirShoot.unload()
     local CONFIG = {
-        radius = 90,         -- pixels from screen center
-        maxDistance = 600,   -- studs
+        radius = 90,          -- pixels from screen center
+        maxDistance = 600,    -- studs
         reactionDelay = 0.08,
+        holdTime = 0.12,      -- how long one tap lasts
+        gapTime = 0.06,       -- pause between taps
+        touchId = 9471,       -- any id that real fingers will not use
+        yOffset = 0,          -- raise/lower the tap if it misses the button
     }
     local RunService = game:GetService("RunService") -- OK
     local Players = game:GetService("Players")       -- OK
+    local GuiService = game:GetService("GuiService") -- OK
     local env = (type(getgenv) == "function" and getgenv()) or _G
     if env.NoirShoot then env.NoirShoot.unload() end
 
-    -- Never require() these modules here: it broke the game's inventory.
-    -- Pick up the tables the game has already loaded instead.
-    if type(getgc) ~= "function" then -- VERIFY: print(type(getgc))
-        warn("[NoirShoot] getgc is missing")
+    -- No require and no game functions: just a fake finger on the game's fire button.
+    local ok, vim = pcall(function()
+        return game:GetService("VirtualInputManager") -- VERIFY: executor access, warns if blocked
+    end)
+    if not ok then
+        warn("[NoirShoot] VirtualInputManager blocked:", vim)
         return
     end
-    local fire, inventory
-    for _ = 1, 5 do
-        for _, object in getgc(true) do
-            if type(object) == "table" then
-                if type(rawget(object, "getCurrentEquipped")) == "function" then
-                    inventory = object
-                elseif rawget(object, "Name") == "Fire" and rawget(object, "Category") == "Weapon Keys"
-                    and type(rawget(object, "Callback")) == "function" then
-                    fire = object
-                end
-            end
-        end
-        if fire and inventory then break end
-        task.wait(2)
-    end
-    if not (fire and inventory) then
-        warn("[NoirShoot] modules not found, fire:", fire ~= nil, "inventory:", inventory ~= nil)
-        return
-    end
-    print("[NoirShoot] ready")
 
-    local input = { UserInputType = Enum.UserInputType.Touch, KeyCode = Enum.KeyCode.Unknown } -- VERIFY: fake input accepted
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
-    local held, pressedAt, seenSince = false, 0, nil
+    local held, pressedAt, releasedAt, seenSince = false, 0, 0, nil
+    local touchX, touchY = 0, 0
+
+    local function fireButton()
+        local playerGui = Players.LocalPlayer:FindFirstChild("PlayerGui")
+        local controls = playerGui and playerGui:FindFirstChild("MobileControlsGui")
+        local buttons = controls and controls:FindFirstChild("MobileButtons")
+        local button = buttons and buttons:FindFirstChild("Shoot") -- OK: from noir_buttons.txt
+        if button and controls.Enabled and buttons.Visible and button.Visible then
+            return button, controls
+        end
+    end
 
     local function release()
         if not held then return end
-        held = false
-        local good, err = pcall(fire.Callback, Enum.UserInputState.End, input)
-        if not good then warn("[NoirShoot]", err) end
+        held, releasedAt = false, os.clock()
+        vim:SendTouchEvent(CONFIG.touchId, 2, touchX, touchY) -- VERIFY: state 2 = end
+    end
+
+    local function press(button, controls)
+        local center = button.AbsolutePosition + button.AbsoluteSize / 2
+        local inset = controls.IgnoreGuiInset and Vector2.new(0, 0) or GuiService:GetGuiInset()
+        touchX, touchY = center.X, center.Y + inset.Y + CONFIG.yOffset
+        held, pressedAt = true, os.clock()
+        vim:SendTouchEvent(CONFIG.touchId, 0, touchX, touchY) -- VERIFY: state 0 = begin
     end
 
     local function hasTarget()
@@ -443,9 +447,8 @@ task.spawn(function()
     end
 
     local function step()
-        local weapon = inventory.getCurrentEquipped()
-        local props = weapon and weapon.Properties
-        if not props or props.Class ~= "Weapon" or (weapon.Rounds or 0) <= 0 or not hasTarget() then
+        local button, controls = fireButton()
+        if not button or not hasTarget() then
             seenSince = nil
             release()
             return
@@ -455,12 +458,10 @@ task.spawn(function()
         seenSince = seenSince or now
         if now - seenSince < CONFIG.reactionDelay then return end
 
-        if not held then
-            held, pressedAt = true, now
-            fire.Callback(Enum.UserInputState.Begin, input)
-        elseif not props.Automatic and props.ShootingOptions ~= "Revolver"
-            and now - pressedAt >= math.max(tonumber(props.FireRate) or 0.15, 0.05) then
-            release() -- semi-auto: let go, press again next frame
+        if held then
+            if now - pressedAt >= CONFIG.holdTime then release() end
+        elseif now - releasedAt >= CONFIG.gapTime then
+            press(button, controls)
         end
     end
 
@@ -471,6 +472,7 @@ task.spawn(function()
             warn("[NoirShoot]", err)
         end
     end)
+    print("[NoirShoot] ready")
 
     env.NoirShoot = {
         unload = function()
