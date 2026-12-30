@@ -11,10 +11,11 @@ local SETTINGS = {
 	distance = true,
 	tracers = false,
 	teamCheck = true,
+	chams = false,
 
-	enemyColor = Color3.fromRGB(255, 65, 65),
-	visibleColor = Color3.fromRGB(65, 255, 120),
-	ctColor = Color3.fromRGB(65, 160, 255),
+	enemyColor = Color3.fromRGB(255, 60, 60),
+	visibleColor = Color3.fromRGB(60, 255, 120),
+	ctColor = Color3.fromRGB(60, 160, 255),
 	textColor = Color3.fromRGB(255, 255, 255),
 }
 
@@ -242,6 +243,8 @@ game_.bullet.create = createBullet
 shootPacket.Send = sendShot
 
 local drawings = {}
+local highlights = {}
+
 local function createEspBox()
 	local hasDrawing = type(Drawing) == "table" and type(Drawing.new) == "function"
 	if not hasDrawing then return nil end
@@ -275,12 +278,12 @@ local function createEspBox()
 	box.distance.Size = 11
 	box.distance.Center = true
 	box.distance.Outline = true
-	box.distance.Color = Color3.fromRGB(200, 200, 200)
+	box.distance.Color = Color3.fromRGB(220, 220, 220)
 	box.distance.Visible = false
 
 	box.hpBg.Thickness = 1
 	box.hpBg.Filled = true
-	box.hpBg.Color = Color3.fromRGB(20, 20, 20)
+	box.hpBg.Color = Color3.fromRGB(10, 10, 10)
 	box.hpBg.Visible = false
 
 	box.hpBar.Thickness = 1
@@ -319,11 +322,64 @@ local function destroyEspBox(box)
 	end)
 end
 
+local function get2DBounds(model, cam)
+	local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso") or model.PrimaryPart
+	if not root or not root:IsA("BasePart") then return nil end
+
+	local head = model:FindFirstChild("Head")
+	local rootPos = root.Position
+	local headPos = (head and head:IsA("BasePart")) and head.Position or (rootPos + Vector3.new(0, 1.8, 0))
+
+	local top3D = headPos + Vector3.new(0, 0.8, 0)
+	local bottom3D = rootPos - Vector3.new(0, 3.2, 0)
+
+	local top2D, onTop = cam:WorldToViewportPoint(top3D)
+	local bottom2D, onBottom = cam:WorldToViewportPoint(bottom3D)
+
+	if (not onTop and not onBottom) or top2D.Z <= 0 then return nil end
+
+	local height = math.abs(bottom2D.Y - top2D.Y)
+	if height < 8 then return nil end
+
+	local width = height * 0.58
+	local centerX = (top2D.X + bottom2D.X) / 2
+	local topY = math.min(top2D.Y, bottom2D.Y)
+	local boxX = math.floor(centerX - width / 2)
+	local boxY = math.floor(topY)
+
+	return boxX, boxY, math.floor(width), math.floor(height), math.floor(centerX), rootPos
+end
+
+local function updateHighlight(enemy, color, enabled)
+	local hl = highlights[enemy]
+	if enabled then
+		if not hl or not hl.Parent then
+			hl = Instance.new("Highlight")
+			hl.FillTransparency = 0.5
+			hl.OutlineTransparency = 0
+			hl.Adornee = enemy
+			pcall(function()
+				local parentTarget = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+				if typeof(parentTarget) == "Instance" then hl.Parent = parentTarget else hl.Parent = enemy end
+			end)
+			highlights[enemy] = hl
+		end
+		hl.FillColor = color
+		hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+		hl.Enabled = true
+	elseif hl then
+		hl.Enabled = false
+	end
+end
+
 local espConnection
 espConnection = RunService.RenderStepped:Connect(function()
 	if not SETTINGS.esp then
 		for _, box in pairs(drawings) do
 			hideEspBox(box)
+		end
+		for _, hl in pairs(highlights) do
+			hl.Enabled = false
 		end
 		return
 	end
@@ -342,106 +398,94 @@ espConnection = RunService.RenderStepped:Connect(function()
 
 	for _, enemy in ipairs(enemies) do
 		activeMap[enemy] = true
-		local root = enemy:FindFirstChild("HumanoidRootPart") or enemy:FindFirstChild("UpperTorso") or enemy.PrimaryPart
-		local head = enemy:FindFirstChild("Head")
+		local boxX, boxY, width, height, centerX, rootPos = get2DBounds(enemy, cam)
+		local box = drawings[enemy]
 
-		if root and root:IsA("BasePart") then
-			local rootPos, onScreen = cam:WorldToViewportPoint(root.Position)
-			local box = drawings[enemy]
+		if not box then
+			box = createEspBox()
+			drawings[enemy] = box
+		end
 
-			if not box then
-				box = createEspBox()
-				drawings[enemy] = box
+		if box and boxX and boxY and width and height then
+			local enemyTeam = enemy:GetAttribute("Team")
+			local isCT = enemyTeam == "Counter-Terrorists"
+			local baseColor = isCT and SETTINGS.ctColor or SETTINGS.enemyColor
+
+			if SETTINGS.visibleOnly then
+				local hit = Workspace:Raycast(cam.CFrame.Position, rootPos - cam.CFrame.Position, sightParams)
+				if not hit or hit.Instance:IsDescendantOf(enemy) then
+					baseColor = SETTINGS.visibleColor
+				end
 			end
 
-			if box and onScreen and rootPos.Z > 0 then
-				local headPos = head and head.Position or (root.Position + Vector3.new(0, 1.8, 0))
-				local top2d = cam:WorldToViewportPoint(headPos + Vector3.new(0, 0.6, 0))
-				local bottom2d = cam:WorldToViewportPoint(root.Position - Vector3.new(0, 2.5, 0))
+			updateHighlight(enemy, baseColor, SETTINGS.chams)
 
-				local height = math.abs(top2d.Y - bottom2d.Y)
-				local width = height * 0.55
-				local boxX = rootPos.X - width / 2
-				local boxY = top2d.Y
+			if SETTINGS.boxes then
+				box.outline.Size = Vector2.new(width, height)
+				box.outline.Position = Vector2.new(boxX, boxY)
+				box.outline.Visible = true
 
-				local enemyTeam = enemy:GetAttribute("Team")
-				local isCT = enemyTeam == "Counter-Terrorists"
-				local baseColor = isCT and SETTINGS.ctColor or SETTINGS.enemyColor
-
-				if SETTINGS.visibleOnly then
-					local hit = Workspace:Raycast(cam.CFrame.Position, root.Position - cam.CFrame.Position, sightParams)
-					if not hit or hit.Instance:IsDescendantOf(enemy) then
-						baseColor = SETTINGS.visibleColor
-					end
-				end
-
-				if SETTINGS.boxes then
-					box.outline.Size = Vector2.new(width, height)
-					box.outline.Position = Vector2.new(boxX, boxY)
-					box.outline.Visible = true
-
-					box.main.Size = Vector2.new(width, height)
-					box.main.Position = Vector2.new(boxX, boxY)
-					box.main.Color = baseColor
-					box.main.Visible = true
-				else
-					box.outline.Visible = false
-					box.main.Visible = false
-				end
-
-				if SETTINGS.names then
-					local eName = enemy.Name
-					if enemy:GetAttribute("Bot") == true then eName = "[BOT] " .. eName end
-					box.name.Text = eName
-					box.name.Position = Vector2.new(rootPos.X, boxY - 15)
-					box.name.Visible = true
-				else
-					box.name.Visible = false
-				end
-
-				local dist = math.floor((root.Position - cam.CFrame.Position).Magnitude * 0.28)
-				if SETTINGS.distance then
-					box.distance.Text = string.format("[%dm]", dist)
-					box.distance.Position = Vector2.new(rootPos.X, boxY + height + 2)
-					box.distance.Visible = true
-				else
-					box.distance.Visible = false
-				end
-
-				local maxHp = tonumber(enemy:GetAttribute("MaxHealth")) or 100
-				local curHp = math.clamp(tonumber(enemy:GetAttribute("Health")) or 100, 0, maxHp)
-				local hpPercent = curHp / maxHp
-
-				if SETTINGS.health then
-					local barWidth = 3
-					local barHeight = height
-					local hpX = boxX - barWidth - 4
-
-					box.hpBg.Size = Vector2.new(barWidth + 2, barHeight + 2)
-					box.hpBg.Position = Vector2.new(hpX - 1, boxY - 1)
-					box.hpBg.Visible = true
-
-					local currentBarHeight = barHeight * hpPercent
-					box.hpBar.Size = Vector2.new(barWidth, currentBarHeight)
-					box.hpBar.Position = Vector2.new(hpX, boxY + (barHeight - currentBarHeight))
-					box.hpBar.Color = Color3.fromRGB(math.floor(255 * (1 - hpPercent)), math.floor(255 * hpPercent), 0)
-					box.hpBar.Visible = true
-				else
-					box.hpBg.Visible = false
-					box.hpBar.Visible = false
-				end
-
-				if SETTINGS.tracers then
-					box.tracer.From = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y)
-					box.tracer.To = Vector2.new(rootPos.X, boxY + height)
-					box.tracer.Color = baseColor
-					box.tracer.Visible = true
-				else
-					box.tracer.Visible = false
-				end
+				box.main.Size = Vector2.new(width, height)
+				box.main.Position = Vector2.new(boxX, boxY)
+				box.main.Color = baseColor
+				box.main.Visible = true
 			else
-				hideEspBox(box)
+				box.outline.Visible = false
+				box.main.Visible = false
 			end
+
+			if SETTINGS.names then
+				local eName = enemy.Name
+				if enemy:GetAttribute("Bot") == true then eName = "[BOT] " .. eName end
+				box.name.Text = eName
+				box.name.Position = Vector2.new(centerX, boxY - 14)
+				box.name.Visible = true
+			else
+				box.name.Visible = false
+			end
+
+			local dist = math.floor((rootPos - cam.CFrame.Position).Magnitude * 0.28)
+			if SETTINGS.distance then
+				box.distance.Text = string.format("[%dm]", dist)
+				box.distance.Position = Vector2.new(centerX, boxY + height + 2)
+				box.distance.Visible = true
+			else
+				box.distance.Visible = false
+			end
+
+			local maxHp = tonumber(enemy:GetAttribute("MaxHealth")) or 100
+			local curHp = math.clamp(tonumber(enemy:GetAttribute("Health")) or 100, 0, maxHp)
+			local hpPercent = curHp / maxHp
+
+			if SETTINGS.health then
+				local barWidth = 3
+				local hpX = boxX - barWidth - 4
+
+				box.hpBg.Size = Vector2.new(barWidth + 2, height + 2)
+				box.hpBg.Position = Vector2.new(hpX - 1, boxY - 1)
+				box.hpBg.Visible = true
+
+				local currentBarHeight = math.floor(height * hpPercent)
+				box.hpBar.Size = Vector2.new(barWidth, currentBarHeight)
+				box.hpBar.Position = Vector2.new(hpX, boxY + (height - currentBarHeight))
+				box.hpBar.Color = Color3.fromRGB(math.floor(255 * (1 - hpPercent)), math.floor(255 * hpPercent), 0)
+				box.hpBar.Visible = true
+			else
+				box.hpBg.Visible = false
+				box.hpBar.Visible = false
+			end
+
+			if SETTINGS.tracers then
+				box.tracer.From = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y)
+				box.tracer.To = Vector2.new(centerX, boxY + height)
+				box.tracer.Color = baseColor
+				box.tracer.Visible = true
+			else
+				box.tracer.Visible = false
+			end
+		else
+			hideEspBox(box)
+			updateHighlight(enemy, Color3.new(), false)
 		end
 	end
 
@@ -449,6 +493,10 @@ espConnection = RunService.RenderStepped:Connect(function()
 		if not activeMap[model] or not model.Parent then
 			destroyEspBox(box)
 			drawings[model] = nil
+			if highlights[model] then
+				pcall(function() highlights[model]:Destroy() end)
+				highlights[model] = nil
+			end
 		end
 	end
 end)
@@ -469,6 +517,10 @@ globals.bloxStrikeSilentAim = {
 			destroyEspBox(box)
 		end
 		table.clear(drawings)
+		for _, hl in pairs(highlights) do
+			pcall(function() hl:Destroy() end)
+		end
+		table.clear(highlights)
 		globals.bloxStrikeSilentAim = nil
 	end,
 }
