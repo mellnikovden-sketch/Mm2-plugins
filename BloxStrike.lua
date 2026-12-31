@@ -1,55 +1,10 @@
-local hookfunction      = hookfunction
-local replaceclosure    = replaceclosure
-local hookmetamethod    = hookmetamethod
-local newcclosure       = newcclosure
-local getnamecallmethod = getnamecallmethod
-local setupvalue        = setupvalue
-local getupvalue        = getupvalue
-local getconstants      = getconstants
-local getrenv           = getrenv
-local getgenv           = getgenv
-local getrawmetatable   = getrawmetatable
-local setreadonly       = setreadonly
-local gethui            = gethui
-local checkcaller       = checkcaller
-local identifyexecutor  = identifyexecutor
-local getexecutorname   = getexecutorname
-local clonefunction     = clonefunction
-local is_executor       = is_executor
-local getgc             = getgc
-local getreg            = getreg
-local islclosure        = islclosure
-local iscclosure        = iscclosure
-local getfenv           = getfenv
-local setfenv           = setfenv
-local rawget            = rawget
-local rawset            = rawset
-
-local _newcclosure    = newcclosure
-local _gethui         = gethui
-local _pcall          = pcall
-local _Instance       = Instance
-
-local function create_hidden_instance(ClassName)
-    if typeof(ClassName) ~= "string" then return end
-    local instance = _Instance.new(ClassName)
-    if typeof(_gethui) == "function" then
-        local ok, h = _pcall(_gethui)
-        if ok and h and typeof(h) == "Instance" then
-            instance.Parent = h
-            return instance
-        end
-    end
-    return instance
-end
-
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local localPlayer = Players.LocalPlayer
-local environment = getgenv()
+local environment = (type(getgenv) == "function" and getgenv()) or (type(getfenv) == "function" and getfenv()) or _G
 
 if environment.BloxCombinedSilentRapid and environment.BloxCombinedSilentRapid.gui and environment.BloxCombinedSilentRapid.gui.Parent then
     environment.BloxCombinedSilentRapid.gui.Enabled = true
