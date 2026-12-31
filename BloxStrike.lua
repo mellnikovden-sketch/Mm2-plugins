@@ -1721,7 +1721,7 @@ do
     warn("[Noir] build 4: hook anchor + callGame (identity " .. tostring(identityGet and select(2, pcall(identityGet))) .. ")")
 end
 
-do
+if false then
     local getId = getthreadidentity or getidentity or get_thread_identity or (syn and syn.get_thread_identity)
     local setId = setthreadidentity or setidentity or set_thread_identity or (syn and syn.set_thread_identity)
     local hook = state.hookfn or hookfunction or replaceclosure
