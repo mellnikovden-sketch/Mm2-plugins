@@ -1794,91 +1794,6 @@ state.autoCfg = {
 }
 local nextAutoAttempt = 0
 local lastAutoWarning = 0
-local nextAutoAttempt = 0
-local autoShooting = false
-
-local function triggerAutoShoot()
-    if autoShooting then return end
-    autoShooting = true
-    task.spawn(function()
-        local fired = false
-        if type(mouse1click) == "function" then
-            pcall(mouse1click)
-            fired = true
-        elseif type(mouse1press) == "function" and type(mouse1release) == "function" then
-            pcall(mouse1press)
-            task.wait(0.04)
-            pcall(mouse1release)
-            fired = true
-        end
-        if not fired and VirtualInputManager then
-            pcall(function()
-                VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
-                task.wait(0.04)
-                VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
-            end)
-            fired = true
-        end
-        local controllers = ReplicatedStorage:FindFirstChild("Controllers")
-        local mobileController = controllers and controllers:FindFirstChild("MobileAutoShootController")
-        if not fired and mobileController then
-            local okM, mVal = pcall(require, mobileController)
-            if okM and type(mVal) == "table" and type(mVal.SetManualFireHeld) == "function" then
-                pcall(function()
-                    mVal.SetManualFireHeld(true)
-                    task.wait(0.04)
-                    mVal.SetManualFireHeld(false)
-                end)
-            end
-        end
-        task.wait(0.05)
-        autoShooting = false
-    end)
-end
-
-RunService.Heartbeat:Connect(function()
-    if not extras.autoShoot or not config.enabled or not state.ready or isPlayerFlashed() then
-        state.autoLockTarget = nil
-        clearScopeWait()
-        scopeGuard.Status = "off"
-        return
-    end
-
-    local controller = state.rapid and state.rapid.controller
-    if not controller or type(controller.peekCurrentEquippedForMovement) ~= "function" then return end
-
-    local ok, weapon = pcall(controller.peekCurrentEquippedForMovement)
-    if not ok or type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed
-        or weapon.IsEquipped == false or weapon.IsReloading == true or (tonumber(weapon.Rounds) or 1) <= 0 then
-        return
-    end
-
-    local props = weapon.Properties
-    if type(props) ~= "table" or props.Class ~= "Weapon" then return end
-
-    local isSniper = props.HasScope == true or props.AimingOptions == "SniperScope"
-    if isSniper and weapon.IsAiming ~= true then
-        return
-    end
-
-    local now = os.clock()
-    local fireRate = tonumber(props.FireRate) or 8
-    local minDelay = math.max(1 / fireRate, 0.15)
-    if now < nextAutoAttempt then return end
-
-    local camera = Workspace.CurrentCamera
-    if not camera then return end
-    local origin = camera.CFrame.Position
-    local look = camera.CFrame.LookVector
-    local range = tonumber(props.Range) or 500
-
-    local dir, target = getBestTarget(origin, look, range)
-    if dir and target then
-        nextAutoAttempt = now + minDelay
-        triggerAutoShoot()
-    end
-end)
-
 local autoReload={Threshold=0,Status="off"};state.autoReload=autoReload
 local mobileReloadGuard={Enabled=false,Known=false,Held=false,Status="off"};state.mobileReloadGuard=mobileReloadGuard
 local nextReload=0
@@ -3725,6 +3640,89 @@ local function getBestTarget(origin, look, range)
     state.target = nil
     return nil, nil
 end
+
+local nextAutoAttempt = 0
+local autoShooting = false
+
+local function triggerAutoShoot()
+    if autoShooting then return end
+    autoShooting = true
+    task.spawn(function()
+        local fired = false
+        if type(mouse1click) == "function" then
+            pcall(mouse1click)
+            fired = true
+        elseif type(mouse1press) == "function" and type(mouse1release) == "function" then
+            pcall(mouse1press)
+            task.wait(0.04)
+            pcall(mouse1release)
+            fired = true
+        end
+        if not fired and VirtualInputManager then
+            pcall(function()
+                VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+                task.wait(0.04)
+                VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+            end)
+            fired = true
+        end
+        local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+        local mobileController = controllers and controllers:FindFirstChild("MobileAutoShootController")
+        if not fired and mobileController then
+            local okM, mVal = pcall(require, mobileController)
+            if okM and type(mVal) == "table" and type(mVal.SetManualFireHeld) == "function" then
+                pcall(function()
+                    mVal.SetManualFireHeld(true)
+                    task.wait(0.04)
+                    mVal.SetManualFireHeld(false)
+                end)
+            end
+        end
+        task.wait(0.05)
+        autoShooting = false
+    end)
+end
+
+RunService.Heartbeat:Connect(function()
+    if not extras.autoShoot or not config.enabled or not state.ready or isPlayerFlashed() then
+        state.autoLockTarget = nil
+        return
+    end
+
+    local controller = state.rapid and state.rapid.controller
+    if not controller or type(controller.peekCurrentEquippedForMovement) ~= "function" then return end
+
+    local ok, weapon = pcall(controller.peekCurrentEquippedForMovement)
+    if not ok or type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed
+        or weapon.IsEquipped == false or weapon.IsReloading == true or (tonumber(weapon.Rounds) or 1) <= 0 then
+        return
+    end
+
+    local props = weapon.Properties
+    if type(props) ~= "table" or props.Class ~= "Weapon" then return end
+
+    local isSniper = props.HasScope == true or props.AimingOptions == "SniperScope"
+    if isSniper and weapon.IsAiming ~= true then
+        return
+    end
+
+    local now = os.clock()
+    local fireRate = tonumber(props.FireRate) or 8
+    local minDelay = math.max(1 / fireRate, 0.15)
+    if now < nextAutoAttempt then return end
+
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
+    local origin = camera.CFrame.Position
+    local look = camera.CFrame.LookVector
+    local range = tonumber(props.Range) or 500
+
+    local dir, target = getBestTarget(origin, look, range)
+    if dir and target then
+        nextAutoAttempt = now + minDelay
+        triggerAutoShoot()
+    end
+end)
 
 local originalCreate = nil
 local originalSend = nil
