@@ -1248,7 +1248,7 @@ local TOUCH_BEGIN, TOUCH_CHANGE, TOUCH_END = 0, 1, 2
 function xDTaraZ.ObsidianAimbot.CreateDragBox()
     local state = xDTaraZ.State
     if state.ObsidianDragBox and state.ObsidianDragBox.Parent then return end
-    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui")
+    local playerGui = (type(gethui) == "function" and select(2, pcall(gethui))) or game:GetService("CoreGui")
     local gui = Instance.new("ScreenGui")
     gui.Name, gui.IgnoreGuiInset, gui.ResetOnSpawn = "Z86ObsidianAimBounds", true, false
     gui.DisplayOrder, gui.ZIndexBehavior, gui.Parent = 9, Enum.ZIndexBehavior.Sibling, playerGui
@@ -1355,7 +1355,7 @@ end
 function xDTaraZ.ObsidianAimbot.CreateInputShield()
     local state = xDTaraZ.State
     if state.ObsidianShieldGui and state.ObsidianShieldGui.Parent then return end
-    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui")
+    local playerGui = (type(gethui) == "function" and select(2, pcall(gethui))) or game:GetService("CoreGui")
     local gui = Instance.new("ScreenGui")
     gui.Name, gui.IgnoreGuiInset, gui.ResetOnSpawn = "Z86ObsidianInputShield", true, false
     gui.DisplayOrder, gui.ZIndexBehavior, gui.Parent = 8, Enum.ZIndexBehavior.Sibling, playerGui
