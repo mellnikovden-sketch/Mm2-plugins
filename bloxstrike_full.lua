@@ -1,4 +1,7 @@
--- YS HUB - BLOXSTRIKE [COMPACT UI + AUTO SHOOT]
+-- YS HUB - BLOXSTRIKE [FULL SAFE EDITION]
+-- Silent Aim + Wide Auto Shoot + Auto Reload + ESP + Bhop + Compact UI
+-- No __namecall / setthreadidentity / getgc hooks.
+
 local BLOXSTRIKE_PLACES = {
 	[114234929420007] = true, [75364289796924] = true, [86299871106535] = true,
 	[108194354348181] = true, [128037611684480] = true, [132331296438894] = true,
@@ -43,7 +46,8 @@ end
 
 local STATE = {
 	silentEnabled = true,
-	autoShoot = false,
+	autoShoot = true,
+	autoReload = true,
 	espEnabled = true,
 	bhopEnabled = true,
 	aimPart = "Head",
@@ -61,7 +65,11 @@ local loaded, game_ = pcall(function()
 		horde = require(controllers.HordeController),
 		character = require(controllers.CharacterController),
 		inventory = require(controllers.InventoryController),
-		mobileAutoShoot = require(controllers.MobileAutoShootController),
+		mobileAutoShoot = (function()
+			local ok, mod = pcall(require, controllers.MobileAutoShootController)
+			if ok and type(mod) == "table" then return mod end
+			return nil
+		end)(),
 	}
 end)
 
@@ -120,11 +128,11 @@ local function listEnemies()
 	return enemies
 end
 
-local function directionToEnemy(origin, look, range, overrideAngle)
+local function directionToEnemy(origin, look, range, customAngle)
 	local okIgnore, ignore = pcall(game_.rayIgnore)
 	sightParams.FilterDescendantsInstances = okIgnore and ignore or {}
 	local bestDirection = nil
-	local bestAngle = math.rad(overrideAngle or STATE.maxAngle)
+	local bestAngle = math.rad(customAngle or STATE.maxAngle)
 	local partName = STATE.aimPart
 	for _, enemy in listEnemies() do
 		local part = enemy:FindFirstChild(partName) or enemy:FindFirstChild("Head") or enemy.PrimaryPart
@@ -210,18 +218,17 @@ game_.bullet.create = createBullet
 shootPacket.Send = sendShot
 
 -- =========================================================
--- AUTO SHOOT (SAFE)
+-- AUTO SHOOT & AUTO RELOAD (GAME THREAD IDENTITY)
 -- =========================================================
-local auto = {
-	nextAllowed = 0,
-	holding = false,
-	releaseAt = 0,
-	lastSeq = nil,
-	lastWarn = 0,
+local autoState = {
+	inTick = false,
+	nextShotAt = 0,
+	lastPeekAt = 0,
+	lastFallbackAt = 0,
+	holdingFire = false,
 }
-local MIN_INTERVAL = 0.14
 
-local function getWeapon()
+local function getWeaponSafe()
 	if not game_.inventory or type(game_.inventory.peekCurrentEquippedForMovement) ~= "function" then
 		return nil
 	end
@@ -232,81 +239,164 @@ local function getWeapon()
 	return nil
 end
 
-local function setManualFire(held)
-	if game_.mobileAutoShoot and type(game_.mobileAutoShoot.SetManualFireHeld) == "function" then
-		local ok = pcall(game_.mobileAutoShoot.SetManualFireHeld, held)
-		if ok then return true end
-	end
-	-- fallback: виртуальный клик мышью
-	if type(VirtualInputManager) == "table" and type(VirtualInputManager.SendMouseButtonEvent) == "function" then
-		local cam = workspace.CurrentCamera
-		local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
-		pcall(VirtualInputManager.SendMouseButtonEvent, VirtualInputManager, vp.X / 2, vp.Y / 2, 0, held, game, 0)
-		return true
-	end
-	return false
-end
+local function autoShootGameThread(weapon)
+	if autoState.inTick then return end
+	if not STATE.autoShoot and not STATE.autoReload then return end
+	if type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed then return end
+	if localPlayer:GetAttribute("Dead") == true then return end
 
-RunService.Heartbeat:Connect(function()
 	local now = os.clock()
 
-	-- отпускаем кнопку огня после короткого импульса
-	if auto.holding and now >= auto.releaseAt then
-		setManualFire(false)
-		auto.holding = false
+	-- AUTO RELOAD
+	if STATE.autoReload and weapon.IsReloading ~= true and type(weapon.reload) == "function" then
+		local rounds = tonumber(weapon.Rounds) or 1
+		local capacity = tonumber(weapon.Capacity) or 1
+		if rounds <= 0 and capacity > 0 and weapon.IsEquipped ~= false then
+			autoState.inTick = true
+			pcall(weapon.reload, weapon)
+			autoState.inTick = false
+			return
+		end
 	end
 
-	if not STATE.autoShoot then
-		if auto.holding then
-			setManualFire(false)
-			auto.holding = false
-		end
-		return
-	end
+	if not STATE.autoShoot then return end
+	if weapon.IsReloading or weapon.IsShooting then return end
+	if weapon.IsEquipped == false then return end
+	if (tonumber(weapon.Rounds) or 1) <= 0 then return end
+	if now < autoState.nextShotAt then return end
 
 	local camera = workspace.CurrentCamera
 	if not camera then return end
-	if localPlayer:GetAttribute("Dead") == true then return end
-	if now < auto.nextAllowed then return end
 
-	local weapon = getWeapon()
-	if not weapon then return end
-	if weapon.IsReloading or weapon.IsShooting then return end
-	if (tonumber(weapon.Rounds) or 1) <= 0 then return end
-
-	-- Проверяем, есть ли враг в зоне прицела (строгий угол для триггера)
 	local origin = camera.CFrame.Position
 	local look = camera.CFrame.LookVector
 	local range = 500
 	if type(weapon.Properties) == "table" and tonumber(weapon.Properties.Range) then
 		range = weapon.Properties.Range
 	end
-	-- Триггер срабатывает в радиусе maxAngle (но не шире 15°, чтобы не стрелять в белый свет)
-	local triggerAngle = math.min(STATE.maxAngle, 15)
-	local target = directionToEnemy(origin, look, range, triggerAngle)
+
+	-- WIDE CONE: uses exact same STATE.maxAngle and STATE.visibleOnly as Silent Aim
+	local target = directionToEnemy(origin, look, range)
 	if not target then return end
 
-	-- Темп стрельбы из оружия, но не чаще MIN_INTERVAL
 	local props = weapon.Properties
 	local primary = type(props) == "table" and props.FireModes and props.FireModes.Primary
 	local fireRate = tonumber(type(primary) == "table" and primary.FireRate)
 		or tonumber(type(props) == "table" and props.FireRate)
-		or MIN_INTERVAL
-	local delay = math.max(fireRate, MIN_INTERVAL)
+		or 0.12
+	local delay = math.max(fireRate, 0.09)
 
-	-- Сбрасываем aim, чтобы следующий выстрел перенаправился заново
-	shot.weapon = nil
-	shot.sequence = nil
-	shot.aim = nil
+	autoState.nextShotAt = now + delay
+	shot.weapon, shot.sequence, shot.aim = nil, nil, nil
 
-	if setManualFire(true) then
-		auto.holding = true
-		auto.releaseAt = now + 0.04
-		auto.nextAllowed = now + delay
-	else
-		if now - auto.lastWarn > 5 then
-			auto.lastWarn = now
-			warn("[AutoShoot] No fire method available")
+	autoState.inTick = true
+	local ok = pcall(function()
+		if type(weapon.shoot) == "function" then
+			weapon.shoot(weapon, "Primary")
+		elseif game_.mobileAutoShoot and type(game_.mobileAutoShoot.SetManualFireHeld) == "function" then
+			game_.mobileAutoShoot.SetManualFireHeld(true)
+			task.delay(0.05, function()
+				pcall(game_.mobileAutoShoot.SetManualFireHeld, false)
+			end)
+		end
+	end)
+	autoState.inTick = false
+	if not ok then
+		-- fallback will handle in Heartbeat
+	end
+end
+
+-- Hook peekCurrentEquippedForMovement on module table (safe replacement, same as bullet.create)
+local peekWrapped = false
+do
+	if loaded and game_.inventory and type(game_.inventory.peekCurrentEquippedForMovement) == "function" then
+		local originalPeek = game_.inventory.peekCurrentEquippedForMovement
+		local function wrappedPeek(self, ...)
+			local weapon = originalPeek(self, ...)
+			autoState.lastPeekAt = os.clock()
+			if (STATE.autoShoot or STATE.autoReload) and weapon then
+				task.spawn(function()
+					pcall(autoShootGameThread, weapon)
+				end)
+			end
+			return weapon
+		end
+		if not table.isfrozen(game_.inventory) then
+			game_.inventory.peekCurrentEquippedForMovement = wrappedPeek
+			peekWrapped = true
+		elseif type(hookfunction) == "function" then
+			local old
+			old = hookfunction(game_.inventory.peekCurrentEquippedForMovement, function(self, ...)
+				local weapon = old(self, ...)
+				autoState.lastPeekAt = os.clock()
+				if (STATE.autoShoot or STATE.autoReload) and weapon then
+					task.spawn(function()
+						pcall(autoShootGameThread, weapon)
+					end)
+				end
+				return weapon
+			end)
+			peekWrapped = true
+		end
+	end
+end
+
+-- Fallback for executors where InventoryController.peekCurrentEquippedForMovement is frozen/not called
+local VIM = game:GetService("VirtualInputManager")
+local function fallbackFirePulse()
+	local now = os.clock()
+	if now - autoState.lastFallbackAt < 0.12 then return end
+	autoState.lastFallbackAt = now
+	if game_.mobileAutoShoot and type(game_.mobileAutoShoot.SetManualFireHeld) == "function" then
+		pcall(game_.mobileAutoShoot.SetManualFireHeld, true)
+		task.delay(0.05, function()
+			pcall(game_.mobileAutoShoot.SetManualFireHeld, false)
+		end)
+		return
+	end
+	if VIM then
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
+		local ok = pcall(function()
+			if type(mouse1click) == "function" then
+				mouse1click()
+			elseif type(VIM.SendMouseButtonEvent) == "function" then
+				VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 1)
+				task.delay(0.05, function()
+					pcall(VIM.SendMouseButtonEvent, VIM, vp.X / 2, vp.Y / 2, 0, false, game, 1)
+				end)
+			end
+		end)
+		if ok then return end
+	end
+end
+
+RunService.Heartbeat:Connect(function()
+	if not STATE.autoShoot then
+		if autoState.holdingFire then
+			autoState.holdingFire = false
+			if game_.mobileAutoShoot and type(game_.mobileAutoShoot.SetManualFireHeld) == "function" then
+				pcall(game_.mobileAutoShoot.SetManualFireHeld, false)
+			end
+		end
+		return
+	end
+	if localPlayer:GetAttribute("Dead") == true then return end
+
+	-- If game thread peek hook isn't firing (e.g., module frozen), use heartbeat fallback
+	local now = os.clock()
+	if now - autoState.lastPeekAt > 0.4 then
+		local weapon = getWeaponSafe()
+		if weapon and not weapon.IsReloading and not weapon.IsShooting and (tonumber(weapon.Rounds) or 0) > 0 then
+			local camera = workspace.CurrentCamera
+			if camera then
+				local origin = camera.CFrame.Position
+				local look = camera.CFrame.LookVector
+				local range = (type(weapon.Properties) == "table" and tonumber(weapon.Properties.Range)) or 500
+				if directionToEnemy(origin, look, range) then
+					fallbackFirePulse()
+				end
+			end
 		end
 	end
 end)
@@ -535,7 +625,6 @@ uiGui.IgnoreGuiInset = true
 uiGui.DisplayOrder = 1000
 uiGui.Parent = hiddenParent
 
--- Маленькая плавающая кнопка сворачивания
 local toggleBtn = Instance.new("TextButton")
 toggleBtn.Name = "YS_Toggle"
 toggleBtn.Size = UDim2.fromOffset(58, 34)
@@ -554,15 +643,14 @@ local tStroke = Instance.new("UIStroke", toggleBtn)
 tStroke.Color = Color3.fromRGB(105, 220, 140)
 tStroke.Thickness = 1.5
 
--- Основная панель
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.Size = UDim2.fromOffset(210, 292)
+panel.Size = UDim2.fromOffset(214, 338)
 panel.Position = UDim2.fromOffset(14, 162)
 panel.BackgroundColor3 = Color3.fromRGB(12, 17, 14)
 panel.BorderSizePixel = 0
 panel.Active = true
-panel.Visible = false -- по умолчанию скрыта, открывается кнопкой YS
+panel.Visible = false
 panel.Parent = uiGui
 Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 10)
 local pStroke = Instance.new("UIStroke", panel)
@@ -581,7 +669,6 @@ header.TextXAlignment = Enum.TextXAlignment.Left
 header.Active = true
 header.Parent = panel
 
--- кнопка свернуть прямо в заголовке
 local minBtn = Instance.new("TextButton", panel)
 minBtn.Size = UDim2.fromOffset(24, 22)
 minBtn.Position = UDim2.new(1, -30, 0, 6)
@@ -625,12 +712,15 @@ local function refreshUI()
 	uiButtons.silent.Text = "Silent Aim: " .. (STATE.silentEnabled and "ON" or "OFF")
 
 	setButtonColor(uiButtons.auto, STATE.autoShoot)
-	uiButtons.auto.Text = "Auto Shoot: " .. (STATE.autoShoot and "ON" or "OFF")
+	uiButtons.auto.Text = "Auto Shoot (Wide): " .. (STATE.autoShoot and "ON" or "OFF")
+
+	setButtonColor(uiButtons.reload, STATE.autoReload)
+	uiButtons.reload.Text = "Auto Reload: " .. (STATE.autoReload and "ON" or "OFF")
 
 	uiButtons.part.Text = "Aim Part: " .. STATE.aimPart
 	setButtonColor(uiButtons.part, true)
 
-	uiButtons.angle.Text = "Angle: " .. tostring(STATE.maxAngle) .. "°"
+	uiButtons.angle.Text = "Max Angle: " .. tostring(STATE.maxAngle) .. "°"
 	setButtonColor(uiButtons.angle, true)
 
 	setButtonColor(uiButtons.visible, STATE.visibleOnly)
@@ -641,6 +731,14 @@ local function refreshUI()
 
 	setButtonColor(uiButtons.bhop, STATE.bhopEnabled)
 	uiButtons.bhop.Text = "Bhop: " .. (STATE.bhopEnabled and "ON" or "OFF")
+
+	if STATE.autoShoot then
+		toggleBtn.Text = "YS ●"
+		tStroke.Color = Color3.fromRGB(120, 255, 160)
+	else
+		toggleBtn.Text = "YS"
+		tStroke.Color = Color3.fromRGB(105, 220, 140)
+	end
 end
 
 addButton("silent", 32, "", function()
@@ -649,26 +747,29 @@ end)
 addButton("auto", 63, "", function()
 	STATE.autoShoot = not STATE.autoShoot; refreshUI()
 end)
-addButton("part", 94, "", function()
+addButton("reload", 94, "", function()
+	STATE.autoReload = not STATE.autoReload; refreshUI()
+end)
+addButton("part", 125, "", function()
 	STATE.aimPart = STATE.aimPart == "Head" and "UpperTorso" or "Head"; refreshUI()
 end)
-addButton("angle", 125, "", function()
+addButton("angle", 156, "", function()
 	local angles = { 30, 60, 90, 180 }
 	local idx = 1
 	for i, v in ipairs(angles) do if v == STATE.maxAngle then idx = i break end end
 	STATE.maxAngle = angles[(idx % #angles) + 1]; refreshUI()
 end)
-addButton("visible", 156, "", function()
+addButton("visible", 187, "", function()
 	STATE.visibleOnly = not STATE.visibleOnly; refreshUI()
 end)
-addButton("esp", 187, "", function()
+addButton("esp", 218, "", function()
 	STATE.espEnabled = not STATE.espEnabled
 	if not STATE.espEnabled then
 		for _, e in ESP.cache do e.box.Visible = false; e.arrow.Visible = false end
 	end
 	refreshUI()
 end)
-addButton("bhop", 218, "", function()
+addButton("bhop", 249, "", function()
 	STATE.bhopEnabled = not STATE.bhopEnabled
 	if not STATE.bhopEnabled then BHOP.holding = false end
 	refreshUI()
@@ -676,7 +777,7 @@ end)
 
 local footer = Instance.new("TextLabel", panel)
 footer.Size = UDim2.new(1, -16, 0, 16)
-footer.Position = UDim2.fromOffset(8, 252)
+footer.Position = UDim2.fromOffset(8, 284)
 footer.BackgroundTransparency = 1
 footer.Text = "Tap YS to hide · Drag header"
 footer.TextColor3 = Color3.fromRGB(130, 155, 138)
@@ -685,73 +786,70 @@ footer.TextSize = 9
 footer.TextXAlignment = Enum.TextXAlignment.Left
 footer.Parent = panel
 
--- Перетаскивание кнопки YS
+-- Toggle button drag/tap
 do
-	local dragging, dragInput, dragStart, startPos
+	local activeInput = nil
+	local startPos = nil
+	local origPos = nil
+	local moved = false
+
 	toggleBtn.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			local moved = false
-			local start = input.Position
-			local origPos = toggleBtn.Position
-			local conn
-			conn = input.Changed:Connect(function()
-				if input.UserInputState == Enum.UserInputState.End then
-					conn:Disconnect()
-					if not moved then
-						-- короткий тап = переключить панель
-						panel.Visible = not panel.Visible
-						if panel.Visible then
-							-- ставим панель рядом с кнопкой
-							panel.Position = UDim2.new(
-								toggleBtn.Position.X.Scale, toggleBtn.Position.X.Offset,
-								toggleBtn.Position.Y.Scale, toggleBtn.Position.Y.Offset + 40
-							)
-						end
-					end
+			activeInput = input
+			startPos = input.Position
+			origPos = toggleBtn.Position
+			moved = false
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if not activeInput then return end
+		if input == activeInput or (activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement) or input.UserInputType == Enum.UserInputType.Touch then
+			local delta = input.Position - startPos
+			if delta.Magnitude > 6 then moved = true end
+			if moved then
+				toggleBtn.Position = UDim2.new(origPos.X.Scale, origPos.X.Offset + delta.X, origPos.Y.Scale, origPos.Y.Offset + delta.Y)
+			end
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if activeInput and (input == activeInput or (activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1) or input.UserInputType == Enum.UserInputType.Touch) then
+			if not moved then
+				panel.Visible = not panel.Visible
+				if panel.Visible then
+					panel.Position = UDim2.new(
+						toggleBtn.Position.X.Scale, toggleBtn.Position.X.Offset,
+						toggleBtn.Position.Y.Scale, toggleBtn.Position.Y.Offset + 42
+					)
 				end
-			end)
-			local moveConn
-			moveConn = UserInputService.InputChanged:Connect(function(inp)
-				if inp == input or inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then
-					local delta = inp.Position - start
-					if delta.Magnitude > 4 then moved = true end
-					if moved then
-						toggleBtn.Position = UDim2.new(origPos.X.Scale, origPos.X.Offset + delta.X, origPos.Y.Scale, origPos.Y.Offset + delta.Y)
-					end
-				end
-			end)
-			input.Changed:Connect(function()
-				if input.UserInputState == Enum.UserInputState.End then
-					moveConn:Disconnect()
-				end
-			end)
+			end
+			activeInput = nil
 		end
 	end)
 end
 
--- Перетаскивание панели за заголовок
+-- Panel header drag
 do
-	local drag, dragInput, dragStart, startPos
+	local drag, dragStart, startPos
 	header.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			drag = true; dragStart = input.Position; startPos = panel.Position
-			input.Changed:Connect(function()
-				if input.UserInputState == Enum.UserInputState.End then drag = false end
-			end)
-		end
-	end)
-	header.InputChanged:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-			dragInput = input
+			drag = input; dragStart = input.Position; startPos = panel.Position
 		end
 	end)
 	UserInputService.InputChanged:Connect(function(input)
-		if drag and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		if not drag then return end
+		if input == drag or (drag.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement) or input.UserInputType == Enum.UserInputType.Touch then
 			local delta = input.Position - dragStart
 			panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if drag and (input == drag or (drag.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1) or input.UserInputType == Enum.UserInputType.Touch) then
+			drag = nil
 		end
 	end)
 end
 
 refreshUI()
-notify("YS HUB", "Loaded. Tap 'YS' to open menu.")
+notify("YS HUB", "Loaded. Tap 'YS' to open menu. Auto Shoot uses wide Silent Aim cone.")
