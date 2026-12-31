@@ -1,6 +1,6 @@
--- YS HUB - BLOXSTRIKE [FULL SAFE EDITION]
--- Silent Aim + Wide Auto Shoot + Auto Reload + ESP + Bhop + Compact UI
--- No __namecall / setthreadidentity / getgc hooks.
+-- YS HUB - BLOXSTRIKE [SAFE INPUT EMULATION EDITION]
+-- Silent Aim + Wide Auto Shoot (Input Emulation) + ESP + Bhop + Compact UI
+-- No __namecall / setthreadidentity / getgc / weapon.shoot hooks.
 
 local BLOXSTRIKE_PLACES = {
 	[114234929420007] = true, [75364289796924] = true, [86299871106535] = true,
@@ -16,6 +16,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
+local VIM = game:GetService("VirtualInputManager")
 local localPlayer = Players.LocalPlayer
 
 local function notify(title, text)
@@ -47,7 +48,6 @@ end
 local STATE = {
 	silentEnabled = true,
 	autoShoot = true,
-	autoReload = true,
 	espEnabled = true,
 	bhopEnabled = true,
 	aimPart = "Head",
@@ -65,11 +65,6 @@ local loaded, game_ = pcall(function()
 		horde = require(controllers.HordeController),
 		character = require(controllers.CharacterController),
 		inventory = require(controllers.InventoryController),
-		mobileAutoShoot = (function()
-			local ok, mod = pcall(require, controllers.MobileAutoShootController)
-			if ok and type(mod) == "table" then return mod end
-			return nil
-		end)(),
 	}
 end)
 
@@ -218,16 +213,8 @@ game_.bullet.create = createBullet
 shootPacket.Send = sendShot
 
 -- =========================================================
--- AUTO SHOOT & AUTO RELOAD (GAME THREAD IDENTITY)
+-- AUTO SHOOT (INPUT EMULATION - SAFE)
 -- =========================================================
-local autoState = {
-	inTick = false,
-	nextShotAt = 0,
-	lastPeekAt = 0,
-	lastFallbackAt = 0,
-	holdingFire = false,
-}
-
 local function getWeaponSafe()
 	if not game_.inventory or type(game_.inventory.peekCurrentEquippedForMovement) ~= "function" then
 		return nil
@@ -239,165 +226,74 @@ local function getWeaponSafe()
 	return nil
 end
 
-local function autoShootGameThread(weapon)
-	if autoState.inTick then return end
-	if not STATE.autoShoot and not STATE.autoReload then return end
-	if type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed then return end
-	if localPlayer:GetAttribute("Dead") == true then return end
+local function hasValidTarget(weapon)
+	local camera = workspace.CurrentCamera
+	if not camera then return false end
+	local origin = camera.CFrame.Position
+	local look = camera.CFrame.LookVector
+	local range = (type(weapon.Properties) == "table" and tonumber(weapon.Properties.Range)) or 500
+	-- Использует ту же широкую зону, что и Silent Aim (STATE.maxAngle / STATE.visibleOnly)
+	return directionToEnemy(origin, look, range) ~= nil
+end
 
+local function emulateFire(held)
+	if type(mouse1press) == "function" and type(mouse1release) == "function" then
+		if held then pcall(mouse1press) else pcall(mouse1release) end
+		return true
+	end
+	if type(VIM) == "table" and type(VIM.SendMouseButtonEvent) == "function" then
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
+		local ok = pcall(VIM.SendMouseButtonEvent, VIM, vp.X / 2, vp.Y / 2, 0, held, game, 0)
+		if ok then return true end
+	end
+	return false
+end
+
+local autoState = {
+	nextShotAt = 0,
+	holding = false,
+	releaseAt = 0,
+	lastWarn = 0,
+}
+
+RunService.Heartbeat:Connect(function()
 	local now = os.clock()
 
-	-- AUTO RELOAD
-	if STATE.autoReload and weapon.IsReloading ~= true and type(weapon.reload) == "function" then
-		local rounds = tonumber(weapon.Rounds) or 1
-		local capacity = tonumber(weapon.Capacity) or 1
-		if rounds <= 0 and capacity > 0 and weapon.IsEquipped ~= false then
-			autoState.inTick = true
-			pcall(weapon.reload, weapon)
-			autoState.inTick = false
-			return
-		end
+	if autoState.holding and now >= autoState.releaseAt then
+		emulateFire(false)
+		autoState.holding = false
 	end
 
 	if not STATE.autoShoot then return end
-	if weapon.IsReloading or weapon.IsShooting then return end
-	if weapon.IsEquipped == false then return end
-	if (tonumber(weapon.Rounds) or 1) <= 0 then return end
+	if localPlayer:GetAttribute("Dead") == true then return end
 	if now < autoState.nextShotAt then return end
 
-	local camera = workspace.CurrentCamera
-	if not camera then return end
+	local weapon = getWeaponSafe()
+	if not weapon or weapon.IsReloading or weapon.IsShooting or weapon.IsEquipped == false then return end
+	if (tonumber(weapon.Rounds) or 1) <= 0 then return end
 
-	local origin = camera.CFrame.Position
-	local look = camera.CFrame.LookVector
-	local range = 500
-	if type(weapon.Properties) == "table" and tonumber(weapon.Properties.Range) then
-		range = weapon.Properties.Range
-	end
-
-	-- WIDE CONE: uses exact same STATE.maxAngle and STATE.visibleOnly as Silent Aim
-	local target = directionToEnemy(origin, look, range)
-	if not target then return end
+	if not hasValidTarget(weapon) then return end
 
 	local props = weapon.Properties
 	local primary = type(props) == "table" and props.FireModes and props.FireModes.Primary
 	local fireRate = tonumber(type(primary) == "table" and primary.FireRate)
 		or tonumber(type(props) == "table" and props.FireRate)
 		or 0.12
-	local delay = math.max(fireRate, 0.09)
+	local jitter = (math.random() * 0.06) - 0.03
+	local delay = math.max(fireRate + jitter, 0.11)
 
 	autoState.nextShotAt = now + delay
+
+	-- Сбрасываем silent aim, чтобы следующий выстрел перенаправился
 	shot.weapon, shot.sequence, shot.aim = nil, nil, nil
 
-	autoState.inTick = true
-	local ok = pcall(function()
-		if type(weapon.shoot) == "function" then
-			weapon.shoot(weapon, "Primary")
-		elseif game_.mobileAutoShoot and type(game_.mobileAutoShoot.SetManualFireHeld) == "function" then
-			game_.mobileAutoShoot.SetManualFireHeld(true)
-			task.delay(0.05, function()
-				pcall(game_.mobileAutoShoot.SetManualFireHeld, false)
-			end)
-		end
-	end)
-	autoState.inTick = false
-	if not ok then
-		-- fallback will handle in Heartbeat
-	end
-end
-
--- Hook peekCurrentEquippedForMovement on module table (safe replacement, same as bullet.create)
-local peekWrapped = false
-do
-	if loaded and game_.inventory and type(game_.inventory.peekCurrentEquippedForMovement) == "function" then
-		local originalPeek = game_.inventory.peekCurrentEquippedForMovement
-		local function wrappedPeek(self, ...)
-			local weapon = originalPeek(self, ...)
-			autoState.lastPeekAt = os.clock()
-			if (STATE.autoShoot or STATE.autoReload) and weapon then
-				task.spawn(function()
-					pcall(autoShootGameThread, weapon)
-				end)
-			end
-			return weapon
-		end
-		if not table.isfrozen(game_.inventory) then
-			game_.inventory.peekCurrentEquippedForMovement = wrappedPeek
-			peekWrapped = true
-		elseif type(hookfunction) == "function" then
-			local old
-			old = hookfunction(game_.inventory.peekCurrentEquippedForMovement, function(self, ...)
-				local weapon = old(self, ...)
-				autoState.lastPeekAt = os.clock()
-				if (STATE.autoShoot or STATE.autoReload) and weapon then
-					task.spawn(function()
-						pcall(autoShootGameThread, weapon)
-					end)
-				end
-				return weapon
-			end)
-			peekWrapped = true
-		end
-	end
-end
-
--- Fallback for executors where InventoryController.peekCurrentEquippedForMovement is frozen/not called
-local VIM = game:GetService("VirtualInputManager")
-local function fallbackFirePulse()
-	local now = os.clock()
-	if now - autoState.lastFallbackAt < 0.12 then return end
-	autoState.lastFallbackAt = now
-	if game_.mobileAutoShoot and type(game_.mobileAutoShoot.SetManualFireHeld) == "function" then
-		pcall(game_.mobileAutoShoot.SetManualFireHeld, true)
-		task.delay(0.05, function()
-			pcall(game_.mobileAutoShoot.SetManualFireHeld, false)
-		end)
-		return
-	end
-	if VIM then
-		local cam = workspace.CurrentCamera
-		local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
-		local ok = pcall(function()
-			if type(mouse1click) == "function" then
-				mouse1click()
-			elseif type(VIM.SendMouseButtonEvent) == "function" then
-				VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 1)
-				task.delay(0.05, function()
-					pcall(VIM.SendMouseButtonEvent, VIM, vp.X / 2, vp.Y / 2, 0, false, game, 1)
-				end)
-			end
-		end)
-		if ok then return end
-	end
-end
-
-RunService.Heartbeat:Connect(function()
-	if not STATE.autoShoot then
-		if autoState.holdingFire then
-			autoState.holdingFire = false
-			if game_.mobileAutoShoot and type(game_.mobileAutoShoot.SetManualFireHeld) == "function" then
-				pcall(game_.mobileAutoShoot.SetManualFireHeld, false)
-			end
-		end
-		return
-	end
-	if localPlayer:GetAttribute("Dead") == true then return end
-
-	-- If game thread peek hook isn't firing (e.g., module frozen), use heartbeat fallback
-	local now = os.clock()
-	if now - autoState.lastPeekAt > 0.4 then
-		local weapon = getWeaponSafe()
-		if weapon and not weapon.IsReloading and not weapon.IsShooting and (tonumber(weapon.Rounds) or 0) > 0 then
-			local camera = workspace.CurrentCamera
-			if camera then
-				local origin = camera.CFrame.Position
-				local look = camera.CFrame.LookVector
-				local range = (type(weapon.Properties) == "table" and tonumber(weapon.Properties.Range)) or 500
-				if directionToEnemy(origin, look, range) then
-					fallbackFirePulse()
-				end
-			end
-		end
+	if emulateFire(true) then
+		autoState.holding = true
+		autoState.releaseAt = now + 0.04
+	elseif now - autoState.lastWarn > 5 then
+		autoState.lastWarn = now
+		warn("[AutoShoot] input emulation unavailable")
 	end
 end)
 
@@ -645,7 +541,7 @@ tStroke.Thickness = 1.5
 
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.Size = UDim2.fromOffset(214, 338)
+panel.Size = UDim2.fromOffset(214, 310)
 panel.Position = UDim2.fromOffset(14, 162)
 panel.BackgroundColor3 = Color3.fromRGB(12, 17, 14)
 panel.BorderSizePixel = 0
@@ -714,9 +610,6 @@ local function refreshUI()
 	setButtonColor(uiButtons.auto, STATE.autoShoot)
 	uiButtons.auto.Text = "Auto Shoot (Wide): " .. (STATE.autoShoot and "ON" or "OFF")
 
-	setButtonColor(uiButtons.reload, STATE.autoReload)
-	uiButtons.reload.Text = "Auto Reload: " .. (STATE.autoReload and "ON" or "OFF")
-
 	uiButtons.part.Text = "Aim Part: " .. STATE.aimPart
 	setButtonColor(uiButtons.part, true)
 
@@ -747,29 +640,26 @@ end)
 addButton("auto", 63, "", function()
 	STATE.autoShoot = not STATE.autoShoot; refreshUI()
 end)
-addButton("reload", 94, "", function()
-	STATE.autoReload = not STATE.autoReload; refreshUI()
-end)
-addButton("part", 125, "", function()
+addButton("part", 94, "", function()
 	STATE.aimPart = STATE.aimPart == "Head" and "UpperTorso" or "Head"; refreshUI()
 end)
-addButton("angle", 156, "", function()
+addButton("angle", 125, "", function()
 	local angles = { 30, 60, 90, 180 }
 	local idx = 1
 	for i, v in ipairs(angles) do if v == STATE.maxAngle then idx = i break end end
 	STATE.maxAngle = angles[(idx % #angles) + 1]; refreshUI()
 end)
-addButton("visible", 187, "", function()
+addButton("visible", 156, "", function()
 	STATE.visibleOnly = not STATE.visibleOnly; refreshUI()
 end)
-addButton("esp", 218, "", function()
+addButton("esp", 187, "", function()
 	STATE.espEnabled = not STATE.espEnabled
 	if not STATE.espEnabled then
 		for _, e in ESP.cache do e.box.Visible = false; e.arrow.Visible = false end
 	end
 	refreshUI()
 end)
-addButton("bhop", 249, "", function()
+addButton("bhop", 218, "", function()
 	STATE.bhopEnabled = not STATE.bhopEnabled
 	if not STATE.bhopEnabled then BHOP.holding = false end
 	refreshUI()
@@ -777,7 +667,7 @@ end)
 
 local footer = Instance.new("TextLabel", panel)
 footer.Size = UDim2.new(1, -16, 0, 16)
-footer.Position = UDim2.fromOffset(8, 284)
+footer.Position = UDim2.fromOffset(8, 256)
 footer.BackgroundTransparency = 1
 footer.Text = "Tap YS to hide · Drag header"
 footer.TextColor3 = Color3.fromRGB(130, 155, 138)
@@ -852,4 +742,4 @@ do
 end
 
 refreshUI()
-notify("YS HUB", "Loaded. Tap 'YS' to open menu. Auto Shoot uses wide Silent Aim cone.")
+notify("YS HUB", "Loaded. Tap 'YS' to open menu. Auto Shoot uses safe input emulation.")
