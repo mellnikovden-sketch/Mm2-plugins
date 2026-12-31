@@ -1839,65 +1839,88 @@ state.autoCfg = {
 }
 local nextAutoAttempt = 0
 local lastAutoWarning = 0
-RunService.Heartbeat:Connect(function()
-    if not extras.autoShoot or not config.enabled or not state.ready or not state.target or not state.target.Parent then
-        state.autoLockTarget = nil
-        clearScopeWait();scopeGuard.Status=scopeGuard.RequireAim and "waiting for Auto Shoot and target" or "off";return
-    end
-    local controller = state.rapid and state.rapid.controller
-    if not controller then clearScopeWait();scopeGuard.Status=scopeGuard.RequireAim and "waiting for weapon" or "off";return end
-    local now = os.clock()
-    local autoCfg = state.autoCfg
-    if state.autoLockTarget ~= state.target then state.autoLockTarget, state.autoLockAt = state.target, now end
-    if now - state.autoLockAt < autoCfg.acquireDelay then return end
-    if autoCfg.maxOwnSpeed > 0 then
-        local char = localPlayer.Character
-        local root = char and char:FindFirstChild("HumanoidRootPart")
-        if root then
-            local v = root.AssemblyLinearVelocity
-            if Vector3.new(v.X, 0, v.Z).Magnitude > autoCfg.maxOwnSpeed then return end
+local nextAutoAttempt = 0
+local autoShooting = false
+
+local function triggerAutoShoot()
+    if autoShooting then return end
+    autoShooting = true
+    task.spawn(function()
+        local fired = false
+        if type(mouse1click) == "function" then
+            pcall(mouse1click)
+            fired = true
+        elseif type(mouse1press) == "function" and type(mouse1release) == "function" then
+            pcall(mouse1press)
+            task.wait(0.04)
+            pcall(mouse1release)
+            fired = true
         end
+        if not fired and VirtualInputManager then
+            pcall(function()
+                VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+                task.wait(0.04)
+                VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+            end)
+            fired = true
+        end
+        local controllers = ReplicatedStorage:FindFirstChild("Controllers")
+        local mobileController = controllers and controllers:FindFirstChild("MobileAutoShootController")
+        if not fired and mobileController then
+            local okM, mVal = pcall(require, mobileController)
+            if okM and type(mVal) == "table" and type(mVal.SetManualFireHeld) == "function" then
+                pcall(function()
+                    mVal.SetManualFireHeld(true)
+                    task.wait(0.04)
+                    mVal.SetManualFireHeld(false)
+                end)
+            end
+        end
+        task.wait(0.05)
+        autoShooting = false
+    end)
+end
+
+RunService.Heartbeat:Connect(function()
+    if not extras.autoShoot or not config.enabled or not state.ready or isPlayerFlashed() then
+        state.autoLockTarget = nil
+        clearScopeWait()
+        scopeGuard.Status = "off"
+        return
     end
-    if now < nextAutoAttempt then return end
+
+    local controller = state.rapid and state.rapid.controller
+    if not controller or type(controller.peekCurrentEquippedForMovement) ~= "function" then return end
+
     local ok, weapon = pcall(controller.peekCurrentEquippedForMovement)
     if not ok or type(weapon) ~= "table" or weapon.Player ~= localPlayer or weapon.IsDestroyed
-        or weapon.IsReloading or (weapon.IsShooting and not state.rapid.enabled) or type(weapon.shoot) ~= "function"
-        or (tonumber(weapon.Rounds) or 1) <= 0 then
-        clearScopeWait();scopeGuard.Status=scopeGuard.RequireAim and "weapon not ready" or "off";return
+        or weapon.IsEquipped == false or weapon.IsReloading == true or (tonumber(weapon.Rounds) or 1) <= 0 then
+        return
     end
-    local properties = weapon.Properties
-    local hasScope=type(properties)=="table" and (properties.HasScope or properties.AimingOptions=="SniperScope")
-    if extras.autoScope and hasScope and ((scopeGuard.RequireAim and weapon.IsAiming~=true) or (not scopeGuard.RequireAim and not weapon.IsAiming)) then
-        if type(weapon.scope)=="function" then
-            if state.scopeWeapon~=weapon then state.scopeWeapon=weapon;state.scopeWaitAt=now end
-            if scopeGuard.RequireAim then
-                local scoped=requestScope(weapon,now)
-                scopeGuard.Status=scoped==false and "scope call failed; fire blocked" or "waiting for weapon aiming flag"
-                nextAutoAttempt=now+0.15;return
-            elseif now-(state.scopeWaitAt or now)<1.2 then
-                local scoped=requestScope(weapon,now)
-                if scoped~=false then nextAutoAttempt=now+0.15;return end
-            end
-        elseif scopeGuard.RequireAim then
-            clearScopeWait();scopeGuard.Status="scope method unavailable; fire blocked";return
-        end
-    else
-        clearScopeWait()
+
+    local props = weapon.Properties
+    if type(props) ~= "table" or props.Class ~= "Weapon" then return end
+
+    local isSniper = props.HasScope == true or props.AimingOptions == "SniperScope"
+    if isSniper and weapon.IsAiming ~= true then
+        return
     end
-    if not scopeGuard.RequireAim then scopeGuard.Status="off"
-    elseif not extras.autoScope then scopeGuard.Status="enable Auto scope"
-    elseif not hasScope then scopeGuard.Status="weapon has no scope"
-    else scopeGuard.Status="weapon aiming flag true" end
-    local modes = type(properties) == "table" and properties.FireModes
-    local primary = type(modes) == "table" and modes.Primary
-    local delay = tonumber(type(primary) == "table" and primary.FireRate)
-        or tonumber(type(properties) == "table" and properties.FireRate) or 0.12
-    if state.rapid.enabled then delay = 1 / state.rapid.shotsPerSecond else delay = math.max(delay, autoCfg.minInterval) end
-    nextAutoAttempt = now + math.clamp(delay, 1 / 19, 2)
-    local fired, err = state.callGame(weapon.shoot, weapon, "Primary")
-    if not fired and now - lastAutoWarning > 3 then
-        lastAutoWarning = now
-        warn("[Auto Shoot] Ошибка выстрела: " .. tostring(err))
+
+    local now = os.clock()
+    local fireRate = tonumber(props.FireRate) or 8
+    local minDelay = math.max(1 / fireRate, 0.15)
+    if now < nextAutoAttempt then return end
+
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
+    local origin = camera.CFrame.Position
+    local look = camera.CFrame.LookVector
+    local range = tonumber(props.Range) or 500
+
+    local dir, target = getBestTarget(origin, look, range)
+    if dir and target then
+        nextAutoAttempt = now + minDelay
+        triggerAutoShoot()
     end
 end)
 
@@ -3622,6 +3645,36 @@ local sightParams = RaycastParams.new()
 sightParams.FilterType = Enum.RaycastFilterType.Exclude
 sightParams.CollisionGroup = "Bullet"
 
+local function isPlayerFlashed()
+    if localPlayer:GetAttribute("Flashed") == true or localPlayer:GetAttribute("IsFlashed") == true then
+        return true
+    end
+    local alpha = tonumber(localPlayer:GetAttribute("FlashAlpha")) or tonumber(localPlayer:GetAttribute("FlashPower")) or 0
+    if alpha > 0.45 then
+        return true
+    end
+    local char = localPlayer.Character
+    if char then
+        if char:GetAttribute("Flashed") == true or (tonumber(char:GetAttribute("FlashAlpha")) or 0) > 0.45 then
+            return true
+        end
+    end
+    local pGui = localPlayer:FindFirstChild("PlayerGui")
+    local mainGui = pGui and pGui:FindFirstChild("MainGui")
+    if mainGui then
+        for _, name in ipairs({"Flashbang", "Flash", "Blind", "FlashEffect"}) do
+            local fGui = mainGui:FindFirstChild(name)
+            if fGui then
+                local frame = fGui:IsA("Frame") and fGui or fGui:FindFirstChildWhichIsA("Frame")
+                if frame and frame.Visible and frame.BackgroundTransparency < 0.45 then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 local function isEnemyTeam(team)
     local myTeam = localPlayer:GetAttribute("Team")
     if not PLAYING_TEAMS[myTeam] or not PLAYING_TEAMS[team] then
@@ -3666,96 +3719,97 @@ local function listEnemies()
     return enemies
 end
 
-local function lookFrame(direction)
-    local up = math.abs(direction.Y) > 0.9999 and Vector3.new(1, 0, 0) or Vector3.new(0, 1, 0)
-    return CFrame.lookAlong(Vector3.new(0, 0, 0), direction, up)
-end
-
-local function aimThroughSpread(spread, wanted)
-    local aim = wanted
-    for _ = 1, 16 do
-        local bulletDirection = lookFrame(aim):VectorToWorldSpace(spread)
-        local axis = bulletDirection:Cross(wanted)
-        if axis.Magnitude < 1e-6 then
-            break
-        end
-        local correction = CFrame.fromAxisAngle(axis.Unit, bulletDirection:Angle(wanted))
-        aim = correction:VectorToWorldSpace(aim).Unit
+local function getBestTarget(origin, look, range)
+    if isPlayerFlashed() then
+        state.target = nil
+        return nil, nil
     end
-    return aim
-end
 
-local function directionToEnemy(origin, look, range)
     if state.rayIgnore then
         pcall(function()
             sightParams.FilterDescendantsInstances = state.rayIgnore()
         end)
     end
-    local bestDirection = nil
-    local maxAngle = (config.silentFovLimit and config.silentFovAngle) or (config.fullCircle and 90 or 45)
-    local bestAngle = math.rad(maxAngle)
-    local aimPart = config.silentPreferred or "Head"
+
+    local camera = Workspace.CurrentCamera
+    local screenCenter = camera and (camera.ViewportSize / 2) or Vector2.new(960, 540)
+    local bestPart = nil
+    local maxAngleDeg = (config.silentFovLimit and config.silentFovAngle) or (config.fullCircle and 90 or 40)
+    local bestAngle = math.rad(maxAngleDeg)
+    local bestDist = 200
+    local aimPartName = config.silentPreferred or "Head"
 
     for _, enemy in ipairs(listEnemies()) do
-        local part = enemy:FindFirstChild(aimPart) or enemy:FindFirstChild("Head") or enemy:FindFirstChild("UpperTorso") or enemy.PrimaryPart
+        local part = enemy:FindFirstChild(aimPartName) or enemy:FindFirstChild("Head") or enemy:FindFirstChild("UpperTorso") or enemy.PrimaryPart
         if part and part:IsA("BasePart") then
             local offset = part.Position - origin
             local angle = look:Angle(offset)
-            if offset.Magnitude > 0.1 and offset.Magnitude <= range and angle < bestAngle then
-                local hit = if config.visibilityCheck then Workspace:Raycast(origin, offset, sightParams) else nil
-                if not hit or hit.Instance:IsDescendantOf(enemy) then
-                    bestDirection, bestAngle = offset.Unit, angle
-                    state.target = part
+
+            if offset.Magnitude > 0.1 and offset.Magnitude <= range and angle <= bestAngle then
+                local screenPos, onScreen = camera:WorldToViewportPoint(part.Position)
+                if onScreen and screenPos.Z > 0 then
+                    local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - screenCenter).Magnitude
+                    if screenDist <= bestDist then
+                        local hit = if config.visibilityCheck then Workspace:Raycast(origin, offset, sightParams) else nil
+                        if not hit or hit.Instance:IsDescendantOf(enemy) then
+                            bestDist = screenDist
+                            bestPart = part
+                        end
+                    end
                 end
             end
         end
     end
-    return bestDirection
+
+    if bestPart then
+        state.target = bestPart
+        local dir = (bestPart.Position - origin).Unit
+        return dir, bestPart
+    end
+
+    state.target = nil
+    return nil, nil
 end
 
-local shot = { weapon = nil, sequence = nil, aim = nil }
 local originalCreate = nil
 local originalSend = nil
 
-local function redirectBullet(bullet, predicted)
-    local camera = Workspace.CurrentCamera
-    local weapon = bullet and bullet.Weapon
-    if not (camera and weapon) then return predicted end
-
-    local look = camera.CFrame.LookVector
-    local origin = (predicted and predicted.Origin) or camera.CFrame.Position
-    local spread = (predicted and lookFrame(look):VectorToObjectSpace(predicted.Direction)) or nil
-
-    if shot.weapon ~= weapon or shot.sequence ~= weapon.ShotSeq then
-        shot.weapon, shot.sequence = weapon, weapon.ShotSeq
-        local range = (bullet.Properties and tonumber(bullet.Properties.Range)) or 500
-        local wanted = directionToEnemy(origin, look, range)
-        if wanted and spread and bullet.Properties and bullet.Properties.BulletsPerShot == 1 then
-            wanted = aimThroughSpread(spread, wanted)
-        end
-        shot.aim = wanted
-    end
-
-    if not shot.aim then
-        return predicted
-    end
-
-    local direction = (spread and lookFrame(shot.aim):VectorToWorldSpace(spread)) or shot.aim
-    return { Origin = origin, Direction = direction }
-end
-
 local function createBullet(bullet, aimingOptions, isAiming, predicted)
-    if not config.enabled then
+    if not config.enabled or isPlayerFlashed() then
         return originalCreate(bullet, aimingOptions, isAiming, predicted)
     end
-    local ok, redirected = pcall(redirectBullet, bullet, predicted)
-    return originalCreate(bullet, aimingOptions, isAiming, (ok and redirected) or predicted)
+
+    local camera = Workspace.CurrentCamera
+    local origin = (predicted and predicted.Origin) or camera.CFrame.Position
+    local look = camera.CFrame.LookVector
+    local range = (bullet and bullet.Properties and tonumber(bullet.Properties.Range)) or 500
+
+    local dir, target = getBestTarget(origin, look, range)
+    if dir then
+        local newPred = { Origin = origin, Direction = dir }
+        return originalCreate(bullet, aimingOptions, isAiming, newPred)
+    end
+
+    return originalCreate(bullet, aimingOptions, isAiming, predicted)
 end
 
 local function sendShot(message)
-    if config.enabled and shot.aim and shot.weapon and type(message) == "table" and message.AimDirection and message.Identifier == shot.weapon.Identifier then
-        if message.Seq == shot.sequence then
-            message.AimDirection = shot.aim
+    if config.enabled and not isPlayerFlashed() and type(message) == "table" then
+        local camera = Workspace.CurrentCamera
+        local origin = camera.CFrame.Position
+        local look = camera.CFrame.LookVector
+        local dir, target = getBestTarget(origin, look, 500)
+
+        if dir then
+            message.AimDirection = dir
+            if type(message.Bullets) == "table" then
+                for _, b in ipairs(message.Bullets) do
+                    if type(b) == "table" then
+                        b.Origin = origin
+                        b.Direction = dir
+                    end
+                end
+            end
         end
     end
     return originalSend(message)
