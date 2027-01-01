@@ -25,10 +25,12 @@ local NOIR_CFG = {
 	trigger = { delay = 0.08, interval = 0.1, maxRange = 500,
 		hitbox = { head = true, chest = true, stomach = true, arms = true, legs = false } },
 	esp = { maxDistance = 1500, dangerDistance = 60, scanInterval = 0.2, defaultMaxHealth = 100,
-		color = Color3.new(1, 1, 1) },
+		color = Color3.new(1, 1, 1), boxes = true, names = true, distance = true, health = true, arrows = true, gem = true },
 	reload = { minRounds = 1, cooldown = 0.8 }, -- minRounds 1 = reload on empty magazine
 	world = { fov = 90, hour = 12, thirdDistance = 10, crossSize = 10, crossGap = 6,
-        crossThickness = 2, crossColor = Color3.new(1, 1, 1) },
+        crossThickness = 2, crossColor = Color3.new(1, 1, 1), exposure = 0,
+        bloomIntensity = 1, bloomSize = 24, bloomThreshold = 2,
+        ccBrightness = 0, ccContrast = 0, ccSaturation = 0, ccTint = Color3.new(1, 1, 1) },
 	buy = { primary = "AK-47", secondary = "none", zeus = false, he = true, flash = true, smoke = true, molotov = true },
 }
 local SETTINGS = NOIR_CFG.aim
@@ -56,7 +58,7 @@ local NOIR_FLAGS = {
     bhop = false, strafe = false, edgejump = false, jumpbug = false,
     reload = false, autoplant = false, autodefuse = false,
     norecoil = false, nospread = false, fovcircle = false, autobuy = false,
-    fov = false, fullbright = false, nofog = false, time = false, thirdperson = false, crosshair = false,
+    fov = false, fullbright = false, nofog = false, time = false, thirdperson = false, crosshair = false, exposure = false, bloom = false, colorcorrection = false,
 }
 local NOIR_HOOKS = {} -- flag name -> function(value), runs on toggle
 
@@ -268,12 +270,14 @@ do
         local e = { title = title, ghost = 1, meters = -1, hpShown = -1 }
         e.box = make("Frame", gui, { BackgroundTransparency = 1, Visible = false })
         local stroke = make("UIStroke", e.box, { Thickness = 2, Color = Color3.new(1, 1, 1) })
+        e.stroke = stroke
         e.gradient = make("UIGradient", stroke, { Color = CALM })
 
         local back = make("Frame", e.box, {
             BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(15, 15, 20),
             Position = UDim2.new(0, -8, 0, 0), Size = UDim2.new(0, 4, 1, 0),
         })
+        e.healthBack = back
         local function fill(color)
             return make("Frame", back, {
                 BorderSizePixel = 0, BackgroundColor3 = color,
@@ -383,7 +387,7 @@ do
             e.arrow.Position = UDim2.fromOffset(point.X, point.Y)
             e.arrow.Rotation = math.deg(math.atan2(dir.Y, dir.X)) + 90 -- glyph points up at 0
             e.arrow.TextColor3 = tint
-            e.box.Visible, e.arrow.Visible = false, true
+            e.box.Visible, e.arrow.Visible = false, CONFIG.arrows
             return
         end
 
@@ -394,6 +398,11 @@ do
         e.box.Position = UDim2.fromOffset(center.X - w / 2, top.Y)
         e.box.Size = UDim2.fromOffset(w, h)
         e.box.Visible, e.arrow.Visible = true, false
+        e.stroke.Enabled = CONFIG.boxes
+        e.healthBack.Visible = CONFIG.health
+        e.hp.Visible = CONFIG.health
+        e.name.Visible = CONFIG.names or CONFIG.distance
+        e.gem.Visible = CONFIG.gem
 
         e.gradient.Color = danger and DANGER or CALM
         e.gradient.Rotation = (now * 140) % 360
@@ -411,10 +420,10 @@ do
         e.bar.Size = UDim2.fromScale(1, ratio)
 
         local meters = math.floor(distance * 0.28)
-        if meters ~= e.meters then
-            e.meters = meters
-            e.name.Text = e.title .. " · " .. meters .. "m"
-        end
+        e.meters = meters
+        local title = CONFIG.names and e.title or ""
+        local range = CONFIG.distance and (tostring(meters) .. "m") or ""
+        e.name.Text = title .. (title ~= "" and range ~= "" and " · " or "") .. range
         local hp = math.floor(health + 0.5)
         if hp ~= e.hpShown then
             e.hpShown = hp
@@ -1714,7 +1723,40 @@ do
             end
         end
     end
+    local bloomEffect, colorEffect
     local function world()
+        if NOIR_FLAGS.exposure then
+            force("exposure", Lighting, "ExposureCompensation", NOIR_CFG.world.exposure)
+        else
+            release("exposure")
+        end
+        if NOIR_FLAGS.bloom then
+            if not bloomEffect or not bloomEffect.Parent then
+                bloomEffect = Instance.new("BloomEffect")
+                bloomEffect.Name = "NoirBloom"
+                bloomEffect.Parent = Lighting
+            end
+            bloomEffect.Intensity = NOIR_CFG.world.bloomIntensity
+            bloomEffect.Size = NOIR_CFG.world.bloomSize
+            bloomEffect.Threshold = NOIR_CFG.world.bloomThreshold
+        elseif bloomEffect then
+            bloomEffect:Destroy()
+            bloomEffect = nil
+        end
+        if NOIR_FLAGS.colorcorrection then
+            if not colorEffect or not colorEffect.Parent then
+                colorEffect = Instance.new("ColorCorrectionEffect")
+                colorEffect.Name = "NoirColorCorrection"
+                colorEffect.Parent = Lighting
+            end
+            colorEffect.Brightness = NOIR_CFG.world.ccBrightness
+            colorEffect.Contrast = NOIR_CFG.world.ccContrast
+            colorEffect.Saturation = NOIR_CFG.world.ccSaturation
+            colorEffect.TintColor = NOIR_CFG.world.ccTint
+        elseif colorEffect then
+            colorEffect:Destroy()
+            colorEffect = nil
+        end
         if NOIR_FLAGS.fullbright then
             force("fullbright", Lighting, "Ambient", Color3.new(1, 1, 1))
             force("fullbright", Lighting, "OutdoorAmbient", Color3.new(1, 1, 1))
@@ -1801,35 +1843,216 @@ do
         end
     end
 
-    -- Camera offset runs after Roblox's camera update and never writes player state.
-    -- Restore only our own last frame; don't overwrite a newer camera controller update.
+    -- Third person uses BloxStrike's perspective controller and Roblox zoom, as in Shitaro.
+    -- The camera system handles collisions; never offset CFrame every frame.
+    local HttpService = game:GetService("HttpService")
+    local weaponModels = optional(function()
+        return require(ReplicatedStorage.Controllers.Observers.Players.Components.CreateWeaponModel)
+    end)
+    local characterResolver = optional(function()
+        return require(ReplicatedStorage.Components.Common.CharacterResolver)
+    end)
     local cameraBinding = "NoirThirdPerson_" .. tostring(math.random(1, 1000000000))
-    local lastCamera, lastBase, lastOutput
-    local function restoreCamera()
-        if lastCamera and lastBase and lastOutput then
-            pcall(function()
-                if lastCamera.CFrame == lastOutput then lastCamera.CFrame = lastBase end
-            end)
+    local savedCamera, modelSignature, modelCharacter, modelOwned = nil, nil, nil, false
+    local modelGeneration, modelBusy, nextModelTry = 0, false, 0
+    local modelEquipped, modelSuppressed, modelSlotsSignature = nil, nil, nil
+    local function clearWeaponModel()
+        if modelOwned and type(weaponModels) == "table" and type(weaponModels.ClearPlayerCache) == "function" then
+            pcall(weaponModels.ClearPlayerCache, localPlayer)
         end
-        lastCamera, lastBase, lastOutput = nil, nil, nil
+        modelGeneration += 1
+        modelOwned, modelSignature, modelCharacter = false, nil, nil
+        modelEquipped, modelSuppressed, modelSlotsSignature = nil, nil, nil
     end
-    RunService:BindToRenderStep(cameraBinding, Enum.RenderPriority.Camera.Value + 1, function()
+    local function restoreCamera()
+        clearWeaponModel()
+        if not savedCamera then return end
+        local previous = savedCamera
+        savedCamera = nil
+        pcall(function()
+            -- Widen first, then restore the original range and mode.
+            localPlayer.CameraMaxZoomDistance = math.max(previous.max, previous.min, localPlayer.CameraMaxZoomDistance)
+            localPlayer.CameraMinZoomDistance = previous.min
+            localPlayer.CameraMaxZoomDistance = previous.max
+            localPlayer.CameraMode = previous.mode
+        end)
+    end
+    local function liveCharacter()
+        local char
+        if type(characterResolver) == "table" and type(characterResolver.getPlayerCharacter) == "function" then
+            local ok, result = pcall(characterResolver.getPlayerCharacter, localPlayer)
+            if ok and typeof(result) == "Instance" and result:IsA("Model") then char = result end
+        end
+        char = char or localPlayer.Character
+        if not char or not char.Parent or char:GetAttribute("Dead") == true
+            or localPlayer:GetAttribute("Dead") == true or localPlayer:GetAttribute("IsSpectating") == true then
+            return nil
+        end
+        return char
+    end
+    local function syncWeaponModel(char)
+        if type(weaponModels) ~= "table" or type(weaponModels.ClearPlayerCache) ~= "function" then return end
+        local attrs = { "CurrentEquipped", "Slot1", "Slot2", "Slot3", "Slot5", "HasDefuseKit", "HasRescueKit", "Team" }
+        local values, parts = {}, {}
+        for _, key in ipairs(attrs) do
+            values[key] = localPlayer:GetAttribute(key)
+            table.insert(parts, tostring(values[key]))
+        end
+        local signature = table.concat(parts, "|")
+        if modelSignature == signature and modelCharacter == char then return end
+        if modelBusy or os.clock() < nextModelTry then return end
+        if modelOwned and modelCharacter ~= char then clearWeaponModel() end
+        local function decode(raw)
+            if type(raw) ~= "string" or raw == "" then return nil end
+            local ok, result = pcall(HttpService.JSONDecode, HttpService, raw)
+            return ok and type(result) == "table" and result or nil
+        end
+        local equipped = decode(values.CurrentEquipped)
+        local slots = {}
+        for index = 1, 3 do slots[index] = decode(values["Slot" .. index]) end
+        local slotsSignature = table.concat({ tostring(values.Slot1), tostring(values.Slot2),
+            tostring(values.Slot3), tostring(values.Slot5), tostring(values.HasDefuseKit),
+            tostring(values.HasRescueKit), tostring(values.Team) }, "|")
+        -- JSON may change for suppression without requiring a weapon rebuild.
+        local itemSignature
+        if equipped then
+            local stickers = {}
+            if type(equipped.Stickers) == "table" then
+                for key, sticker in pairs(equipped.Stickers) do
+                    if type(sticker) == "table" then
+                        local position = type(sticker.Position) == "table" and sticker.Position or {}
+                        table.insert(stickers, table.concat({tostring(key), tostring(sticker.Sticker),
+                            tostring(position.Rotation), tostring(position.X), tostring(position.Y)}, ":"))
+                    else
+                        table.insert(stickers, tostring(key) .. ":" .. tostring(sticker))
+                    end
+                end
+                table.sort(stickers)
+            end
+            itemSignature = table.concat({ tostring(equipped.Identifier), tostring(equipped.Name),
+                tostring(equipped.Skin), tostring(equipped.Float), tostring(equipped.StatTrack),
+                tostring(equipped.NameTag), table.concat(stickers, ";") }, "|")
+        end
+        local suppressed = equipped ~= nil and equipped.IsSuppressed == true
+        local canRefresh = modelOwned and modelCharacter == char and itemSignature ~= nil
+            and itemSignature == modelEquipped and slotsSignature == modelSlotsSignature
+            and suppressed ~= modelSuppressed and type(weaponModels.RefreshSuppressorState) == "function"
+        local generation = modelGeneration
+        modelBusy = true
+        task.spawn(function()
+            local ok, result
+            if canRefresh then
+                ok, result = pcall(weaponModels.RefreshSuppressorState, localPlayer, equipped)
+            end
+            if not canRefresh or not ok or not result then
+                if equipped then
+                    ok = pcall(weaponModels, localPlayer, equipped, slots)
+                else
+                    ok = pcall(weaponModels.ClearPlayerCache, localPlayer)
+                    if type(weaponModels.RefreshObjectiveKitHolster) == "function" then
+                        pcall(weaponModels.RefreshObjectiveKitHolster, localPlayer)
+                    end
+                    if type(weaponModels.RefreshBombHolster) == "function" then
+                        pcall(weaponModels.RefreshBombHolster, localPlayer)
+                    end
+                end
+            end
+            modelBusy = false
+            if generation ~= modelGeneration or not NOIR_FLAGS.thirdperson or liveCharacter() ~= char then
+                if ok then pcall(weaponModels.ClearPlayerCache, localPlayer) end
+                return
+            end
+            if ok then
+                modelSignature, modelCharacter, modelOwned = signature, char, equipped ~= nil
+                modelEquipped, modelSuppressed, modelSlotsSignature = itemSignature, suppressed, slotsSignature
+            else
+                nextModelTry = os.clock() + 2
+                warn("[NoirThirdPerson] could not build weapon model")
+            end
+        end)
+    end
+
+    -- Mirror first-person muzzle emitters onto the equipped third-person model.
+    local weapon = optional(function() return require(ReplicatedStorage.Components.Weapon) end)
+    local cameraFlash = optional(function()
+        return require(ReplicatedStorage.Components.Common.VFXLibary.CreateMuzzleFlash.Camera)
+    end)
+    local emitParticles = optional(function()
+        return require(ReplicatedStorage.Components.Common.VFXLibary.CreateMuzzleFlash.EmitParticles)
+    end)
+    local getups = getupvalues or (debug and debug.getupvalues)
+    local setup = setupvalue or (debug and debug.setupvalue)
+    local characterFlashSeen = false
+    local flashRemote = type(game_.remotes.VFX) == "table" and game_.remotes.VFX.CreateCharacterMuzzleFlash
+    if type(flashRemote) == "table" and type(flashRemote.Listen) == "function" then
+        local ok, unsubscribe = pcall(flashRemote.Listen, function(packet)
+            if type(packet) == "table" and packet.UserId == localPlayer.UserId then characterFlashSeen = true end
+        end)
+        if ok and type(unsubscribe) == "function" then table.insert(undo, unsubscribe) end
+    end
+    local shoot = type(weapon) == "table" and rawget(weapon, "shoot")
+    if type(shoot) == "function" and type(cameraFlash) == "function" and type(emitParticles) == "function"
+        and type(getups) == "function" and type(setup) == "function" then
+        local ok, upvalues = pcall(getups, shoot)
+        if ok and type(upvalues) == "table" then
+            for index, value in pairs(upvalues) do
+                if value == cameraFlash then
+                    local function mirrorMuzzle(source, effectName, ...)
+                        if not characterFlashSeen and NOIR_FLAGS.thirdperson and modelOwned
+                            and typeof(source) == "Instance" and type(effectName) == "string" then
+                            local char = liveCharacter()
+                            local models = char and char:FindFirstChild("WeaponModel")
+                            local equippedModel = models and models:FindFirstChild("Equipped")
+                            local interactables = equippedModel and equippedModel:FindFirstChild("Interactables")
+                            local muzzle = interactables and (interactables:FindFirstChild(source.Name)
+                                or interactables:FindFirstChild("MuzzlePart"))
+                            local effect = muzzle and muzzle:FindFirstChild(effectName)
+                            if effect then pcall(emitParticles, effect) end
+                        end
+                        return cameraFlash(source, effectName, ...)
+                    end
+                    if pcall(setup, shoot, index, mirrorMuzzle) then
+                        table.insert(undo, function()
+                            local good, current = pcall(getups, shoot)
+                            if good and type(current) == "table" and current[index] == mirrorMuzzle then
+                                pcall(setup, shoot, index, cameraFlash)
+                            end
+                        end)
+                    end
+                    break
+                end
+            end
+        end
+    end
+    local perspectiveUndo = noirHook(cameraController, "setPerspective", function(original, firstPerson, arg, distance, ...)
+        if NOIR_FLAGS.thirdperson and liveCharacter() then
+            return original(false, arg, NOIR_CFG.world.thirdDistance, ...)
+        end
+        return original(firstPerson, arg, distance, ...)
+    end)
+    if perspectiveUndo then table.insert(undo, perspectiveUndo) end
+    RunService:BindToRenderStep(cameraBinding, Enum.RenderPriority.Camera.Value - 1, function()
         if not NOIR_FLAGS.thirdperson then restoreCamera() return end
+        local char = liveCharacter()
         local camera = workspace.CurrentCamera
-        if not camera then restoreCamera() return end
-        if lastCamera ~= camera then restoreCamera() end
-        local base = camera.CFrame
-        if camera == lastCamera and base == lastOutput then base = lastBase end
-        local distance = NOIR_CFG.world.thirdDistance
-        local direction = -base.LookVector * distance
-        local params = RaycastParams.new()
-        params.FilterType = Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances = localPlayer.Character and { localPlayer.Character } or {}
-        local hit = workspace:Raycast(base.Position, direction, params)
-        if hit then direction = direction.Unit * math.max(0, hit.Distance - 0.3) end
-        local result = base + direction
-        lastCamera, lastBase, lastOutput = camera, base, result
-        camera.CFrame = result
+        local subject = camera and camera.CameraSubject
+        if not char or not camera or camera.CameraType ~= Enum.CameraType.Custom
+            or typeof(subject) ~= "Instance" or not subject:IsDescendantOf(char) then
+            restoreCamera()
+            return
+        end
+        if not savedCamera then
+            savedCamera = { mode = localPlayer.CameraMode, min = localPlayer.CameraMinZoomDistance,
+                max = localPlayer.CameraMaxZoomDistance }
+        end
+        local distance = math.max(0.5, NOIR_CFG.world.thirdDistance)
+        if localPlayer.CameraMode ~= Enum.CameraMode.Classic then localPlayer.CameraMode = Enum.CameraMode.Classic end
+        -- Raising max before min and lowering min before max avoids range clamping.
+        if localPlayer.CameraMaxZoomDistance < distance then localPlayer.CameraMaxZoomDistance = distance end
+        if localPlayer.CameraMinZoomDistance > distance then localPlayer.CameraMinZoomDistance = distance end
+        if localPlayer.CameraMinZoomDistance ~= distance then localPlayer.CameraMinZoomDistance = distance end
+        if localPlayer.CameraMaxZoomDistance ~= distance then localPlayer.CameraMaxZoomDistance = distance end
+        syncWeaponModel(char)
     end)
 
     -- auto buy (buy calls from shitaro)
@@ -1952,7 +2175,9 @@ do
             heartbeat:Disconnect()
             RunService:UnbindFromRenderStep(cameraBinding)
             restoreCamera()
-            for _, name in { "fullbright", "nofog", "time" } do release(name) end
+            for _, name in { "fullbright", "nofog", "time", "exposure" } do release(name) end
+            if bloomEffect then bloomEffect:Destroy() end
+            if colorEffect then colorEffect:Destroy() end
             for _, revert in undo do pcall(revert) end
             if appliedFov and cameraController then pcall(cameraController.updateCameraFOV, DEFAULT_FOV) end
             gui:Destroy()
@@ -1991,6 +2216,8 @@ do
         autobuy = "buys your list when the buy window opens",
         thirdperson = "moves the camera behind you; collision limited",
         crosshair = "draws a configurable crosshair at screen center",
+        exposure = "overrides local exposure", bloom = "adds a local bloom effect",
+        colorcorrection = "adds local color correction",
         fov = "camera field of view, scope zoom untouched",
         fullbright = "flat bright lighting, no shadows", nofog = "removes fog and haze", time = "local time of day",
     }
@@ -1999,7 +2226,7 @@ do
         field = Color3.fromRGB(31, 31, 39), hover = Color3.fromRGB(40, 40, 50), line = Color3.fromRGB(44, 44, 55),
         text = Color3.fromRGB(232, 232, 240), dim = Color3.fromRGB(132, 132, 148),
     }
-    local ui = { key = Enum.KeyCode.Insert, accent = Color3.fromRGB(177, 133, 255), watermark = true, scale = "auto",
+    local ui = { key = Enum.KeyCode.Insert, accent = Color3.new(1, 1, 1), watermark = true, scale = "auto",
         keylist = true, toasts = true }
 
     local connections, painters = {}, {}
@@ -2645,6 +2872,13 @@ do
     slider(box, "esp.distance", "max distance", NOIR_CFG.esp, "maxDistance", 100, 3000, 0, " st")
     slider(box, "esp.danger", "danger distance", NOIR_CFG.esp, "dangerDistance", 0, 200, 0, " st")
     colorPicker(box, "esp.color", "esp color", NOIR_CFG.esp, "color")
+    box = section(left, "ESP ELEMENTS")
+    for _, item in { { "boxes", "boxes" }, { "names", "names" }, { "distance", "distance" },
+        { "health", "health bar and value" }, { "arrows", "off-screen arrows" }, { "gem", "marker" } } do
+        local key = item[1]
+        check(box, "esp." .. key, item[2], function() return NOIR_CFG.esp[key] end,
+            function(value) NOIR_CFG.esp[key] = value repaint() end)
+    end
     box = section(right, "WORLD")
     feature(box, "bomb", "bomb esp")
     feature(box, "noflash", "anti flash")
@@ -2667,6 +2901,19 @@ do
     feature(box, "nofog", "no fog")
     feature(box, "time", "time of day")
     slider(box, "world.hour", "hour", NOIR_CFG.world, "hour", 0, 24, 1, "h")
+    feature(box, "exposure", "exposure")
+    slider(box, "world.exposure", "exposure value", NOIR_CFG.world, "exposure", -3, 3, 1)
+    box = section(right, "BLOOM")
+    feature(box, "bloom", "bloom")
+    slider(box, "world.bloomIntensity", "intensity", NOIR_CFG.world, "bloomIntensity", 0, 4, 1)
+    slider(box, "world.bloomSize", "size", NOIR_CFG.world, "bloomSize", 1, 56, 0)
+    slider(box, "world.bloomThreshold", "threshold", NOIR_CFG.world, "bloomThreshold", 0, 5, 1)
+    box = section(right, "COLOR CORRECTION")
+    feature(box, "colorcorrection", "color correction")
+    slider(box, "world.ccBrightness", "brightness", NOIR_CFG.world, "ccBrightness", -1, 1, 2)
+    slider(box, "world.ccContrast", "contrast", NOIR_CFG.world, "ccContrast", -1, 2, 2)
+    slider(box, "world.ccSaturation", "saturation", NOIR_CFG.world, "ccSaturation", -1, 2, 2)
+    colorPicker(box, "world.ccTint", "tint", NOIR_CFG.world, "ccTint")
 
     left, right = tab("misc")
     box = section(left, "MOVEMENT")
@@ -2736,7 +2983,7 @@ do
     end)
 
     local function unloadAll()
-        for _, name in { "NoirMenu", "NoirExtras", "NoirESP", "NoirBomb", "NoirTrigger", "NoirBhop", "NoirVision", "NoirReload" } do
+        for _, name in { "NoirMenu", "NoirExtras", "NoirESP", "NoirBomb", "NoirTrigger", "NoirBhop", "NoirVision", "NoirReload", "NoirObjective" } do
             if globals[name] then pcall(globals[name].unload) end
         end
         if globals.bloxStrikeSilentAim then pcall(globals.bloxStrikeSilentAim.stop) end
