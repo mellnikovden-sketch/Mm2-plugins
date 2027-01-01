@@ -10,11 +10,19 @@
 	Using this in your own script? Please keep this credit.
 ]]
 
-local SETTINGS = {
-	aimPart = "Head", -- "Head" or "UpperTorso"
-	maxAngle = 90, -- degrees from your crosshair
-	visibleOnly = true, -- skips enemies behind walls
+-- every tunable in one place, the menu edits these live
+local NOIR_CFG = {
+	aim = {
+		aimPart = "Head",   -- "Head" or "UpperTorso"
+		maxAngle = 90,      -- degrees from your crosshair
+		visibleOnly = true, -- skips enemies behind walls
+	},
+	autoshoot = { interval = 0.1, scanInterval = 0.03 },
+	trigger = { delay = 0.08, interval = 0.1, maxRange = 500 },
+	esp = { maxDistance = 1500, dangerDistance = 60, scanInterval = 0.2, defaultMaxHealth = 100 },
+	reload = { minRounds = 1, cooldown = 0.8 }, -- minRounds 1 = reload on empty magazine
 }
+local SETTINGS = NOIR_CFG.aim
 
 -- ===== Noir Auto Wall: shared by silent aim and triggerbot =====
 local NOIR_WALL = { nextShot = 0 } -- shared by trigger and auto shoot
@@ -22,9 +30,25 @@ local NOIR_WALL = { nextShot = 0 } -- shared by trigger and auto shoot
 local NOIR_FLAGS = {
     silent = false, autoshoot = false, wall = false, trigger = false,
     esp = false, bomb = false, noflash = false, nosmoke = false,
-    bhop = false, reload = false,
+    bhop = false, reload = false, autoplant = false, autodefuse = false,
 }
 local NOIR_HOOKS = {} -- flag name -> function(value), runs on toggle
+
+-- auto defuse asks the input hook to stand still and look at the bomb (command only, camera stays free)
+local NOIR_ANCHOR = { hooked = false, on = false, target = nil, beat = 0 }
+function NOIR_ANCHOR.release()
+    NOIR_ANCHOR.on, NOIR_ANCHOR.target, NOIR_ANCHOR.broke = false, nil, false
+    NOIR_ANCHOR.samples, NOIR_ANCHOR.still, NOIR_ANCHOR.ground = 0, 0, false
+end
+function NOIR_ANCHOR.engage(target)
+    if not NOIR_ANCHOR.on then
+        NOIR_ANCHOR.release()
+        NOIR_ANCHOR.on, NOIR_ANCHOR.fresh = true, true
+    end
+    NOIR_ANCHOR.target, NOIR_ANCHOR.beat = target, os.clock()
+end
+NOIR_ANCHOR.inputAt = 0
+NOIR_ANCHOR.release()
 
 -- extra studs per material on top of weapon Penetration (values taken from shitaro)
 local WALL_BONUS = {
@@ -141,12 +165,7 @@ end
 -- ===== Noir ESP (independent from silent aim) =====
 do
     -- Stop: getgenv().NoirESP.unload()
-    local CONFIG = {
-        maxDistance = 1500,   -- studs
-        dangerDistance = 60,  -- studs, box turns red
-        scanInterval = 0.2,   -- seconds between enemy list rebuilds
-        defaultMaxHealth = 100,
-    }
+    local CONFIG = NOIR_CFG.esp
 
     local Players = game:GetService("Players")       -- OK
     local RunService = game:GetService("RunService") -- OK
@@ -605,11 +624,7 @@ end)
 -- ===== Noir Triggerbot: fires when the crosshair is on an enemy =====
 task.spawn(function()
     -- Stop: getgenv().NoirTrigger.unload()
-    local CONFIG = {
-        delay = 0.08,    -- seconds on target before the first shot
-        interval = 0.1,  -- seconds between shot calls
-        maxRange = 500,  -- studs
-    }
+    local CONFIG = NOIR_CFG.trigger
 
     local Players = game:GetService("Players")                     -- OK
     local RunService = game:GetService("RunService")               -- OK
@@ -698,7 +713,7 @@ task.spawn(function()
 end)
 -- ===== end of Noir Triggerbot =====
 
--- ===== Noir Bhop: hold the jump button, jumps only on landing ticks =====
+-- ===== Noir Input: bhop + defuse anchor, one SampleInput hook =====
 task.spawn(function()
     -- Stop: getgenv().NoirBhop.unload()
     local ReplicatedStorage = game:GetService("ReplicatedStorage") -- OK
@@ -711,34 +726,97 @@ task.spawn(function()
     end)
     if not ok or type(character) ~= "table" or type(character.SampleInput) ~= "function"
         or type(jumpBit) ~= "number" or table.isfrozen(character) then
-        warn("[NoirBhop] cannot hook SampleInput:", character)
+        warn("[NoirInput] cannot hook SampleInput:", character)
         return
+    end
+
+    local function sign(v) return v > 0.1 and 1 or v < -0.1 and -1 or 0 end
+
+    local function eye(self)
+        local part = self.CameraPart
+        if typeof(part) == "Instance" and part:IsA("BasePart") and part.Parent then return part.Position end
+        local root = self.HumanoidRootPart
+        if typeof(root) == "Instance" and root:IsA("BasePart") and root.Parent then
+            return root.Position + Vector3.new(0, 2, 0)
+        end
+        return nil
+    end
+
+    -- move/jump: what the player really pressed, before this hook touched anything
+    local function anchor(self, state, input, move, jump)
+        local a = NOIR_ANCHOR
+        if not a.on then return end
+        local now = os.clock()
+        if now - a.beat > 0.5 then a.release() return end
+        if move.Magnitude > 0.1 or jump then a.inputAt = now end
+        if a.broke then return end
+
+        -- a new key press cancels; keys already held on engage are ignored until released
+        local x, y = sign(move.X), sign(move.Y)
+        if a.fresh then
+            a.fresh, a.bx, a.by, a.bj = false, x, y, jump
+        elseif (x ~= 0 and x ~= a.bx) or (y ~= 0 and y ~= a.by) or (jump and not a.bj) then
+            a.broke = true
+            return
+        end
+        if x ~= a.bx then a.bx = 0 end
+        if y ~= a.by then a.by = 0 end
+        if not jump then a.bj = false end
+
+        local origin = eye(self)
+        if not origin or type(state) ~= "table" then return end
+        local offset = a.target - origin
+        if offset.Magnitude <= 0.05 then return end
+        local dir = offset.Unit
+        local yaw = math.atan2(-dir.X, -dir.Z)
+        input.LookYaw = yaw
+        input.VerticalLook = math.clamp(dir.Y, -0.98, 0.98)
+        input.Buttons = bit32.band(tonumber(input.Buttons) or 0, bit32.bnot(jumpBit))
+        a.samples += 1
+
+        -- counter-strafe until slow enough for friction to finish the job
+        local velocity = typeof(state.Velocity) == "Vector3" and state.Velocity or Vector3.zero
+        local flat = Vector3.new(velocity.X, 0, velocity.Z)
+        a.ground = state.OnGround == true
+        if a.ground and flat.Magnitude > 2.5 then
+            local back = -flat.Unit
+            local s, c = math.sin(yaw), math.cos(yaw)
+            input.Move = Vector2.new(c * back.X - s * back.Z, s * back.X + c * back.Z)
+        else
+            input.Move = Vector2.zero
+        end
+        a.still = (a.ground and flat.Magnitude <= 0.25) and a.still + 1 or 0
     end
 
     local original = character.SampleInput
     local function sample(self, context, ...)
         local input = original(self, context, ...)
-        if type(input) == "table" and NOIR_FLAGS.bhop and self and self.JumpInputDown == true then
-            local state = (context and context.State) or self.MovementState
-            if type(state) == "table" then
-                local buttons = tonumber(input.Buttons) or 0
-                -- press on the ground, release in the air: a fresh press every landing
-                input.Buttons = state.OnGround == true and bit32.bor(buttons, jumpBit)
-                    or bit32.band(buttons, bit32.bnot(jumpBit))
-            end
+        if type(input) ~= "table" or not self then return input end
+        local move = typeof(input.Move) == "Vector2" and input.Move or Vector2.zero
+        local jump = self.JumpInputDown == true
+        local state = (context and context.State) or self.MovementState
+        if NOIR_FLAGS.bhop and jump and type(state) == "table" then
+            local buttons = tonumber(input.Buttons) or 0
+            -- press on the ground, release in the air: a fresh press every landing
+            input.Buttons = state.OnGround == true and bit32.bor(buttons, jumpBit)
+                or bit32.band(buttons, bit32.bnot(jumpBit))
         end
+        anchor(self, state, input, move, jump)
         return input
     end
     character.SampleInput = sample
+    NOIR_ANCHOR.hooked = true
 
     env.NoirBhop = {
         unload = function()
             if character.SampleInput == sample then character.SampleInput = original end
+            NOIR_ANCHOR.hooked = false
+            NOIR_ANCHOR.release()
             env.NoirBhop = nil
         end,
     }
 end)
--- ===== end of Noir Bhop =====
+-- ===== end of Noir Input =====
 
 -- ===== Noir Vision: anti flash and anti smoke =====
 task.spawn(function()
@@ -1021,19 +1099,17 @@ globals.bloxStrikeSilentAim = {
 		if globals.NoirAutoShoot then
 			globals.NoirAutoShoot.unload()
 		end
+		if globals.NoirObjective then globals.NoirObjective.unload() end
 		globals.bloxStrikeSilentAim = nil
 	end,
 }
 
-notify("YS HUB - BLOXSTRIKE", "Loaded. Tap N for the menu. Silent aim by Yamis_Scripts on rscripts.net")
+notify("YS HUB - BLOXSTRIKE", "Loaded. Insert (or the N button) opens the menu. Silent aim by Yamis_Scripts on rscripts.net")
 
 -- ===== Noir Auto Shoot: fires as soon as silent aim has a target =====
 do
     -- Stop: getgenv().NoirAutoShoot.unload()
-    local CONFIG = {
-        interval = 0.1,      -- seconds between shot calls
-        scanInterval = 0.03, -- seconds between target scans
-    }
+    local CONFIG = NOIR_CFG.autoshoot
 
     if globals.NoirAutoShoot then globals.NoirAutoShoot.unload() end
 
@@ -1087,10 +1163,7 @@ end
 -- ===== Noir Reload: auto reload =====
 do
     -- Stop: getgenv().NoirReload.unload()
-    local CONFIG = {
-        minRounds = 1,  -- auto reload when rounds drop below this (1 = empty magazine)
-        cooldown = 0.8, -- seconds between auto reload calls
-    }
+    local CONFIG = NOIR_CFG.reload
 
     if globals.NoirReload then globals.NoirReload.unload() end
 
@@ -1133,20 +1206,335 @@ do
 end
 -- ===== end of Noir Reload =====
 
--- ===== Noir Menu: tap N to open, drag the title bar =====
+-- ===== Noir Objective: auto plant + auto defuse (logic from shitaro) =====
+do
+    -- Stop: getgenv().NoirObjective.unload()
+    if globals.NoirObjective then globals.NoirObjective.unload() end
+
+    local RunService = game:GetService("RunService")               -- OK
+    local CollectionService = game:GetService("CollectionService") -- OK
+
+    local function optional(getter)
+        local ok, value = pcall(getter)
+        return ok and value or nil
+    end
+    local inventory = optional(function() return require(ReplicatedStorage.Controllers.InventoryController) end)
+    local kinematics = optional(function() return require(ReplicatedStorage.MovementV2.RuntimeKinematics) end)
+    local defuseUi = optional(function()
+        return require(ReplicatedStorage.Interface.Screens.Gameplay.Middle.DefuseBomb)
+    end)
+    local C4 = game_.remotes.C4
+    local canDefuse = C4 and C4.StartDefuse and C4.CancelDefuse and C4.Defused
+    if not canDefuse then warn("[NoirObjective] C4 remotes not found, auto defuse is off") end
+
+    -- keep the session counter in step with the game's own defuse UI
+    local getups = getupvalues or debug and debug.getupvalues
+    local setup = setupvalue or debug and debug.setupvalue
+    local startDefuse = type(defuseUi) == "table" and rawget(defuseUi, "StartDefuse") or nil
+    local slot, session = nil, 0
+    if type(startDefuse) == "function" and getups then
+        local ok, values = pcall(getups, startDefuse)
+        if ok and type(values) == "table" then
+            local count = 0
+            for index, value in values do
+                if type(value) == "number" then slot, count = index, count + 1 end
+            end
+            if count ~= 1 then slot = nil end
+        end
+    end
+    local function nextSession()
+        if slot then
+            local ok, values = pcall(getups, startDefuse)
+            local value = ok and values[slot]
+            if type(value) == "number" and value > session then session = math.floor(value) end
+        end
+        session = session % 4294967295 + 1
+        if slot and setup then pcall(setup, startDefuse, slot, session) end
+        return session
+    end
+
+    local function equipped()
+        if not inventory or type(inventory.peekCurrentEquippedForMovement) ~= "function" then return nil end
+        local weapon = inventory.peekCurrentEquippedForMovement()
+        if weapon and not weapon.IsDestroyed then return weapon end
+        return nil
+    end
+
+    local function myCharacter()
+        local char = localPlayer.Character
+        if char and char.PrimaryPart and isAlive(char) then return char end
+        return nil
+    end
+
+    -- plant
+    local floor = RaycastParams.new()
+    floor.FilterType = Enum.RaycastFilterType.Exclude
+    floor.IgnoreWater = true
+
+    local function plant()
+        local weapon = equipped()
+        local props = weapon and weapon.Properties
+        if not props or props.Class ~= "C4" or type(weapon.shoot) ~= "function" then return end
+        local char = myCharacter()
+        if not char or weapon.IsPlanting or tick() - (weapon.PlantStartedTick or 0) < 0.55 then return end
+        if kinematics and type(kinematics.isOnGround) == "function" and not kinematics.isOnGround(char) then return end
+
+        local ignore = { char, workspace.CurrentCamera, workspace:FindFirstChild("Debris"), workspace:FindFirstChild("Characters") }
+        for _, player in Players:GetPlayers() do
+            if player.Character then table.insert(ignore, player.Character) end
+        end
+        local list = {}
+        for _, item in ignore do table.insert(list, item) end -- drops holes left by nil entries
+        floor.FilterDescendantsInstances = list
+
+        local hit = workspace:Raycast(char.PrimaryPart.Position, Vector3.new(0, -5, 0), floor)
+        if hit and hit.Instance:HasTag("PlantArea") and hit.Instance:GetAttribute("Site") ~= nil then
+            weapon:shoot()
+        end
+    end
+
+    -- defuse: IDLE -> AIM (stop, look at bomb) -> SENT (wait for server) -> HELD (wait the timer)
+    local IDLE, AIM, SENT, HELD = 0, 1, 2, 3
+    local phase, bomb = IDLE, nil
+    local since, sentAt, sentServer, heldAt, doneAt, total = 0, 0, 0, 0, 0, 10
+    local retry, fails, failSpot, yielded = 0, 0, nil, false
+
+    local function stop(cancel)
+        if phase == IDLE and not NOIR_ANCHOR.on then return end
+        local was = phase
+        phase, bomb = IDLE, nil
+        NOIR_ANCHOR.release()
+        if was ~= SENT and was ~= HELD then return end
+        localPlayer:SetAttribute("IsLocallyDefusingBomb", nil)
+        if cancel then pcall(C4.CancelDefuse.Send, { SessionId = session }) end
+    end
+
+    local function fail(now, position)
+        fails += 1
+        failSpot = position
+        retry = now + (fails >= 2 and 1.5 or 0.6)
+    end
+
+    local function send(now)
+        phase, sentAt, sentServer = SENT, now, workspace:GetServerTimeNow()
+        total = localPlayer:GetAttribute("HasDefuseKit") == true and 5 or 10
+        localPlayer:SetAttribute("IsLocallyDefusingBomb", true)
+        if not pcall(C4.StartDefuse.Send, { SessionId = nextSession() }) then
+            stop(false)
+            retry = now + 0.5
+        end
+    end
+
+    local function findBomb()
+        for _, obj in CollectionService:GetTagged("Bomb") do
+            if obj:IsDescendantOf(workspace) and obj:GetAttribute("BombPlanted") ~= nil
+                and obj:GetAttribute("Defused") ~= true
+                and obj:GetAttribute("Exploded") ~= true
+                and obj:GetAttribute("Exploding") ~= true then
+                return obj
+            end
+        end
+        return nil
+    end
+
+    local function otherDefuser()
+        for _, player in Players:GetPlayers() do
+            if player ~= localPlayer and player:GetAttribute("IsDefusingBomb") == true then return true end
+        end
+        return false
+    end
+
+    local function defuse()
+        local now = os.clock()
+        local char = myCharacter()
+        local planted = findBomb()
+        local part = planted and planted.PrimaryPart
+        if not char or not part or localPlayer:GetAttribute("Team") ~= "Counter-Terrorists" then
+            stop(part ~= nil)
+            fails, failSpot, yielded = 0, nil, false
+            return
+        end
+        if NOIR_ANCHOR.broke then -- you moved: let go
+            stop(true)
+            yielded = true
+            return
+        end
+        if phase ~= IDLE and bomb ~= planted then stop(true) return end
+
+        local position = char.PrimaryPart.Position
+        local distance = (position - part.Position).Magnitude
+        local defusing = localPlayer:GetAttribute("IsDefusingBomb") == true
+        local taken = otherDefuser()
+        if failSpot and (position - failSpot).Magnitude > 0.75 then fails, failSpot = 0, nil end
+
+        if phase <= AIM then
+            if defusing or taken or localPlayer:GetAttribute("IsLocallyDefusingBomb") == true
+                or planted:GetAttribute("IsGettingDefused") == true then
+                stop(false)
+                retry = math.max(retry, now + 0.5)
+                return
+            end
+        elseif taken and not defusing then
+            stop(true)
+            retry = now + 0.5
+            return
+        end
+
+        if yielded then
+            if distance <= 5.5 and now - NOIR_ANCHOR.inputAt < 0.5 then return end
+            yielded = false
+        end
+
+        if phase == IDLE then
+            if distance > 5 or now < retry or fails >= 3 then return end
+            phase, since, bomb = AIM, now, planted
+            NOIR_ANCHOR.engage(part.Position)
+            if not NOIR_ANCHOR.hooked then send(now) end
+            return
+        end
+        NOIR_ANCHOR.engage(part.Position)
+
+        if phase == AIM then
+            local stopped = NOIR_ANCHOR.still >= 6 or (NOIR_ANCHOR.ground and now - since > 0.75)
+            if distance > 5.25 or (stopped and distance > 5) then stop(false) return end
+            if now - since > 2 then
+                stop(false)
+                fail(now, position)
+                return
+            end
+            if stopped and NOIR_ANCHOR.samples >= 10 then send(now) end
+            return
+        end
+
+        if phase == SENT then
+            if not defusing then
+                local ping = math.clamp((tonumber(localPlayer:GetAttribute("Ping")) or 150) / 1000, 0, 1)
+                if now - sentAt > 1 + ping * 2 then
+                    stop(true)
+                    fail(now, position)
+                end
+                return
+            end
+            phase, heldAt, doneAt = HELD, now, 0
+        end
+
+        if not defusing then
+            stop(false)
+            fail(now, position)
+            return
+        end
+        local started = localPlayer:GetAttribute("DefuseStartTime")
+        local server = workspace:GetServerTimeNow()
+        local elapsed = now - heldAt
+        if type(started) == "number" and started >= sentServer - 1 and started <= server then
+            elapsed = server - started
+        end
+        if elapsed >= total + 0.05 and (doneAt == 0 or now - doneAt >= 0.5) then
+            doneAt = now
+            pcall(C4.Defused.Send)
+        end
+    end
+
+    local nextWarn = 0
+    local function guard(fn)
+        local ok, err = pcall(fn)
+        if not ok and os.clock() >= nextWarn then
+            nextWarn = os.clock() + 2
+            warn("[NoirObjective]", err)
+        end
+    end
+
+    local heartbeat = RunService.Heartbeat:Connect(function()
+        if NOIR_FLAGS.autoplant then guard(plant) end
+        if not canDefuse then return end
+        if NOIR_FLAGS.autodefuse then
+            guard(defuse)
+        else
+            guard(function() stop(true) end)
+        end
+    end)
+    local respawn = localPlayer.CharacterAdded:Connect(function()
+        stop(true)
+        retry, fails, failSpot, yielded = 0, 0, nil, false
+    end)
+
+    globals.NoirObjective = {
+        unload = function()
+            heartbeat:Disconnect()
+            respawn:Disconnect()
+            pcall(stop, true)
+            globals.NoirObjective = nil
+        end,
+    }
+end
+-- ===== end of Noir Objective =====
+
+-- ===== Noir Menu: Insert (or the N button) opens it, drag the title bar =====
 do
     -- Stop: getgenv().NoirMenu.unload()
     if globals.NoirMenu then globals.NoirMenu.unload() end
     local UserInputService = game:GetService("UserInputService") -- OK
+    local HttpService = game:GetService("HttpService")           -- OK
+    local RunService = game:GetService("RunService")             -- OK
+    local Stats = game:GetService("Stats")                       -- OK
 
-    local TABS = {
-        { "aim", { { "silent", "silent aim" }, { "autoshoot", "auto shoot" }, { "wall", "auto wall" } } },
-        { "trigger", { { "trigger", "trigger bot" } } },
-        { "visuals", { { "esp", "player esp" }, { "bomb", "bomb esp" }, { "noflash", "anti flash" }, { "nosmoke", "anti smoke" } } },
-        { "misc", { { "bhop", "bhop" }, { "reload", "auto reload" } } },
+    local FOLDER = "noir_bloxstrike"
+    local ACCENT_NAMES = { "white", "red", "violet", "blue", "green", "gold" }
+    local ACCENTS = {
+        white = Color3.new(1, 1, 1), red = Color3.fromRGB(235, 70, 80), violet = Color3.fromRGB(160, 120, 255),
+        blue = Color3.fromRGB(80, 160, 255), green = Color3.fromRGB(90, 215, 130), gold = Color3.fromRGB(240, 190, 80),
     }
-    local WHITE, GREY = Color3.new(1, 1, 1), Color3.fromRGB(125, 125, 132)
-    local BG, PANEL = Color3.fromRGB(12, 12, 14), Color3.fromRGB(22, 22, 26)
+    local TEXT, DIM = Color3.fromRGB(230, 230, 235), Color3.fromRGB(125, 125, 132)
+    local BG, SIDE, PANEL = Color3.fromRGB(12, 12, 14), Color3.fromRGB(16, 16, 19), Color3.fromRGB(22, 22, 26)
+    local LINE = Color3.fromRGB(48, 48, 55)
+    local ui = { key = Enum.KeyCode.Insert, accent = "white", watermark = true, scale = "auto" }
+
+    local connections, painters = {}, {}
+    local controls = {} -- id -> { get, set }, everything here goes into configs
+    local binds = {}    -- flag -> { key = KeyCode?, hold = boolean }
+    local listening, sliding = nil, nil
+
+    local function painter(fn) table.insert(painters, fn) fn() end
+    local function repaint() for _, fn in painters do fn() end end
+    local function accent() return ACCENTS[ui.accent] end
+
+    local function make(class, parent, props)
+        local obj = Instance.new(class)
+        for key, value in props do obj[key] = value end
+        obj.Parent = parent
+        return obj
+    end
+    local order = 0
+    local function row(class, parent, props)
+        order += 1
+        props.LayoutOrder = order
+        return make(class, parent, props)
+    end
+    local function label(parent, props)
+        local t = make("TextLabel", parent, {
+            BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11,
+            TextColor3 = TEXT, TextXAlignment = Enum.TextXAlignment.Left,
+        })
+        for key, value in props do t[key] = value end
+        return t
+    end
+    local function button(parent, props, class)
+        local b = (class or make)("TextButton", parent, {
+            BorderSizePixel = 0, AutoButtonColor = false, BackgroundColor3 = PANEL,
+            Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = TEXT, Text = "",
+        })
+        for key, value in props do b[key] = value end
+        return b
+    end
+    local function outline(parent)
+        make("UIStroke", parent, { Color = LINE, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+    end
+    local function list(parent, padding, horizontal)
+        make("UIListLayout", parent, {
+            SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, padding),
+            FillDirection = horizontal and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical,
+        })
+    end
 
     local gui = Instance.new("ScreenGui")
     gui.Name = "NoirMenu"
@@ -1157,106 +1545,439 @@ do
     end)
     if not ok then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
 
-    local function make(class, parent, props)
-        local obj = Instance.new(class)
-        for key, value in props do obj[key] = value end
-        obj.Parent = parent
-        return obj
-    end
-    local function button(parent, props)
-        local b = make("TextButton", parent, {
-            BorderSizePixel = 0, AutoButtonColor = false, BackgroundColor3 = PANEL,
-            Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = GREY,
-        })
-        for key, value in props do b[key] = value end
-        return b
-    end
-    local function outline(parent)
-        make("UIStroke", parent, { Color = Color3.fromRGB(70, 70, 76), ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
-    end
-
-    local open = button(gui, { Position = UDim2.new(0, 10, 0.3, 0), Size = UDim2.fromOffset(30, 30), Text = "N", TextColor3 = WHITE })
+    local open = button(gui, { Position = UDim2.new(0, 10, 0.3, 0), Size = UDim2.fromOffset(30, 30), Text = "N" })
     outline(open)
+    local mark = label(gui, {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 8), Size = UDim2.fromOffset(170, 22),
+        BackgroundTransparency = 0.15, BackgroundColor3 = BG, BorderSizePixel = 0,
+        TextXAlignment = Enum.TextXAlignment.Center, Text = "NOIR",
+    })
+    outline(mark)
 
     local window = make("Frame", gui, {
         AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-        Size = UDim2.fromOffset(280, 190), BackgroundColor3 = BG, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(540, 360), BackgroundColor3 = BG, BorderSizePixel = 0,
         Visible = false, Active = true,
     })
     outline(window)
-    local bar = button(window, { Size = UDim2.new(1, 0, 0, 24), Text = "NOIR", TextColor3 = WHITE })
-    make("Frame", window, { Position = UDim2.fromOffset(0, 24), Size = UDim2.new(1, 0, 0, 1), BorderSizePixel = 0, BackgroundColor3 = WHITE })
+    local view = workspace.CurrentCamera.ViewportSize
+    local scale = make("UIScale", window, { Scale = math.clamp(math.min(view.X / 580, view.Y / 400), 0.5, 1) })
+    -- Modal button frees the mouse in first person while the menu is open
+    make("TextButton", window, { Modal = true, Size = UDim2.fromOffset(0, 0), Text = "", BackgroundTransparency = 1 })
 
-    local pages, tabs = {}, {}
-    local function select(name)
-        for key, page in pages do
-            page.Visible = key == name
-            tabs[key].TextColor3 = key == name and WHITE or GREY
-            tabs[key].BackgroundColor3 = key == name and PANEL or BG
+    local title = button(window, { Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = SIDE })
+    label(title, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0, 50, 1, 0), Text = "NOIR", Font = Enum.Font.GothamBold, TextSize = 13 })
+    label(title, { Position = UDim2.fromOffset(62, 0), Size = UDim2.new(0, 120, 1, 0), Text = "bloxstrike", TextColor3 = DIM })
+    local stripe = make("Frame", window, { Position = UDim2.fromOffset(0, 28), Size = UDim2.new(1, 0, 0, 1), BorderSizePixel = 0 })
+    painter(function() stripe.BackgroundColor3 = accent() end)
+
+    local side = make("Frame", window, {
+        Position = UDim2.fromOffset(0, 29), Size = UDim2.new(0, 96, 1, -29), BackgroundColor3 = SIDE, BorderSizePixel = 0,
+    })
+    list(side, 2)
+
+    local pages, current = {}, nil
+    local function tab(name)
+        local tabButton = button(side, { Size = UDim2.new(1, 0, 0, 30), Text = name, BackgroundColor3 = SIDE }, row)
+        local edge = make("Frame", tabButton, { Size = UDim2.new(0, 2, 1, 0), BorderSizePixel = 0 })
+        local page = make("ScrollingFrame", window, {
+            Position = UDim2.fromOffset(104, 37), Size = UDim2.new(1, -112, 1, -45), BackgroundTransparency = 1,
+            BorderSizePixel = 0, ScrollBarThickness = 2, CanvasSize = UDim2.new(),
+            AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false,
+        })
+        local columns = {}
+        for index = 1, 2 do
+            columns[index] = make("Frame", page, {
+                Position = UDim2.new((index - 1) * 0.5, index == 1 and 1 or 3, 0, 1),
+                Size = UDim2.new(0.5, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+            })
+            list(columns[index], 8)
         end
-    end
-
-    for index, tab in TABS do
-        local name, items = tab[1], tab[2]
-        tabs[name] = button(window, {
-            Position = UDim2.fromOffset(6, 32 + (index - 1) * 28), Size = UDim2.fromOffset(72, 24), Text = name,
-        })
-        local page = make("Frame", window, {
-            Position = UDim2.fromOffset(86, 32), Size = UDim2.new(1, -92, 1, -38), BackgroundTransparency = 1,
-        })
         pages[name] = page
-        for row, item in items do
-            local flag = item[1]
-            local line = button(page, {
-                Position = UDim2.fromOffset(0, (row - 1) * 28), Size = UDim2.new(1, 0, 0, 24),
-                Text = "      " .. item[2], TextXAlignment = Enum.TextXAlignment.Left,
-            })
-            local box = make("Frame", line, {
-                Position = UDim2.new(0, 7, 0.5, -5), Size = UDim2.fromOffset(10, 10),
-                BorderSizePixel = 0, BackgroundColor3 = WHITE,
-            })
-            outline(box)
-            local function paint()
-                box.BackgroundTransparency = NOIR_FLAGS[flag] and 0 or 1
-                line.TextColor3 = NOIR_FLAGS[flag] and WHITE or GREY
-            end
-            line.Activated:Connect(function()
-                NOIR_FLAGS[flag] = not NOIR_FLAGS[flag]
-                paint()
-                if NOIR_HOOKS[flag] then NOIR_HOOKS[flag](NOIR_FLAGS[flag]) end
-            end)
-            paint()
-        end
-        tabs[name].Activated:Connect(function() select(name) end)
+        painter(function()
+            local active = current == name
+            page.Visible, edge.Visible = active, active
+            edge.BackgroundColor3 = accent()
+            tabButton.TextColor3 = active and TEXT or DIM
+            tabButton.BackgroundColor3 = active and PANEL or SIDE
+        end)
+        tabButton.Activated:Connect(function() current = name repaint() end)
+        return columns[1], columns[2]
     end
-    select("aim")
-    open.Activated:Connect(function() window.Visible = not window.Visible end)
 
-    -- drag by the title bar (touch and mouse)
+    local function section(column, name)
+        local box = row("Frame", column, {
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundColor3 = PANEL, BorderSizePixel = 0,
+        })
+        outline(box)
+        make("UIPadding", box, {
+            PaddingTop = UDim.new(0, 7), PaddingBottom = UDim.new(0, 8),
+            PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8),
+        })
+        list(box, 5)
+        row("TextLabel", box, {
+            Size = UDim2.new(1, 0, 0, 13), BackgroundTransparency = 1, Text = name, TextColor3 = DIM,
+            Font = Enum.Font.GothamBold, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left,
+        })
+        return box
+    end
+
+    local function check(parent, id, name, get, set, reserve)
+        local line = row("Frame", parent, { Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1 })
+        local hit = button(line, { Size = UDim2.new(1, -(reserve or 0), 1, 0), BackgroundTransparency = 1 })
+        local box = make("Frame", hit, { Position = UDim2.new(0, 1, 0.5, -5), Size = UDim2.fromOffset(10, 10), BorderSizePixel = 0 })
+        outline(box)
+        local text = label(hit, { Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -18, 1, 0), Text = name })
+        painter(function()
+            box.BackgroundColor3 = get() and accent() or BG
+            text.TextColor3 = get() and TEXT or DIM
+        end)
+        hit.Activated:Connect(function() set(not get()) end)
+        controls[id] = { get = get, set = function(v) if type(v) == "boolean" then set(v) end end }
+        return line
+    end
+
+    local function setFlag(flag, value)
+        if NOIR_FLAGS[flag] == value then return end
+        NOIR_FLAGS[flag] = value
+        repaint()
+        if NOIR_HOOKS[flag] then pcall(NOIR_HOOKS[flag], value) end
+    end
+
+    -- feature checkbox with a key: click to bind (Backspace clears), right click switches toggle/hold
+    local function feature(parent, flag, name)
+        local line = check(parent, flag, name, function() return NOIR_FLAGS[flag] end,
+            function(v) setFlag(flag, v) end, 52)
+        local bind = { key = nil, hold = false }
+        binds[flag] = bind
+        local keyButton = button(line, {
+            AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.fromOffset(50, 18),
+            BackgroundColor3 = BG, TextSize = 9,
+        })
+        local waiting = false
+        painter(function()
+            keyButton.Text = waiting and "..." or bind.key and ((bind.hold and "H " or "") .. bind.key.Name) or "-"
+            keyButton.TextColor3 = bind.key and TEXT or DIM
+        end)
+        keyButton.Activated:Connect(function()
+            if listening then listening(nil, true) end
+            waiting = true
+            listening = function(key, aborted)
+                waiting = false
+                if not aborted then bind.key = key end
+                repaint()
+            end
+            repaint()
+        end)
+        keyButton.MouseButton2Click:Connect(function() bind.hold = not bind.hold repaint() end)
+        controls["bind:" .. flag] = {
+            get = function() return { key = bind.key and bind.key.Name, hold = bind.hold } end,
+            set = function(v)
+                if type(v) ~= "table" then return end
+                local good, key = pcall(function() return Enum.KeyCode[v.key] end)
+                bind.key, bind.hold = good and key or nil, v.hold == true
+                repaint()
+            end,
+        }
+    end
+
+    local function slider(parent, id, name, target, field, min, max, decimals, suffix)
+        local line = row("Frame", parent, { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1 })
+        label(line, { Size = UDim2.new(0.65, 0, 0, 14), Text = name })
+        local value = label(line, {
+            Position = UDim2.fromScale(0.65, 0), Size = UDim2.new(0.35, 0, 0, 14),
+            TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = DIM,
+        })
+        local track = button(line, { Position = UDim2.fromOffset(0, 19), Size = UDim2.new(1, 0, 0, 6), BackgroundColor3 = BG })
+        local fill = make("Frame", track, { BorderSizePixel = 0 })
+        local format = "%." .. decimals .. "f" .. (suffix or "")
+        painter(function()
+            fill.Size = UDim2.fromScale(math.clamp((target[field] - min) / (max - min), 0, 1), 1)
+            fill.BackgroundColor3 = accent()
+            value.Text = string.format(format, target[field])
+        end)
+        local function set(v)
+            if type(v) ~= "number" then return end
+            local step = 10 ^ decimals
+            target[field] = math.clamp(math.floor(v * step + 0.5) / step, min, max)
+            repaint()
+        end
+        track.InputBegan:Connect(function(input)
+            if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+            sliding = function(x)
+                set(min + (max - min) * math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1))
+            end
+            sliding(input.Position.X)
+        end)
+        controls[id] = { get = function() return target[field] end, set = set }
+    end
+
+    -- dropdown that unfolds inside its section; refresh(options) swaps the list
+    local function choice(parent, id, name, target, field, options)
+        local holder = row("Frame", parent, {
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+        })
+        list(holder, 2)
+        local head = button(holder, { Size = UDim2.new(1, 0, 0, 20), BackgroundColor3 = BG }, row)
+        local drop = row("Frame", holder, {
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Visible = false,
+        })
+        list(drop, 1)
+        painter(function() head.Text = name .. ": " .. tostring(target[field] or "-") end)
+        local function set(v)
+            if not table.find(options, v) then return end
+            target[field] = v
+            drop.Visible = false
+            repaint()
+        end
+        local function refresh(new)
+            options = new
+            for _, child in drop:GetChildren() do
+                if child:IsA("TextButton") then child:Destroy() end
+            end
+            for _, option in options do
+                local item = button(drop, { Size = UDim2.new(1, 0, 0, 18), Text = option, BackgroundColor3 = BG, TextColor3 = DIM }, row)
+                item.Activated:Connect(function() set(option) end)
+            end
+        end
+        refresh(options)
+        head.Activated:Connect(function() drop.Visible = not drop.Visible end)
+        if id then controls[id] = { get = function() return target[field] end, set = set } end
+        return refresh
+    end
+
+    local function action(parent, name, fn)
+        local b = button(parent, { Size = UDim2.new(1, 0, 0, 20), Text = name, BackgroundColor3 = BG }, row)
+        b.Activated:Connect(fn)
+        return b
+    end
+
+    -- ---------- layout ----------
+    local left, right = tab("aim")
+    local box = section(left, "SILENT AIM")
+    feature(box, "silent", "silent aim")
+    feature(box, "autoshoot", "auto shoot")
+    feature(box, "wall", "auto wall")
+    box = section(right, "TARGETING")
+    choice(box, "aim.part", "bone", SETTINGS, "aimPart", { "Head", "UpperTorso" })
+    check(box, "aim.visible", "visible only", function() return SETTINGS.visibleOnly end,
+        function(v) SETTINGS.visibleOnly = v repaint() end)
+    slider(box, "aim.fov", "fov", SETTINGS, "maxAngle", 1, 180, 0, " deg")
+    slider(box, "aim.interval", "shot interval", NOIR_CFG.autoshoot, "interval", 0.05, 0.5, 2, "s")
+
+    left, right = tab("trigger")
+    box = section(left, "TRIGGER BOT")
+    feature(box, "trigger", "trigger bot")
+    box = section(right, "TIMING")
+    slider(box, "trigger.delay", "delay", NOIR_CFG.trigger, "delay", 0, 0.5, 2, "s")
+    slider(box, "trigger.interval", "interval", NOIR_CFG.trigger, "interval", 0.05, 0.5, 2, "s")
+    slider(box, "trigger.range", "range", NOIR_CFG.trigger, "maxRange", 50, 1000, 0, " st")
+
+    left, right = tab("visuals")
+    box = section(left, "PLAYERS")
+    feature(box, "esp", "player esp")
+    slider(box, "esp.distance", "max distance", NOIR_CFG.esp, "maxDistance", 100, 3000, 0, " st")
+    slider(box, "esp.danger", "danger distance", NOIR_CFG.esp, "dangerDistance", 0, 200, 0, " st")
+    box = section(right, "WORLD")
+    feature(box, "bomb", "bomb esp")
+    feature(box, "noflash", "anti flash")
+    feature(box, "nosmoke", "anti smoke")
+
+    left, right = tab("misc")
+    box = section(left, "MOVEMENT")
+    feature(box, "bhop", "bhop")
+    box = section(left, "WEAPON")
+    feature(box, "reload", "auto reload")
+    slider(box, "reload.min", "reload below", NOIR_CFG.reload, "minRounds", 1, 10, 0)
+    box = section(right, "BOMB")
+    feature(box, "autoplant", "auto plant")
+    feature(box, "autodefuse", "auto defuse")
+
+    left, right = tab("settings")
+    box = section(left, "MENU")
+    local keyButton
+    keyButton = action(box, "", function()
+        if listening then listening(nil, true) end
+        keyButton.Text = "press a key..."
+        listening = function(key, aborted)
+            if key and not aborted then ui.key = key end
+            repaint()
+        end
+    end)
+    painter(function() keyButton.Text = "menu key: " .. ui.key.Name end)
+    controls["ui.key"] = {
+        get = function() return ui.key.Name end,
+        set = function(v)
+            local good, key = pcall(function() return Enum.KeyCode[v] end)
+            if good then ui.key = key repaint() end
+        end,
+    }
+    choice(box, "ui.accent", "accent", ui, "accent", ACCENT_NAMES)
+    check(box, "ui.watermark", "watermark", function() return ui.watermark end,
+        function(v) ui.watermark = v mark.Visible = v repaint() end)
+    choice(box, "ui.scale", "scale", ui, "scale", { "auto", "0.7x", "0.85x", "1x", "1.2x", "1.4x" })
+    local autoScale = scale.Scale
+    painter(function()
+        scale.Scale = ui.scale == "auto" and autoScale or tonumber((string.sub(ui.scale, 1, -2))) or 1
+    end)
+
+    local function unloadAll()
+        for _, name in { "NoirMenu", "NoirESP", "NoirBomb", "NoirTrigger", "NoirBhop", "NoirVision", "NoirReload" } do
+            if globals[name] then pcall(globals[name].unload) end
+        end
+        if globals.bloxStrikeSilentAim then pcall(globals.bloxStrikeSilentAim.stop) end
+    end
+    action(box, "unload script", unloadAll)
+
+    -- ---------- configs ----------
+    box = section(right, "CONFIGS")
+    local hasFiles = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+        and type(isfolder) == "function" and type(makefolder) == "function"
+    local nameBox = row("TextBox", box, {
+        Size = UDim2.new(1, 0, 0, 20), BackgroundColor3 = BG, BorderSizePixel = 0, TextColor3 = TEXT,
+        Font = Enum.Font.GothamMedium, TextSize = 11, Text = "default", PlaceholderText = "config name",
+        ClearTextOnFocus = false,
+    })
+    local picked = { name = nil }
+    local status
+
+    local function clean(name) return (string.gsub(name, "[^%w_%-]", "")) end
+    local function path(name) return FOLDER .. "/" .. name .. ".json" end
+    local function savedNames()
+        local names = {}
+        if hasFiles and type(listfiles) == "function" and isfolder(FOLDER) then
+            for _, file in listfiles(FOLDER) do
+                local name = string.match(file, "([^/\\]+)%.json$")
+                if name then table.insert(names, name) end
+            end
+        end
+        table.sort(names)
+        return names
+    end
+
+    local function save(name)
+        local data = {}
+        for id, control in controls do data[id] = control.get() end
+        if not isfolder(FOLDER) then makefolder(FOLDER) end
+        writefile(path(name), HttpService:JSONEncode(data))
+    end
+    local function load(name)
+        assert(isfile(path(name)), "no such config")
+        local data = HttpService:JSONDecode(readfile(path(name)))
+        for id, value in data do
+            if controls[id] then pcall(controls[id].set, value) end
+        end
+    end
+
+    local refreshList = choice(box, nil, "saved", picked, "name", {})
+    local lastPicked = nil
+    painter(function() -- picking from the list fills the name box
+        if picked.name and picked.name ~= lastPicked then
+            lastPicked = picked.name
+            nameBox.Text = picked.name
+        end
+    end)
+    local function run(what, fn)
+        if not hasFiles then status.Text = "executor has no file functions" return end
+        local name = clean(nameBox.Text)
+        if name == "" then status.Text = "enter a name" return end
+        local good, err = pcall(fn, name)
+        status.Text = good and (what .. " " .. name) or "failed, see console"
+        if not good then warn("[NoirMenu]", err) end
+        pcall(function() refreshList(savedNames()) end)
+    end
+    action(box, "save", function() run("saved", save) end)
+    action(box, "load", function() run("loaded", load) end)
+    action(box, "autoload this", function()
+        run("autoload:", function(name)
+            assert(isfile(path(name)), "save it first")
+            writefile(FOLDER .. "/autoload.txt", name)
+        end)
+    end)
+    status = row("TextLabel", box, {
+        Size = UDim2.new(1, 0, 0, 13), BackgroundTransparency = 1, Text = "", TextColor3 = DIM,
+        Font = Enum.Font.Gotham, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left,
+    })
+
+    current = "aim"
+    repaint()
+
+    -- ---------- input ----------
+    local function toggleWindow() window.Visible = not window.Visible end
+    open.Activated:Connect(toggleWindow)
+
     local dragging, start, origin = nil, nil, nil
-    bar.InputBegan:Connect(function(input)
+    title.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
             dragging, start, origin = input, input.Position, window.Position
         end
     end)
-    local moved = UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input == dragging or input.UserInputType == Enum.UserInputType.MouseMovement) then
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+        local pointer = input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch
+        if not pointer then return end
+        if sliding then
+            sliding(input.Position.X)
+        elseif dragging then
             local delta = input.Position - start
             window.Position = UDim2.new(origin.X.Scale, origin.X.Offset + delta.X, origin.Y.Scale, origin.Y.Offset + delta.Y)
         end
-    end)
-    local ended = UserInputService.InputEnded:Connect(function(input)
-        if input == dragging or input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = nil end
-    end)
+    end))
+    table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, sliding = nil, nil
+            return
+        end
+        for flag, bind in binds do
+            if bind.hold and bind.key == input.KeyCode then setFlag(flag, false) end
+        end
+    end))
+    table.insert(connections, UserInputService.InputBegan:Connect(function(input)
+        if input.UserInputType ~= Enum.UserInputType.Keyboard or UserInputService:GetFocusedTextBox() then return end
+        local key = input.KeyCode
+        if listening then
+            local done = listening
+            listening = nil
+            local clear = key == Enum.KeyCode.Backspace or key == Enum.KeyCode.Escape
+            done(not clear and key or nil)
+            return
+        end
+        if key == ui.key then toggleWindow() return end
+        for flag, bind in binds do
+            if bind.key == key then setFlag(flag, bind.hold or not NOIR_FLAGS[flag]) end
+        end
+    end))
+
+    local frames, last = 0, os.clock()
+    table.insert(connections, RunService.RenderStepped:Connect(function()
+        frames += 1
+        local now = os.clock()
+        if now - last < 0.5 then return end
+        local good, ping = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+        mark.Text = string.format("NOIR  |  %d fps  |  %d ms", math.floor(frames / (now - last) + 0.5), good and math.floor(ping) or 0)
+        frames, last = 0, now
+    end))
 
     globals.NoirMenu = {
         unload = function()
-            moved:Disconnect()
-            ended:Disconnect()
+            for _, connection in connections do connection:Disconnect() end
             gui:Destroy()
             for flag in NOIR_FLAGS do NOIR_FLAGS[flag] = false end
             globals.NoirMenu = nil
         end,
     }
+
+    if hasFiles then
+        local good, err = pcall(function()
+            refreshList(savedNames())
+            if isfile(FOLDER .. "/autoload.txt") then
+                local name = clean(readfile(FOLDER .. "/autoload.txt"))
+                nameBox.Text = name
+                load(name)
+                status.Text = "autoloaded " .. name
+            end
+        end)
+        if not good then warn("[NoirMenu] autoload:", err) end
+    end
 end
 -- ===== end of Noir Menu =====
