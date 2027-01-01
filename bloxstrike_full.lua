@@ -17,7 +17,7 @@ local SETTINGS = {
 }
 
 -- ===== Noir Auto Wall: shared by silent aim and triggerbot =====
-local NOIR_WALL = { enabled = true }
+local NOIR_WALL = { enabled = true, nextShot = 0 } -- nextShot: shared by trigger and auto shoot
 
 -- extra studs per material on top of weapon Penetration (values taken from shitaro)
 local WALL_BONUS = {
@@ -657,9 +657,10 @@ task.spawn(function()
         end
         local now = os.clock()
         since = since or now
-        if now - since < CONFIG.delay or now < nextShot then return end
+        if now - since < CONFIG.delay or now < math.max(nextShot, NOIR_WALL.nextShot) then return end
 
         nextShot = now + CONFIG.interval
+        NOIR_WALL.nextShot = nextShot
         weapon:shoot() -- VERIFY: watch your ammo counter drop
     end
 
@@ -941,8 +942,67 @@ globals.bloxStrikeSilentAim = {
 		if shootPacket.Send == sendShot then
 			shootPacket.Send = originalSend
 		end
+		if globals.NoirAutoShoot then
+			globals.NoirAutoShoot.unload()
+		end
 		globals.bloxStrikeSilentAim = nil
 	end,
 }
 
 notify("YS HUB - BLOXSTRIKE", "Silent Aim is on. Made by Yamis_Scripts on rscripts.net")
+
+-- ===== Noir Auto Shoot: fires as soon as silent aim has a target =====
+do
+    -- Stop: getgenv().NoirAutoShoot.unload()
+    local CONFIG = {
+        interval = 0.1,      -- seconds between shot calls
+        scanInterval = 0.03, -- seconds between target scans
+    }
+
+    if globals.NoirAutoShoot then globals.NoirAutoShoot.unload() end
+
+    local RunService = game:GetService("RunService") -- OK
+    local ok, inventory = pcall(require, ReplicatedStorage.Controllers.InventoryController) -- OK
+    if ok and type(inventory.peekCurrentEquippedForMovement) == "function" then
+        local nextScan = 0
+
+        local function step()
+            local now = os.clock()
+            if now < nextScan or now < NOIR_WALL.nextShot then return end
+            nextScan = now + CONFIG.scanInterval
+
+            local camera = workspace.CurrentCamera
+            local weapon = inventory.peekCurrentEquippedForMovement()
+            if not camera or localPlayer:GetAttribute("Dead") == true then return end
+            if not weapon or weapon.IsDestroyed or type(weapon.shoot) ~= "function" then return end
+            if weapon.IsReloading or weapon.IsAdjustingSuppressor then return end
+            if type(weapon.Rounds) ~= "number" or weapon.Rounds <= 0 then return end
+
+            local props = weapon.Properties or {}
+            local target = directionToEnemy(camera.CFrame.Position, camera.CFrame.LookVector,
+                props.Range or 500, tonumber(props.Penetration) or 0)
+            if not target then return end
+
+            NOIR_WALL.nextShot = now + CONFIG.interval
+            weapon:shoot() -- VERIFY: watch your ammo counter drop
+        end
+
+        local connection = RunService.Heartbeat:Connect(function()
+            local good, err = pcall(step)
+            if not good then
+                nextScan = os.clock() + 1
+                warn("[NoirAutoShoot]", err)
+            end
+        end)
+
+        globals.NoirAutoShoot = {
+            unload = function()
+                connection:Disconnect()
+                globals.NoirAutoShoot = nil
+            end,
+        }
+    else
+        warn("[NoirAutoShoot] inventory not found:", inventory)
+    end
+end
+-- ===== end of Noir Auto Shoot =====
