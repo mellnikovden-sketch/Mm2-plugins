@@ -2195,11 +2195,11 @@ do
             BackgroundColor3 = Color3.new(1, 1, 1),
         }), 6)
         local colors = gradient and make("UIGradient", track, {})
-        local format = "%." .. decimals .. "f" .. (suffix or "")
+        local format = "%." .. decimals .. "f" -- suffix goes after the number: a raw "%" inside the format string is a conversion specifier and throws "missing argument #3"
         painter(function()
             fill.Size = UDim2.fromScale(math.clamp((target[field] - min) / (max - min), 0, 1), 1)
             fill.BackgroundColor3 = ui.accent
-            value.Text = string.format(format, target[field])
+            value.Text = string.format(format, target[field]) .. (suffix or "")
             if colors then colors.Color = gradient() end
         end)
         local function set(v)
