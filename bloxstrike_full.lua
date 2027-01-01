@@ -776,6 +776,19 @@ task.spawn(function()
         end
     end
 
+    -- the network handler keeps its own reference to Create, so also remove the spawned smoke
+    local smokeLoop = game:GetService("RunService").Heartbeat:Connect(function() -- OK
+        if not NOIR_FLAGS.nosmoke then return end
+        local debris = workspace:FindFirstChild("Debris")
+        if not debris then return end
+        for _, child in debris:GetChildren() do
+            if string.sub(child.Name, 1, 11) == "VoxelSmoke_" then -- OK: name used by shitaro
+                child:Destroy()
+            end
+        end
+    end)
+    table.insert(restore, function() smokeLoop:Disconnect() end)
+
     env.NoirVision = {
         unload = function()
             for _, undo in restore do undo() end
