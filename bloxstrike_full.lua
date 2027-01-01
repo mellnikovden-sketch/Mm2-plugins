@@ -332,18 +332,71 @@ task.spawn(function()
         return obj
     end
 
-    local status = style(make("TextLabel", gui, {
-        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 60),
-        Size = UDim2.fromOffset(320, 22), BackgroundTransparency = 1, Visible = false,
-    }))
+    local WHITE, BLACK = Color3.new(1, 1, 1), Color3.fromRGB(12, 12, 14)
+    local GREY = Color3.fromRGB(120, 120, 120)
+    local SHINE = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, WHITE),
+        ColorSequenceKeypoint.new(0.5, GREY),
+        ColorSequenceKeypoint.new(1, WHITE),
+    })
+
+    local function outline(parent)
+        local stroke = make("UIStroke", parent, {
+            Thickness = 2, Color = WHITE, ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        })
+        return make("UIGradient", stroke, { Color = SHINE })
+    end
+
+    local function label(parent, props)
+        local t = style(make("TextLabel", parent, { BackgroundTransparency = 1 }))
+        for key, value in props do t[key] = value end
+        return t
+    end
+
+    -- top panel: state, big countdown, shrinking bar with a defuse mark
+    local panel = make("Frame", gui, {
+        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 62),
+        Size = UDim2.fromOffset(160, 40), BorderSizePixel = 0,
+        BackgroundColor3 = BLACK, BackgroundTransparency = 0.2, Visible = false,
+    })
+    local panelShine = outline(panel)
+    local title = label(panel, {
+        Position = UDim2.fromOffset(8, 4), Size = UDim2.new(0.65, -8, 0, 13),
+        TextXAlignment = Enum.TextXAlignment.Left, TextSize = 10,
+    })
+    local hint = label(panel, {
+        Position = UDim2.fromOffset(8, 18), Size = UDim2.new(0.65, -8, 0, 12),
+        TextXAlignment = Enum.TextXAlignment.Left, TextSize = 9, TextColor3 = GREY,
+    })
+    local clock = label(panel, {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 6),
+        Size = UDim2.new(0.35, 0, 0, 22), TextXAlignment = Enum.TextXAlignment.Right, TextSize = 16,
+    })
+    local track = make("Frame", panel, {
+        Position = UDim2.new(0, 8, 1, -7), Size = UDim2.new(1, -16, 0, 3),
+        BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(45, 45, 50),
+    })
+    local bar = make("Frame", track, { BorderSizePixel = 0, BackgroundColor3 = WHITE })
+    local mark = make("Frame", track, {
+        AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(2, 7),
+        BorderSizePixel = 0, BackgroundColor3 = WHITE, ZIndex = 2,
+    })
+
+    -- world marker: spinning square with text under it
     local board = make("BillboardGui", gui, {
-        AlwaysOnTop = true, Size = UDim2.fromOffset(160, 36),
+        AlwaysOnTop = true, Size = UDim2.fromOffset(120, 34),
         StudsOffset = Vector3.new(0, 2, 0), Enabled = false,
     })
-    local tag = style(make("TextLabel", board, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 }))
+    local gem = make("Frame", board, {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, 10),
+        Size = UDim2.fromOffset(7, 7), BorderSizePixel = 0, BackgroundColor3 = WHITE,
+    })
+    local tag = label(board, {
+        Position = UDim2.fromOffset(0, 18), Size = UDim2.new(1, 0, 0, 13), TextSize = 10,
+    })
     local glow = make("Highlight", gui, {
-        DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, FillColor = Color3.fromRGB(255, 60, 60),
-        FillTransparency = 0.5, Enabled = false,
+        DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, FillColor = WHITE,
+        FillTransparency = 0.7, OutlineColor = WHITE, Enabled = false,
     })
 
     local CollectionService = game:GetService("CollectionService") -- OK
@@ -381,11 +434,12 @@ task.spawn(function()
         local good, data = pcall(HttpService.JSONDecode, HttpService, raw) -- VERIFY: print(raw)
         if not good or type(data) ~= "table" then return nil end
         if type(data.Time) ~= "number" or type(data.TimeUntilExplode) ~= "number" then return nil end
-        return math.max(data.Time + data.TimeUntilExplode - workspace:GetServerTimeNow(), 0) -- OK
+        local left = data.Time + data.TimeUntilExplode - workspace:GetServerTimeNow() -- OK
+        return math.max(left, 0), math.max(data.TimeUntilExplode, 1)
     end
 
     local function hide()
-        board.Enabled, glow.Enabled, status.Visible = false, false, false
+        board.Enabled, glow.Enabled, panel.Visible = false, false, false
         board.Adornee, glow.Adornee = nil, nil
     end
 
@@ -409,21 +463,38 @@ task.spawn(function()
             distance = " · " .. math.floor((camera.CFrame.Position - part.Position).Magnitude * 0.28) .. "m"
         end
         board.Adornee, glow.Adornee = part, bomb
-        board.Enabled, glow.Enabled, status.Visible = true, true, true
-        tag.Text = (planted and "PLANTED" or "DROPPED") .. distance
+        board.Enabled, glow.Enabled, panel.Visible = true, true, true
+        tag.Text = (planted and "C4" or "DROPPED") .. distance
 
-        local left = planted and timeLeft(planted)
-        if not left then
-            status.Text = (planted and "BOMB PLANTED" or "BOMB DROPPED") .. distance
-            status.TextColor3 = Color3.new(1, 1, 1)
-            return
-        end
+        local now = os.clock()
+        gem.Rotation = (now * 180) % 360
+        panelShine.Rotation = (now * 140) % 360
+
+        local left, total
+        if planted then left, total = timeLeft(planted) end
+        title.Text = (planted and "BOMB PLANTED" or "BOMB DROPPED") .. distance
+        clock.Visible, track.Visible, hint.Visible = left ~= nil, left ~= nil, left ~= nil
+        panel.BackgroundColor3 = BLACK
+        title.TextColor3, clock.TextColor3 = WHITE, WHITE
+        bar.BackgroundColor3, mark.BackgroundColor3 = WHITE, WHITE
+        title.TextStrokeTransparency, clock.TextStrokeTransparency = 0.3, 0.3
+        if not left then return end
+
         local kit = localPlayer:GetAttribute("HasDefuseKit") == true
         local need = kit and CONFIG.defuseKit or CONFIG.defuseNoKit
-        local inTime = left > need
-        status.Text = string.format("BOMB %.1fs · %s", left,
-            inTime and ("defuse " .. need .. "s ok") or "TOO LATE")
-        status.TextColor3 = inTime and Color3.fromRGB(90, 255, 120) or Color3.fromRGB(255, 70, 70)
+        local late = left <= need
+        clock.Text = string.format("%.1f", left)
+        hint.Text = late and "TOO LATE" or string.format("DEFUSE %ds%s", need, kit and " · KIT" or "")
+        bar.Size = UDim2.fromScale(math.clamp(left / total, 0, 1), 1)
+        mark.Position = UDim2.fromScale(math.clamp(need / total, 0, 1), 0.5)
+
+        -- too late: blink inverted (black on white)
+        if late and math.floor(now * 4) % 2 == 0 then
+            panel.BackgroundColor3 = WHITE
+            title.TextColor3, clock.TextColor3 = BLACK, BLACK
+            bar.BackgroundColor3, mark.BackgroundColor3 = BLACK, BLACK
+            title.TextStrokeTransparency, clock.TextStrokeTransparency = 1, 1
+        end
     end
 
     table.insert(connections, RunService.Heartbeat:Connect(function()
@@ -443,6 +514,98 @@ task.spawn(function()
     }
 end)
 -- ===== end of Noir Bomb ESP =====
+
+-- ===== Noir Triggerbot: fires when the crosshair is on an enemy =====
+task.spawn(function()
+    -- Stop: getgenv().NoirTrigger.unload()
+    local CONFIG = {
+        delay = 0.08,    -- seconds on target before the first shot
+        interval = 0.1,  -- seconds between shot calls
+        maxRange = 500,  -- studs
+    }
+
+    local Players = game:GetService("Players")                     -- OK
+    local RunService = game:GetService("RunService")               -- OK
+    local ReplicatedStorage = game:GetService("ReplicatedStorage") -- OK
+    local localPlayer = Players.LocalPlayer
+    local env = (type(getgenv) == "function" and getgenv()) or _G
+    if env.NoirTrigger then env.NoirTrigger.unload() end
+
+    local ok, inventory, rayIgnore = pcall(function()
+        return require(ReplicatedStorage.Controllers.InventoryController), -- OK: used by the script you sent
+            require(ReplicatedStorage.Components.Common.GetRayIgnore)     -- OK: used by the silent aim
+    end)
+    if not ok or type(inventory.peekCurrentEquippedForMovement) ~= "function" then
+        warn("[NoirTrigger] inventory not found:", inventory)
+        return
+    end
+
+    local TEAMS = { ["Terrorists"] = true, ["Counter-Terrorists"] = true }
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.CollisionGroup = "Bullet"
+
+    local function isEnemy(model)
+        local player = Players:GetPlayerFromCharacter(model)
+        if player == localPlayer or (not player and model:GetAttribute("Bot") ~= true) then return false end
+        local mine = localPlayer:GetAttribute("Team")
+        local team = (player or model):GetAttribute("Team")
+        if not TEAMS[mine] or not TEAMS[team] then return false end
+        if model:GetAttribute("Dead") == true or (tonumber(model:GetAttribute("Health")) or 1) <= 0 then
+            return false
+        end
+        return workspace:GetAttribute("Gamemode") == "Deathmatch" or team ~= mine
+    end
+
+    local function enemyUnderCrosshair()
+        local camera = workspace.CurrentCamera
+        if not camera then return false end
+        params.FilterDescendantsInstances = rayIgnore()
+        local hit = workspace:Raycast(camera.CFrame.Position, camera.CFrame.LookVector * CONFIG.maxRange, params)
+        local node = hit and hit.Instance
+        while node and node ~= workspace do
+            if node:IsA("Model") and isEnemy(node) then return true end
+            node = node.Parent
+        end
+        return false
+    end
+
+    local since, nextShot = nil, 0
+
+    local function step()
+        if localPlayer:GetAttribute("Dead") == true or not enemyUnderCrosshair() then
+            since = nil
+            return
+        end
+        local now = os.clock()
+        since = since or now
+        if now - since < CONFIG.delay or now < nextShot then return end
+
+        local weapon = inventory.peekCurrentEquippedForMovement()
+        -- guns only: knife, grenades and C4 have no rounds
+        if not weapon or weapon.IsDestroyed or type(weapon.shoot) ~= "function" then return end
+        if type(weapon.Rounds) ~= "number" or weapon.Rounds <= 0 then return end
+
+        nextShot = now + CONFIG.interval
+        weapon:shoot() -- VERIFY: watch your ammo counter drop
+    end
+
+    local connection = RunService.Heartbeat:Connect(function()
+        local good, err = pcall(step)
+        if not good then
+            since, nextShot = nil, os.clock() + 1
+            warn("[NoirTrigger]", err)
+        end
+    end)
+
+    env.NoirTrigger = {
+        unload = function()
+            connection:Disconnect()
+            env.NoirTrigger = nil
+        end,
+    }
+end)
+-- ===== end of Noir Triggerbot =====
 
 -- ===== Noir Bhop: hold the jump button =====
 task.spawn(function()
