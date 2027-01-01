@@ -294,6 +294,156 @@ do
 end
 -- ===== end of Noir ESP =====
 
+-- ===== Noir Bomb ESP + timer (always on) =====
+task.spawn(function()
+    -- Stop: getgenv().NoirBomb.unload()
+    local CONFIG = {
+        defuseKit = 5,    -- seconds, matches the script you sent
+        defuseNoKit = 10,
+    }
+
+    local Players = game:GetService("Players")       -- OK
+    local RunService = game:GetService("RunService") -- OK
+    local localPlayer = Players.LocalPlayer
+    local env = (type(getgenv) == "function" and getgenv()) or _G
+    if env.NoirBomb then env.NoirBomb.unload() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "NoirBomb"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 1000
+    local ok = pcall(function()
+        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui") -- VERIFY: gethui
+    end)
+    if not ok then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
+
+    local function make(class, parent, props)
+        local obj = Instance.new(class)
+        for key, value in props do obj[key] = value end
+        obj.Parent = parent
+        return obj
+    end
+
+    local function style(obj)
+        obj.Font = Enum.Font.GothamBold
+        obj.TextSize = 14
+        obj.TextColor3 = Color3.new(1, 1, 1)
+        obj.TextStrokeTransparency = 0.3
+        return obj
+    end
+
+    local status = style(make("TextLabel", gui, {
+        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 60),
+        Size = UDim2.fromOffset(320, 22), BackgroundTransparency = 1, Visible = false,
+    }))
+    local board = make("BillboardGui", gui, {
+        AlwaysOnTop = true, Size = UDim2.fromOffset(160, 36),
+        StudsOffset = Vector3.new(0, 2, 0), Enabled = false,
+    })
+    local tag = style(make("TextLabel", board, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 }))
+    local glow = make("Highlight", gui, {
+        DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, FillColor = Color3.fromRGB(255, 60, 60),
+        FillTransparency = 0.5, Enabled = false,
+    })
+
+    local CollectionService = game:GetService("CollectionService") -- OK
+    local HttpService = game:GetService("HttpService")             -- OK
+
+    local connections = {}
+
+    local function inWorld(obj, tag)
+        return CollectionService:HasTag(obj, tag) and obj:IsDescendantOf(workspace)
+    end
+
+    local function findPlanted()
+        for _, obj in CollectionService:GetTagged("Bomb") do -- OK: tag used by the script you sent
+            if inWorld(obj, "Bomb") and obj:GetAttribute("BombPlanted") ~= nil
+                and obj:GetAttribute("Defused") ~= true
+                and obj:GetAttribute("Exploded") ~= true
+                and obj:GetAttribute("Exploding") ~= true then
+                return obj
+            end
+        end
+    end
+
+    local function findDropped()
+        for _, obj in CollectionService:GetTagged("WeaponDropped") do
+            if inWorld(obj, "WeaponDropped") and obj:GetAttribute("Weapon") == "C4" then
+                return obj
+            end
+        end
+    end
+
+    -- BombPlanted is a JSON string: { Time = server time of plant, TimeUntilExplode = seconds }
+    local function timeLeft(bomb)
+        local raw = bomb:GetAttribute("BombPlanted")
+        if type(raw) ~= "string" then return nil end
+        local good, data = pcall(HttpService.JSONDecode, HttpService, raw) -- VERIFY: print(raw)
+        if not good or type(data) ~= "table" then return nil end
+        if type(data.Time) ~= "number" or type(data.TimeUntilExplode) ~= "number" then return nil end
+        return math.max(data.Time + data.TimeUntilExplode - workspace:GetServerTimeNow(), 0) -- OK
+    end
+
+    local function hide()
+        board.Enabled, glow.Enabled, status.Visible = false, false, false
+        board.Adornee, glow.Adornee = nil, nil
+    end
+
+    local function update()
+        local planted = findPlanted()
+        local bomb = planted or findDropped()
+        if not bomb then
+            hide()
+            return
+        end
+        local part = bomb:IsA("BasePart") and bomb
+            or (bomb:IsA("Model") and (bomb.PrimaryPart or bomb:FindFirstChildWhichIsA("BasePart", true)))
+        if not part then
+            hide()
+            return
+        end
+
+        local distance = ""
+        local camera = workspace.CurrentCamera
+        if camera then
+            distance = " · " .. math.floor((camera.CFrame.Position - part.Position).Magnitude * 0.28) .. "m"
+        end
+        board.Adornee, glow.Adornee = part, bomb
+        board.Enabled, glow.Enabled, status.Visible = true, true, true
+        tag.Text = (planted and "PLANTED" or "DROPPED") .. distance
+
+        local left = planted and timeLeft(planted)
+        if not left then
+            status.Text = (planted and "BOMB PLANTED" or "BOMB DROPPED") .. distance
+            status.TextColor3 = Color3.new(1, 1, 1)
+            return
+        end
+        local kit = localPlayer:GetAttribute("HasDefuseKit") == true
+        local need = kit and CONFIG.defuseKit or CONFIG.defuseNoKit
+        local inTime = left > need
+        status.Text = string.format("BOMB %.1fs · %s", left,
+            inTime and ("defuse " .. need .. "s ok") or "TOO LATE")
+        status.TextColor3 = inTime and Color3.fromRGB(90, 255, 120) or Color3.fromRGB(255, 70, 70)
+    end
+
+    table.insert(connections, RunService.Heartbeat:Connect(function()
+        local good, err = pcall(update)
+        if not good then
+            hide()
+            warn("[NoirBomb]", err)
+        end
+    end))
+
+    env.NoirBomb = {
+        unload = function()
+            for _, connection in connections do connection:Disconnect() end
+            gui:Destroy()
+            env.NoirBomb = nil
+        end,
+    }
+end)
+-- ===== end of Noir Bomb ESP =====
+
 -- ===== Noir Bhop: hold the jump button =====
 task.spawn(function()
     -- Stop: getgenv().NoirBhop.unload()
