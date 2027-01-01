@@ -19,7 +19,6 @@ local NOIR_CFG = {
 		multipoint = false, -- also tries points on the hitbox edges
 		hitbox = { head = true, chest = true, stomach = false, arms = false, legs = false },
 		size = { head = 65, chest = 60, stomach = 60, arms = 55, legs = 55 }, -- % of the hitbox, shitaro values
-		originShift = 0,    -- studs the aim ray starts forward, for corners that clip the muzzle
 		circleColor = Color3.new(1, 1, 1),
 	},
 	autoshoot = { interval = 0.1, scanInterval = 0.03 },
@@ -53,7 +52,8 @@ local NOIR_WALL = { nextShot = 0 } -- shared by trigger and auto shoot
 local NOIR_FLAGS = {
     silent = false, autoshoot = false, wall = false, trigger = false,
     esp = false, bomb = false, noflash = false, nosmoke = false,
-    bhop = false, reload = false, autoplant = false, autodefuse = false,
+    bhop = false, strafe = false, edgejump = false, jumpbug = false,
+    reload = false, autoplant = false, autodefuse = false,
     norecoil = false, nospread = false, fovcircle = false, autobuy = false,
     fov = false, fullbright = false, nofog = false, time = false,
 }
@@ -780,7 +780,7 @@ task.spawn(function()
 end)
 -- ===== end of Noir Triggerbot =====
 
--- ===== Noir Input: bhop + defuse anchor, one SampleInput hook =====
+-- ===== Noir Input: bhop, auto strafe, edge jump, jump bug + defuse anchor, one SampleInput hook =====
 task.spawn(function()
     -- Stop: getgenv().NoirBhop.unload()
     local ReplicatedStorage = game:GetService("ReplicatedStorage") -- OK
@@ -856,17 +856,69 @@ task.spawn(function()
     end
 
     local original = character.SampleInput
+    local lastYaw, landing = nil, false
+    local edge = RaycastParams.new()
+    edge.FilterType = Enum.RaycastFilterType.Exclude
+    edge.IgnoreWater = true
+
     local function sample(self, context, ...)
         local input = original(self, context, ...)
         if type(input) ~= "table" or not self then return input end
         local move = typeof(input.Move) == "Vector2" and input.Move or Vector2.zero
         local jump = self.JumpInputDown == true
         local state = (context and context.State) or self.MovementState
-        if NOIR_FLAGS.bhop and jump and type(state) == "table" then
+        if type(state) == "table" then
+            local ground = state.OnGround == true
+            local velocity = typeof(state.Velocity) == "Vector3" and state.Velocity or Vector3.zero
             local buttons = tonumber(input.Buttons) or 0
-            -- press on the ground, release in the air: a fresh press every landing
-            input.Buttons = state.OnGround == true and bit32.bor(buttons, jumpBit)
-                or bit32.band(buttons, bit32.bnot(jumpBit))
+            local changed = false
+            local root = typeof(self.HumanoidRootPart) == "Instance"
+                and self.HumanoidRootPart:IsA("BasePart") and self.HumanoidRootPart or nil
+
+            -- auto strafe: wish sideways into the mouse turn while airborne
+            local yaw = tonumber(input.LookYaw)
+            if yaw then
+                local delta = if lastYaw then yaw - lastYaw else 0
+                if delta > math.pi then delta -= 2 * math.pi elseif delta < -math.pi then delta += 2 * math.pi end
+                lastYaw = yaw
+                if NOIR_FLAGS.strafe and not ground and not NOIR_ANCHOR.on and math.abs(delta) > 0.0005 then
+                    input.Move = Vector2.new(delta < 0 and 1 or -1, 0) -- mouse right = yaw down = wish right
+                end
+            end
+
+            -- edge jump: leave a ledge with a jump instead of a fall
+            if NOIR_FLAGS.edgejump and ground and root and not NOIR_ANCHOR.on
+                and bit32.band(buttons, jumpBit) == 0 then
+                local flat = Vector3.new(velocity.X, 0, velocity.Z)
+                if flat.Magnitude > 4 then
+                    edge.FilterDescendantsInstances = { root:FindFirstAncestorOfClass("Model") or root }
+                    local ahead = root.Position + flat.Unit * math.clamp(flat.Magnitude * 0.025, 1.2, 3)
+                    if not workspace:Raycast(ahead + Vector3.new(0, 2, 0), Vector3.new(0, -6, 0), edge) then
+                        buttons, changed = bit32.bor(buttons, jumpBit), true
+                    end
+                end
+            end
+
+            -- jump bug: jump on the landing tick of a fall
+            if NOIR_FLAGS.jumpbug and root and not NOIR_ANCHOR.on then
+                if ground then
+                    if landing then
+                        buttons, changed = bit32.bor(buttons, jumpBit), true
+                        landing = false
+                    end
+                elseif velocity.Y < -1 then
+                    edge.FilterDescendantsInstances = { root:FindFirstAncestorOfClass("Model") or root }
+                    landing = workspace:Raycast(root.Position,
+                        Vector3.new(0, math.min(-velocity.Y * 0.05 + 2, 4), 0), edge) ~= nil
+                end
+            end
+
+            -- bhop: press on the ground, release in the air: a fresh press every landing
+            if NOIR_FLAGS.bhop and jump then
+                buttons = ground and bit32.bor(buttons, jumpBit) or bit32.band(buttons, bit32.bnot(jumpBit))
+                changed = true
+            end
+            if changed then input.Buttons = buttons end
         end
         anchor(self, state, input, move, jump)
         return input
@@ -1073,8 +1125,6 @@ end
 
 local function directionToEnemy(origin: Vector3, look: Vector3, range: number, penetration: number): Vector3?
 	sightParams.FilterDescendantsInstances = game_.rayIgnore()
-	local shift = math.clamp(tonumber(SETTINGS.originShift) or 0, 0, 8)
-	if shift > 0 then origin += look * shift end
 	local bestDirection: Vector3? = nil
 	local bestAngle = math.rad(SETTINGS.maxAngle)
 	local budget = 40 -- raycasts per scan, same cap shitaro uses
@@ -1873,7 +1923,9 @@ do
         esp = "boxes, health and off-screen arrows",
         bomb = "C4 marker and defuse timer",
         noflash = "flashbangs do nothing", nosmoke = "smokes never spawn for you",
-        bhop = "hold jump to hop", reload = "reloads when the magazine runs low",
+        bhop = "hold jump to hop", strafe = "air strafes into the direction you turn",
+        edgejump = "jumps at ledges instead of falling", jumpbug = "jumps on the landing tick to keep speed",
+        reload = "reloads when the magazine runs low",
         autoplant = "hold C4 on a site", autodefuse = "stand within 5 studs as CT",
         autobuy = "buys your list when the buy window opens",
         fov = "camera field of view, scope zoom untouched",
@@ -2505,7 +2557,6 @@ do
     slider(box, "aim.fov", "fov", SETTINGS, "maxAngle", 1, 180, 0, " deg")
     feature(box, "fovcircle", "fov circle")
     colorPicker(box, "aim.circlecolor", "circle color", SETTINGS, "circleColor")
-    slider(box, "aim.origin", "force origin", SETTINGS, "originShift", 0, 8, 1, " st")
     box = section(right, "MULTIPOINT")
     check(box, "aim.multipoint", "multipoints", function() return SETTINGS.multipoint end,
         function(v) SETTINGS.multipoint = v repaint() end)
@@ -2549,6 +2600,9 @@ do
     left, right = tab("misc")
     box = section(left, "MOVEMENT")
     feature(box, "bhop", "bhop")
+    feature(box, "strafe", "auto strafe")
+    feature(box, "edgejump", "edge jump")
+    feature(box, "jumpbug", "jump bug")
     box = section(left, "WEAPON")
     feature(box, "reload", "auto reload")
     slider(box, "reload.min", "reload below", NOIR_CFG.reload, "minRounds", 1, 10, 0)
