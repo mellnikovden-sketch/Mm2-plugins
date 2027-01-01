@@ -681,78 +681,87 @@ task.spawn(function()
 end)
 -- ===== end of Noir Triggerbot =====
 
--- ===== Noir Bhop: hold the jump button =====
+-- ===== Noir Bhop: hold the jump button, jumps only on landing ticks =====
 task.spawn(function()
     -- Stop: getgenv().NoirBhop.unload()
     local ReplicatedStorage = game:GetService("ReplicatedStorage") -- OK
-    local RunService = game:GetService("RunService")               -- OK
     local env = (type(getgenv) == "function" and getgenv()) or _G
     if env.NoirBhop then env.NoirBhop.unload() end
 
-    local ok, controller = pcall(function()
-        return require(ReplicatedStorage.Controllers.CharacterController) -- OK: path from decompiled Jump action
+    local ok, character, jumpBit = pcall(function()
+        return require(ReplicatedStorage.Classes.Character), -- OK: used by shitaro
+            require(ReplicatedStorage.MovementV2.Buttons).Jump -- OK: used by shitaro
     end)
-    if not ok or type(controller) ~= "table" or type(controller.jump) ~= "function" then
-        warn("[NoirBhop] CharacterController.jump not found:", controller)
+    if not ok or type(character) ~= "table" or type(character.SampleInput) ~= "function"
+        or type(jumpBit) ~= "number" or table.isfrozen(character) then
+        warn("[NoirBhop] cannot hook SampleInput:", character)
         return
     end
 
-    local alive, holding, seen = true, false, false
-    local original = controller.jump
-
-    -- A held button keeps JumpInputDown true, so the sim sees only one press.
-    -- Swallow the hold and feed pulses instead: the sampler alternates press/release per tick.
-    local function hooked(forward, state, ...)
-        if not alive then return forward(state, ...) end
-        if not seen then
-            seen = true
-            print("[NoirBhop] jump button captured")
-        end
-        if state == true then
-            holding = true
-            return forward() -- one pulse instead of hold
-        end
-        if state == false then holding = false end
-        return forward(state, ...)
-    end
-
-    local wrapped = false
-    if not table.isfrozen(controller) then
-        controller.jump = function(state, ...)
-            return hooked(original, state, ...)
-        end
-        wrapped = true
-    elseif type(hookfunction) == "function" then -- VERIFY: print(type(hookfunction))
-        local old
-        old = hookfunction(controller.jump, function(state, ...)
-            return hooked(old, state, ...)
-        end)
-        original = old
-    else
-        warn("[NoirBhop] module is frozen and hookfunction is missing")
-        return
-    end
-
-    local connection = RunService.Heartbeat:Connect(function()
-        if holding then
-            local good, err = pcall(original) -- no argument = pulse, same as mouse wheel
-            if not good then
-                holding = false
-                warn("[NoirBhop]", err)
+    local original = character.SampleInput
+    local function sample(self, context, ...)
+        local input = original(self, context, ...)
+        if type(input) == "table" and self and self.JumpInputDown == true then
+            local state = (context and context.State) or self.MovementState
+            if type(state) == "table" then
+                local buttons = tonumber(input.Buttons) or 0
+                -- press on the ground, release in the air: a fresh press every landing
+                input.Buttons = state.OnGround == true and bit32.bor(buttons, jumpBit)
+                    or bit32.band(buttons, bit32.bnot(jumpBit))
             end
         end
-    end)
+        return input
+    end
+    character.SampleInput = sample
 
     env.NoirBhop = {
         unload = function()
-            alive, holding = false, false
-            connection:Disconnect()
-            if wrapped then controller.jump = original end
+            if character.SampleInput == sample then character.SampleInput = original end
             env.NoirBhop = nil
         end,
     }
 end)
 -- ===== end of Noir Bhop =====
+
+-- ===== Noir Vision: anti flash and anti smoke =====
+task.spawn(function()
+    -- Stop: getgenv().NoirVision.unload()
+    local ReplicatedStorage = game:GetService("ReplicatedStorage") -- OK
+    local env = (type(getgenv) == "function" and getgenv()) or _G
+    if env.NoirVision then env.NoirVision.unload() end
+
+    local restore = {}
+    local function replace(moduleName, key, replacement)
+        local ok, module = pcall(function()
+            return require(ReplicatedStorage.Components.Common.VFXLibary[moduleName]) -- OK: "VFXLibary" is the game's spelling
+        end)
+        if not ok or type(module) ~= "table" or type(module[key]) ~= "function" or table.isfrozen(module) then
+            warn("[NoirVision] cannot patch", moduleName, module)
+            return nil
+        end
+        local original = module[key]
+        module[key] = replacement
+        table.insert(restore, function()
+            if module[key] == replacement then module[key] = original end
+        end)
+        return module
+    end
+
+    replace("FlashEffect", "Flash", function() return false end)
+    local smoke = replace("CreateVoxelSmoke", "Create", function() return nil end)
+    if smoke and type(smoke.DestroyAll) == "function" then
+        pcall(smoke.DestroyAll) -- clear smokes that are already up
+    end
+
+    env.NoirVision = {
+        unload = function()
+            for _, undo in restore do undo() end
+            env.NoirVision = nil
+        end,
+    }
+end)
+-- ===== end of Noir Vision =====
+
 
 
 local function executorName(): string
