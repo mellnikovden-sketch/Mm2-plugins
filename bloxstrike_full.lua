@@ -53,6 +53,7 @@ local NOIR_FLAGS = {
     silent = false, autoshoot = false, wall = false, trigger = false,
     esp = false, bomb = false, noflash = false, nosmoke = false,
     bhop = false, strafe = false, edgejump = false, jumpbug = false,
+    slowwalk = false, edgebug = false, pixelsurf = false,
     reload = false, autoplant = false, autodefuse = false,
     norecoil = false, nospread = false, fovcircle = false, autobuy = false,
     fov = false, fullbright = false, nofog = false, time = false,
@@ -787,10 +788,12 @@ task.spawn(function()
     local env = (type(getgenv) == "function" and getgenv()) or _G
     if env.NoirBhop then env.NoirBhop.unload() end
 
-    local ok, character, jumpBit = pcall(function()
+    local ok, character, buttons = pcall(function()
         return require(ReplicatedStorage.Classes.Character), -- OK: used by shitaro
-            require(ReplicatedStorage.MovementV2.Buttons).Jump -- OK: used by shitaro
+            require(ReplicatedStorage.MovementV2.Buttons)    -- OK: used by shitaro
     end)
+    local jumpBit = ok and type(buttons) == "table" and tonumber(buttons.Jump) or nil
+    local duckBit = ok and type(buttons) == "table" and tonumber(buttons.Duck) or nil
     if not ok or type(character) ~= "table" or type(character.SampleInput) ~= "function"
         or type(jumpBit) ~= "number" or table.isfrozen(character) then
         warn("[NoirInput] cannot hook SampleInput:", character)
@@ -856,7 +859,7 @@ task.spawn(function()
     end
 
     local original = character.SampleInput
-    local lastYaw, landing = nil, false
+    local lastYaw, landing, ducking = nil, false, false
     local edge = RaycastParams.new()
     edge.FilterType = Enum.RaycastFilterType.Exclude
     edge.IgnoreWater = true
@@ -913,10 +916,51 @@ task.spawn(function()
                 end
             end
 
+            -- edge bug: duck right before a fast landing so friction eats less speed
+            if NOIR_FLAGS.edgebug and duckBit and root and not NOIR_ANCHOR.on then
+                if ground then
+                    if ducking then
+                        buttons, changed = bit32.band(buttons, bit32.bnot(duckBit)), true
+                        ducking = false
+                    end
+                elseif velocity.Y < -4 then
+                    local flat = Vector3.new(velocity.X, 0, velocity.Z)
+                    if flat.Magnitude > 4 then
+                        edge.FilterDescendantsInstances = { root:FindFirstAncestorOfClass("Model") or root }
+                        local below = workspace:Raycast(root.Position, Vector3.new(0, -2.5, 0), edge)
+                        if below then
+                            buttons, changed, ducking = bit32.bor(buttons, duckBit), true, true
+                        end
+                    end
+                end
+            end
+
+            -- pixel surf: while falling, press into a steep wall ahead to slide along it
+            if NOIR_FLAGS.pixelsurf and not ground and root and not NOIR_ANCHOR.on and velocity.Y < -2 then
+                local flat = Vector3.new(velocity.X, 0, velocity.Z)
+                if flat.Magnitude > 3 and yaw then
+                    edge.FilterDescendantsInstances = { root:FindFirstAncestorOfClass("Model") or root }
+                    local wall = workspace:Raycast(root.Position, flat.Unit * 2.5, edge)
+                    local normal = wall and wall.Normal
+                    if normal and normal.Y < 0.6 then
+                        local wish = Vector3.new(-normal.X, 0, -normal.Z)
+                        if wish.Magnitude > 0.001 then
+                            local s, c = math.sin(yaw), math.cos(yaw)
+                            input.Move = Vector2.new(c * wish.X - s * wish.Z, s * wish.X + c * wish.Z)
+                        end
+                    end
+                end
+            end
+
             -- bhop: press on the ground, release in the air: a fresh press every landing
             if NOIR_FLAGS.bhop and jump then
                 buttons = ground and bit32.bor(buttons, jumpBit) or bit32.band(buttons, bit32.bnot(jumpBit))
                 changed = true
+            end
+
+            -- slow walk: scale the wish down for quiet movement
+            if NOIR_FLAGS.slowwalk then
+                input.Move = move * 0.52
             end
             if changed then input.Buttons = buttons end
         end
@@ -1925,6 +1969,9 @@ do
         noflash = "flashbangs do nothing", nosmoke = "smokes never spawn for you",
         bhop = "hold jump to hop", strafe = "air strafes into the direction you turn",
         edgejump = "jumps at ledges instead of falling", jumpbug = "jumps on the landing tick to keep speed",
+        edgebug = "ducks right before a fast landing to keep speed",
+        pixelsurf = "presses into steep walls while falling to slide along them",
+        slowwalk = "walks slower for quiet movement",
         reload = "reloads when the magazine runs low",
         autoplant = "hold C4 on a site", autodefuse = "stand within 5 studs as CT",
         autobuy = "buys your list when the buy window opens",
@@ -1939,7 +1986,7 @@ do
     local ui = { key = Enum.KeyCode.Insert, accent = Color3.new(1, 1, 1), watermark = true, scale = "auto",
         keylist = true, toasts = true }
 
-    local connections, painters = {}, {}
+    local connections, painters, latePainters = {}, {}, {}
     local controls = {} -- id -> { get, set }, everything here goes into configs
     local binds = {}    -- flag -> { key = KeyCode?, hold = boolean }
     local listening, sliding, drag = nil, nil, nil
@@ -1948,7 +1995,12 @@ do
     local featureNames, featureOrder = {}, {}
 
     local function painter(fn) table.insert(painters, fn) fn() end
-    local function repaint() for _, fn in painters do fn() end end
+    -- late painters run after all regular ones: sections must collapse after their rows updated
+    local function late(fn) table.insert(latePainters, fn) fn() end
+    local function repaint()
+        for _, fn in painters do fn() end
+        for _, fn in latePainters do fn() end
+    end
     local function onAccent() -- readable color on top of the accent
         local c = ui.accent
         return (c.R * 0.3 + c.G * 0.59 + c.B * 0.11) > 0.65 and THEME.bg or Color3.new(1, 1, 1)
@@ -2215,14 +2267,40 @@ do
         sectionTab[box] = building
         pad(box, 10, 9, 10)
         list(box, 6)
-        label(box, {
+        local head = label(box, {
             Size = UDim2.new(1, 0, 0, 14), Text = name, TextColor3 = THEME.dim, Font = Enum.Font.GothamBold, TextSize = 10,
         }, row)
+        head:SetAttribute("header", true)
+        -- the section collapses when every row inside is hidden (search or dep)
+        late(function()
+            local any = false
+            for _, child in box:GetChildren() do
+                if child:IsA("GuiObject") and not child:GetAttribute("header")
+                    and child.Visible and child:GetAttribute("dep") ~= false then
+                    any = true
+                    break
+                end
+            end
+            box.Visible = any and box:GetAttribute("search") ~= false
+        end)
         return box
     end
 
     local function register(holder, name, box)
-        if sectionTab[box] then table.insert(entries, { frame = holder, text = string.lower(name), box = box }) end
+        if sectionTab[box] then
+            table.insert(entries, { frame = holder, text = string.lower(name), box = box })
+            painter(function() holder.Visible = holder:GetAttribute("search") ~= false end)
+        end
+    end
+
+    -- dep: the row only shows while fn() is true (like shitaro's dep chains)
+    local function depends(frame, fn)
+        painter(function()
+            local ok = fn() ~= false
+            frame:SetAttribute("dep", ok or nil)
+            frame.Visible = ok and frame:GetAttribute("search") ~= false
+        end)
+        return frame
     end
 
     local function blank(parent, height) -- transparent row; height 0 = grows with its content
@@ -2373,6 +2451,7 @@ do
         end)
         if id then controls[id] = { get = function() return target[field] end, set = set } end
         register(line, name, parent)
+        return line
     end
 
     local function fieldHead(holder, text)
@@ -2426,7 +2505,7 @@ do
         head.Activated:Connect(function() drop.Visible = not drop.Visible repaint() end)
         if id then controls[id] = { get = function() return target[field] end, set = set } end
         register(holder, name, parent)
-        return refresh
+        return refresh, holder
     end
 
     -- dropdown of booleans in one table: every option toggles a key (hitbox lists)
@@ -2485,6 +2564,7 @@ do
             }
         end
         register(holder, name, parent)
+        return holder
     end
 
     local function colorPicker(parent, id, name, target, field)
@@ -2531,6 +2611,7 @@ do
             end,
         }
         register(holder, name, parent)
+        return holder
     end
 
     local function action(parent, name, fn)
@@ -2545,7 +2626,8 @@ do
     local box = section(left, "SILENT AIM")
     feature(box, "silent", "silent aim")
     feature(box, "autoshoot", "auto shoot")
-    slider(box, "aim.interval", "shot interval", NOIR_CFG.autoshoot, "interval", 0.05, 0.5, 2, "s")
+    depends(slider(box, "aim.interval", "shot interval", NOIR_CFG.autoshoot, "interval", 0.05, 0.5, 2, "s"),
+        function() return NOIR_FLAGS.autoshoot end)
     feature(box, "wall", "auto wall")
     check(box, "aim.visible", "visible only", function() return SETTINGS.visibleOnly end,
         function(v) SETTINGS.visibleOnly = v repaint() end)
@@ -2556,32 +2638,46 @@ do
     choice(box, "aim.prefer", "prefer", SETTINGS, "prefer", { "head", "chest", "stomach", "arms", "legs" })
     slider(box, "aim.fov", "fov", SETTINGS, "maxAngle", 1, 180, 0, " deg")
     feature(box, "fovcircle", "fov circle")
-    colorPicker(box, "aim.circlecolor", "circle color", SETTINGS, "circleColor")
+    depends(colorPicker(box, "aim.circlecolor", "circle color", SETTINGS, "circleColor"),
+        function() return NOIR_FLAGS.fovcircle end)
     box = section(right, "MULTIPOINT")
     check(box, "aim.multipoint", "multipoints", function() return SETTINGS.multipoint end,
         function(v) SETTINGS.multipoint = v repaint() end)
-    multiChoice(box, "aim.hitbox", "hitboxes", SETTINGS.hitbox, MP_ORDER)
-    slider(box, "aim.size.head", "head size", SETTINGS.size, "head", 0, 100, 0, "%")
-    slider(box, "aim.size.chest", "chest size", SETTINGS.size, "chest", 0, 100, 0, "%")
-    slider(box, "aim.size.stomach", "stomach size", SETTINGS.size, "stomach", 0, 100, 0, "%")
-    slider(box, "aim.size.arms", "arms size", SETTINGS.size, "arms", 0, 100, 0, "%")
-    slider(box, "aim.size.legs", "legs size", SETTINGS.size, "legs", 0, 100, 0, "%")
+    depends(multiChoice(box, "aim.hitbox", "hitboxes", SETTINGS.hitbox, MP_ORDER),
+        function() return SETTINGS.multipoint end)
+    depends(slider(box, "aim.size.head", "head size", SETTINGS.size, "head", 0, 100, 0, "%"),
+        function() return SETTINGS.multipoint end)
+    depends(slider(box, "aim.size.chest", "chest size", SETTINGS.size, "chest", 0, 100, 0, "%"),
+        function() return SETTINGS.multipoint end)
+    depends(slider(box, "aim.size.stomach", "stomach size", SETTINGS.size, "stomach", 0, 100, 0, "%"),
+        function() return SETTINGS.multipoint end)
+    depends(slider(box, "aim.size.arms", "arms size", SETTINGS.size, "arms", 0, 100, 0, "%"),
+        function() return SETTINGS.multipoint end)
+    depends(slider(box, "aim.size.legs", "legs size", SETTINGS.size, "legs", 0, 100, 0, "%"),
+        function() return SETTINGS.multipoint end)
 
     left, right = tab("trigger")
     box = section(left, "TRIGGER BOT")
     feature(box, "trigger", "trigger bot")
     box = section(right, "TIMING")
-    slider(box, "trigger.delay", "delay", NOIR_CFG.trigger, "delay", 0, 0.5, 2, "s")
-    slider(box, "trigger.interval", "interval", NOIR_CFG.trigger, "interval", 0.05, 0.5, 2, "s")
-    slider(box, "trigger.range", "range", NOIR_CFG.trigger, "maxRange", 50, 1000, 0, " st")
-    multiChoice(box, "trigger.hitbox", "hitboxes", NOIR_CFG.trigger.hitbox, MP_ORDER)
+    depends(slider(box, "trigger.delay", "delay", NOIR_CFG.trigger, "delay", 0, 0.5, 2, "s"),
+        function() return NOIR_FLAGS.trigger end)
+    depends(slider(box, "trigger.interval", "interval", NOIR_CFG.trigger, "interval", 0.05, 0.5, 2, "s"),
+        function() return NOIR_FLAGS.trigger end)
+    depends(slider(box, "trigger.range", "range", NOIR_CFG.trigger, "maxRange", 50, 1000, 0, " st"),
+        function() return NOIR_FLAGS.trigger end)
+    depends(multiChoice(box, "trigger.hitbox", "hitboxes", NOIR_CFG.trigger.hitbox, MP_ORDER),
+        function() return NOIR_FLAGS.trigger end)
 
     left, right = tab("visuals")
     box = section(left, "PLAYERS")
     feature(box, "esp", "player esp")
-    slider(box, "esp.distance", "max distance", NOIR_CFG.esp, "maxDistance", 100, 3000, 0, " st")
-    slider(box, "esp.danger", "danger distance", NOIR_CFG.esp, "dangerDistance", 0, 200, 0, " st")
-    colorPicker(box, "esp.color", "esp color", NOIR_CFG.esp, "color")
+    depends(slider(box, "esp.distance", "max distance", NOIR_CFG.esp, "maxDistance", 100, 3000, 0, " st"),
+        function() return NOIR_FLAGS.esp end)
+    depends(slider(box, "esp.danger", "danger distance", NOIR_CFG.esp, "dangerDistance", 0, 200, 0, " st"),
+        function() return NOIR_FLAGS.esp end)
+    depends(colorPicker(box, "esp.color", "esp color", NOIR_CFG.esp, "color"),
+        function() return NOIR_FLAGS.esp end)
     box = section(right, "WORLD")
     feature(box, "bomb", "bomb esp")
     feature(box, "noflash", "anti flash")
@@ -2590,12 +2686,14 @@ do
     left, right = tab("world")
     box = section(left, "CAMERA")
     feature(box, "fov", "custom fov")
-    slider(box, "world.fov", "fov", NOIR_CFG.world, "fov", 70, 120, 0, " deg")
+    depends(slider(box, "world.fov", "fov", NOIR_CFG.world, "fov", 70, 120, 0, " deg"),
+        function() return NOIR_FLAGS.fov end)
     box = section(right, "LIGHTING")
     feature(box, "fullbright", "fullbright")
     feature(box, "nofog", "no fog")
     feature(box, "time", "time of day")
-    slider(box, "world.hour", "hour", NOIR_CFG.world, "hour", 0, 24, 1, "h")
+    depends(slider(box, "world.hour", "hour", NOIR_CFG.world, "hour", 0, 24, 1, "h"),
+        function() return NOIR_FLAGS.time end)
 
     left, right = tab("misc")
     box = section(left, "MOVEMENT")
@@ -2603,25 +2701,30 @@ do
     feature(box, "strafe", "auto strafe")
     feature(box, "edgejump", "edge jump")
     feature(box, "jumpbug", "jump bug")
+    feature(box, "edgebug", "edge bug")
+    feature(box, "pixelsurf", "pixel surf")
+    feature(box, "slowwalk", "slow walk")
     box = section(left, "WEAPON")
     feature(box, "reload", "auto reload")
-    slider(box, "reload.min", "reload below", NOIR_CFG.reload, "minRounds", 1, 10, 0)
+    depends(slider(box, "reload.min", "reload below", NOIR_CFG.reload, "minRounds", 1, 10, 0),
+        function() return NOIR_FLAGS.reload end)
     box = section(left, "BOMB")
     feature(box, "autoplant", "auto plant")
     feature(box, "autodefuse", "auto defuse")
     box = section(right, "BUY")
     feature(box, "autobuy", "auto buy")
     local buy = NOIR_CFG.buy
-    choice(box, "buy.primary", "primary", buy, "primary", {
+    depends(select(2, choice(box, "buy.primary", "primary", buy, "primary", {
         "none", "AK-47", "M4A4", "M4A1-S", "AWP", "SSG 08", "SG 553", "AUG", "Galil AR", "FAMAS",
         "MAC-10", "MP9", "MP7", "P90", "UMP-45", "Nova", "XM1014", "MAG-7", "Negev",
-    })
-    choice(box, "buy.secondary", "pistol", buy, "secondary", {
+    })), function() return NOIR_FLAGS.autobuy end)
+    depends(select(2, choice(box, "buy.secondary", "pistol", buy, "secondary", {
         "none", "Glock-18", "USP-S", "P2000", "P250", "Five-SeveN", "Tec-9", "CZ75-Auto", "Desert Eagle", "R8 Revolver",
-    })
+    })), function() return NOIR_FLAGS.autobuy end)
     for _, item in { { "he", "HE grenade" }, { "flash", "flashbang" }, { "smoke", "smoke grenade" }, { "molotov", "molotov" }, { "zeus", "zeus" } } do
         local key = item[1]
-        check(box, "buy." .. key, item[2], function() return buy[key] end, function(v) buy[key] = v repaint() end)
+        depends(check(box, "buy." .. key, item[2], function() return buy[key] end,
+            function(v) buy[key] = v repaint() end), function() return NOIR_FLAGS.autobuy end)
     end
 
     left, right = tab("settings")
@@ -2757,13 +2860,14 @@ do
         local shown, hits = {}, {}
         for _, entry in entries do
             local match = query == "" or string.find(entry.text, query, 1, true) ~= nil
-            entry.frame.Visible = match
-            if match then
+            entry.frame:SetAttribute("search", match)
+            if match and entry.frame:GetAttribute("dep") ~= false then
                 shown[entry.box] = true
                 hits[sectionTab[entry.box]] = true
             end
         end
-        for box in sectionTab do box.Visible = query == "" or shown[box] == true end
+        for box in sectionTab do box:SetAttribute("search", query == "" or shown[box] == true) end
+        repaint()
         if query ~= "" and not hits[current] then
             for _, name in tabOrder do
                 if hits[name] then select(name) break end
