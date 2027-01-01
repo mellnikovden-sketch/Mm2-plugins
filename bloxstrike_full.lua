@@ -13,41 +13,26 @@
 -- every tunable in one place, the menu edits these live
 local NOIR_CFG = {
 	aim = {
-		prefer = "head",    -- hitbox group tried first: head chest stomach arms legs
+		aimPart = "Head",   -- "Head" or "UpperTorso"
 		maxAngle = 90,      -- degrees from your crosshair
 		visibleOnly = true, -- skips enemies behind walls
-		multipoint = false, -- also tries points on the hitbox edges
-		hitbox = { head = true, chest = true, stomach = false, arms = false, legs = false },
-		size = { head = 65, chest = 60, stomach = 60, arms = 55, legs = 55 }, -- % of the hitbox, shitaro values
+		multipoint = false, -- also try other bones and part edges when the chosen bone is covered
+		pointScale = 0.7,   -- 0 = part center only, 1 = part edge
+		target = "crosshair", -- "crosshair", "distance" or "health"
+		minDamage = 0,     -- 0 = off; a lethal hit always counts
+		-- hitbox groups that multipoints may use (the preferred bone is always tried)
+		head = true, chest = true, stomach = true, arms = true, legs = true,
 		circleColor = Color3.new(1, 1, 1),
 	},
 	autoshoot = { interval = 0.1, scanInterval = 0.03 },
-	trigger = { delay = 0.08, interval = 0.1, maxRange = 500,
-		hitbox = { head = true, chest = true, stomach = true, arms = true, legs = false } },
+	trigger = { delay = 0.08, interval = 0.1, maxRange = 500 },
 	esp = { maxDistance = 1500, dangerDistance = 60, scanInterval = 0.2, defaultMaxHealth = 100,
-		color = Color3.new(1, 1, 1), boxes = true, names = true, distance = true, health = true, arrows = true, gem = true },
+		color = Color3.new(1, 1, 1) },
 	reload = { minRounds = 1, cooldown = 0.8 }, -- minRounds 1 = reload on empty magazine
-	world = { fov = 90, hour = 12, thirdDistance = 10, crossSize = 10, crossGap = 6,
-        crossThickness = 2, crossColor = Color3.new(1, 1, 1), exposure = 0,
-        bloomIntensity = 1, bloomSize = 24, bloomThreshold = 2,
-        ccBrightness = 0, ccContrast = 0, ccSaturation = 0, ccTint = Color3.new(1, 1, 1) },
+	world = { fov = 90, hour = 12 },
 	buy = { primary = "AK-47", secondary = "none", zeus = false, he = true, flash = true, smoke = true, molotov = true },
 }
 local SETTINGS = NOIR_CFG.aim
-
--- multipoint hitbox groups: prefer first, then this order (structure from shitaro)
-local MP_ORDER = { "head", "chest", "stomach", "arms", "legs" }
-local MP_GROUPS = {
-	head = { "Head" },
-	chest = { "UpperTorso" },
-	stomach = { "LowerTorso" },
-	arms = { "LeftUpperArm", "RightUpperArm", "LeftLowerArm", "RightLowerArm", "LeftHand", "RightHand" },
-	legs = { "LeftUpperLeg", "RightUpperLeg", "LeftLowerLeg", "RightLowerLeg", "LeftFoot", "RightFoot" },
-}
-local MP_OF = {} -- body part name -> hitbox group
-for group, parts in MP_GROUPS do
-	for _, name in parts do MP_OF[name] = group end
-end
 
 -- ===== Noir Auto Wall: shared by silent aim and triggerbot =====
 local NOIR_WALL = { nextShot = 0 } -- shared by trigger and auto shoot
@@ -55,10 +40,9 @@ local NOIR_WALL = { nextShot = 0 } -- shared by trigger and auto shoot
 local NOIR_FLAGS = {
     silent = false, autoshoot = false, wall = false, trigger = false,
     esp = false, bomb = false, noflash = false, nosmoke = false,
-    bhop = false, strafe = false, edgejump = false, jumpbug = false,
-    reload = false, autoplant = false, autodefuse = false,
+    bhop = false, reload = false, autoplant = false, autodefuse = false,
     norecoil = false, nospread = false, fovcircle = false, autobuy = false,
-    fov = false, fullbright = false, nofog = false, time = false, thirdperson = false, crosshair = false, exposure = false, bloom = false, colorcorrection = false,
+    fov = false, fullbright = false, nofog = false, time = false,
 }
 local NOIR_HOOKS = {} -- flag name -> function(value), runs on toggle
 
@@ -133,16 +117,16 @@ local function noirPierce(origin, offset, params, isTarget, penetration)
 
     for _ = 1, 40 do
         local left = (finish - from):Dot(direction)
-        if left <= 0 then return true, nil end
+        if left <= 0 then return true, nil, next(used) ~= nil end
         local hit = workspace:Raycast(from, direction * left, forward) -- OK
-        if not hit then return true, nil end
+        if not hit then return true, nil, next(used) ~= nil end
 
         local part = hit.Instance
         forward:AddToFilter(part) -- OK
         if not noirIgnored(part) then
             local node = part
             while node and node ~= workspace do
-                if isTarget(node) then return true, node end
+                if isTarget(node) then return true, node, next(used) ~= nil end
                 node = node.Parent
             end
             if not NOIR_FLAGS.wall or not penetration then return false end
@@ -270,14 +254,12 @@ do
         local e = { title = title, ghost = 1, meters = -1, hpShown = -1 }
         e.box = make("Frame", gui, { BackgroundTransparency = 1, Visible = false })
         local stroke = make("UIStroke", e.box, { Thickness = 2, Color = Color3.new(1, 1, 1) })
-        e.stroke = stroke
         e.gradient = make("UIGradient", stroke, { Color = CALM })
 
         local back = make("Frame", e.box, {
             BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(15, 15, 20),
             Position = UDim2.new(0, -8, 0, 0), Size = UDim2.new(0, 4, 1, 0),
         })
-        e.healthBack = back
         local function fill(color)
             return make("Frame", back, {
                 BorderSizePixel = 0, BackgroundColor3 = color,
@@ -387,7 +369,7 @@ do
             e.arrow.Position = UDim2.fromOffset(point.X, point.Y)
             e.arrow.Rotation = math.deg(math.atan2(dir.Y, dir.X)) + 90 -- glyph points up at 0
             e.arrow.TextColor3 = tint
-            e.box.Visible, e.arrow.Visible = false, CONFIG.arrows
+            e.box.Visible, e.arrow.Visible = false, true
             return
         end
 
@@ -398,11 +380,6 @@ do
         e.box.Position = UDim2.fromOffset(center.X - w / 2, top.Y)
         e.box.Size = UDim2.fromOffset(w, h)
         e.box.Visible, e.arrow.Visible = true, false
-        e.stroke.Enabled = CONFIG.boxes
-        e.healthBack.Visible = CONFIG.health
-        e.hp.Visible = CONFIG.health
-        e.name.Visible = CONFIG.names or CONFIG.distance
-        e.gem.Visible = CONFIG.gem
 
         e.gradient.Color = danger and DANGER or CALM
         e.gradient.Rotation = (now * 140) % 360
@@ -420,10 +397,10 @@ do
         e.bar.Size = UDim2.fromScale(1, ratio)
 
         local meters = math.floor(distance * 0.28)
-        e.meters = meters
-        local title = CONFIG.names and e.title or ""
-        local range = CONFIG.distance and (tostring(meters) .. "m") or ""
-        e.name.Text = title .. (title ~= "" and range ~= "" and " · " or "") .. range
+        if meters ~= e.meters then
+            e.meters = meters
+            e.name.Text = e.title .. " · " .. meters .. "m"
+        end
         local hp = math.floor(health + 0.5)
         if hp ~= e.hpShown then
             e.hpShown = hp
@@ -733,15 +710,7 @@ task.spawn(function()
         if not camera then return false end
         params.FilterDescendantsInstances = rayIgnore()
         local _, target = noirPierce(camera.CFrame.Position, camera.CFrame.LookVector * CONFIG.maxRange, params,
-            function(node)
-                if node:IsA("BasePart") then
-                    local group = MP_OF[node.Name]
-                    if not group or CONFIG.hitbox[group] ~= true then return false end
-                    local model = node:FindFirstAncestorOfClass("Model")
-                    return model ~= nil and isEnemy(model)
-                end
-                return node:IsA("Model") and isEnemy(node)
-            end, penetration)
+            function(node) return node:IsA("Model") and isEnemy(node) end, penetration)
         return target ~= nil
     end
 
@@ -790,7 +759,7 @@ task.spawn(function()
 end)
 -- ===== end of Noir Triggerbot =====
 
--- ===== Noir Input: bhop, auto strafe, edge jump, jump bug + defuse anchor, one SampleInput hook =====
+-- ===== Noir Input: bhop + defuse anchor, one SampleInput hook =====
 task.spawn(function()
     -- Stop: getgenv().NoirBhop.unload()
     local ReplicatedStorage = game:GetService("ReplicatedStorage") -- OK
@@ -866,69 +835,17 @@ task.spawn(function()
     end
 
     local original = character.SampleInput
-    local lastYaw, landing = nil, false
-    local edge = RaycastParams.new()
-    edge.FilterType = Enum.RaycastFilterType.Exclude
-    edge.IgnoreWater = true
-
     local function sample(self, context, ...)
         local input = original(self, context, ...)
         if type(input) ~= "table" or not self then return input end
         local move = typeof(input.Move) == "Vector2" and input.Move or Vector2.zero
         local jump = self.JumpInputDown == true
         local state = (context and context.State) or self.MovementState
-        if type(state) == "table" then
-            local ground = state.OnGround == true
-            local velocity = typeof(state.Velocity) == "Vector3" and state.Velocity or Vector3.zero
+        if NOIR_FLAGS.bhop and jump and type(state) == "table" then
             local buttons = tonumber(input.Buttons) or 0
-            local changed = false
-            local root = typeof(self.HumanoidRootPart) == "Instance"
-                and self.HumanoidRootPart:IsA("BasePart") and self.HumanoidRootPart or nil
-
-            -- auto strafe: wish sideways into the mouse turn while airborne
-            local yaw = tonumber(input.LookYaw)
-            if yaw then
-                local delta = if lastYaw then yaw - lastYaw else 0
-                if delta > math.pi then delta -= 2 * math.pi elseif delta < -math.pi then delta += 2 * math.pi end
-                lastYaw = yaw
-                if NOIR_FLAGS.strafe and not ground and not NOIR_ANCHOR.on and math.abs(delta) > 0.0005 then
-                    input.Move = Vector2.new(delta < 0 and 1 or -1, 0) -- mouse right = yaw down = wish right
-                end
-            end
-
-            -- edge jump: leave a ledge with a jump instead of a fall
-            if NOIR_FLAGS.edgejump and ground and root and not NOIR_ANCHOR.on
-                and bit32.band(buttons, jumpBit) == 0 then
-                local flat = Vector3.new(velocity.X, 0, velocity.Z)
-                if flat.Magnitude > 4 then
-                    edge.FilterDescendantsInstances = { root:FindFirstAncestorOfClass("Model") or root }
-                    local ahead = root.Position + flat.Unit * math.clamp(flat.Magnitude * 0.025, 1.2, 3)
-                    if not workspace:Raycast(ahead + Vector3.new(0, 2, 0), Vector3.new(0, -6, 0), edge) then
-                        buttons, changed = bit32.bor(buttons, jumpBit), true
-                    end
-                end
-            end
-
-            -- jump bug: jump on the landing tick of a fall
-            if NOIR_FLAGS.jumpbug and root and not NOIR_ANCHOR.on then
-                if ground then
-                    if landing then
-                        buttons, changed = bit32.bor(buttons, jumpBit), true
-                        landing = false
-                    end
-                elseif velocity.Y < -1 then
-                    edge.FilterDescendantsInstances = { root:FindFirstAncestorOfClass("Model") or root }
-                    landing = workspace:Raycast(root.Position,
-                        Vector3.new(0, math.min(-velocity.Y * 0.05 + 2, 4), 0), edge) ~= nil
-                end
-            end
-
-            -- bhop: press on the ground, release in the air: a fresh press every landing
-            if NOIR_FLAGS.bhop and jump then
-                buttons = ground and bit32.bor(buttons, jumpBit) or bit32.band(buttons, bit32.bnot(jumpBit))
-                changed = true
-            end
-            if changed then input.Buttons = buttons end
+            -- press on the ground, release in the air: a fresh press every landing
+            input.Buttons = state.OnGround == true and bit32.bor(buttons, jumpBit)
+                or bit32.band(buttons, bit32.bnot(jumpBit))
         end
         anchor(self, state, input, move, jump)
         return input
@@ -1102,87 +1019,115 @@ local function listEnemies(): { Model }
 	return enemies
 end
 
--- points on the hitbox edges: +-X/+-Y for head and torso, +-longest axis for limbs (math from shitaro)
-local function edgePoints(part: BasePart, group: string): { Vector3 }
-	local scale = math.clamp(tonumber(SETTINGS.size[group]) or 0, 0, 100) / 100
-	if scale <= 0 then return {} end
-	local size = part.Size
-	local hx = math.max(size.X * 0.5 - 0.05, 0) * scale
-	local hy = math.max(size.Y * 0.5 - 0.05, 0) * scale
-	local hz = math.max(size.Z * 0.5 - 0.05, 0) * scale
-	local cf = part.CFrame
-	local points = {}
-	if group == "arms" or group == "legs" then
-		local axis = if hy >= hx and hy >= hz then Vector3.new(0, hy, 0)
-			elseif hx >= hz then Vector3.new(hx, 0, 0)
-			else Vector3.new(0, 0, hz)
-		if axis.Magnitude > 0.001 then
-			points[1] = cf:PointToWorldSpace(axis)
-			points[2] = cf:PointToWorldSpace(-axis)
-		end
-	else
-		if hx > 0.001 then
-			points[1] = cf:PointToWorldSpace(Vector3.new(hx, 0, 0))
-			points[2] = cf:PointToWorldSpace(Vector3.new(-hx, 0, 0))
-		end
-		if hy > 0.001 then
-			points[3] = cf:PointToWorldSpace(Vector3.new(0, hy, 0))
-			points[4] = cf:PointToWorldSpace(Vector3.new(0, -hy, 0))
-		end
-	end
-	return points
-end
+local HITBOXES = {
+	{ "head", { "Head" } },
+	{ "chest", { "UpperTorso" } },
+	{ "stomach", { "LowerTorso" } },
+	{ "arms", { "LeftUpperArm", "RightUpperArm", "LeftLowerArm", "RightLowerArm" } },
+	{ "legs", { "LeftUpperLeg", "RightUpperLeg", "LeftLowerLeg", "RightLowerLeg" } },
+}
 
-local function directionToEnemy(origin: Vector3, look: Vector3, range: number, penetration: number): Vector3?
-	sightParams.FilterDescendantsInstances = game_.rayIgnore()
-	local bestDirection: Vector3? = nil
-	local bestAngle = math.rad(SETTINGS.maxAngle)
-	local budget = 40 -- raycasts per scan, same cap shitaro uses
-
-	local function tryPoint(enemy: Model, position: Vector3): boolean
-		local offset = position - origin
-		local distance = offset.Magnitude
-		if distance <= 0.1 or distance > range then return false end
-		local angle = look:Angle(offset)
-		if angle >= bestAngle then return false end
-		if SETTINGS.visibleOnly then
-			if budget <= 0 then return false end
-			budget -= 1
-			local reached = noirPierce(origin, offset, sightParams,
-				function(node) return node == enemy end, penetration)
-			if not reached then return false end
-		end
-		bestDirection, bestAngle = offset.Unit, angle
+-- estimated damage of one hit against the wanted minimum (formula as in shitaro)
+local function dealsEnough(props: any, enemy: any, partName: string, distance: number, wallbang: boolean): boolean
+	if SETTINGS.minDamage <= 0 then
 		return true
 	end
-
-	-- prefer group first, then the enabled hitboxes in MP_ORDER; empty list falls back to prefer
-	local groups = {}
-	local prefer = if MP_GROUPS[SETTINGS.prefer] then SETTINGS.prefer else "head"
-	if SETTINGS.hitbox[prefer] == true then groups[1] = prefer end
-	for _, group in MP_ORDER do
-		if group ~= prefer and SETTINGS.hitbox[group] == true then
-			groups[#groups + 1] = group
-		end
+	local perPart = props and props.DamagePerPart -- VERIFY: print(weapon.Properties.DamagePerPart)
+	local base = type(perPart) == "table" and tonumber(perPart[partName])
+	if not base then
+		return true -- unknown weapon data: do not block the shot
 	end
-	if #groups == 0 then groups[1] = prefer end
+	local owner = game:GetService("Players"):GetPlayerFromCharacter(enemy) or enemy
+	local damage = base * (tonumber(props.RangeModifier) or 1) ^ (distance / 100)
+	if wallbang then
+		damage *= tonumber(props.WallbangMultiplier) or 1
+	end
+	local armor = tonumber(owner:GetAttribute("Armor")) or tonumber(enemy:GetAttribute("Armor")) or 0
+	local helmet = owner:GetAttribute("Helmet") or owner:GetAttribute("HasHelmet")
+	if armor > 0 and (partName ~= "Head" or helmet) then
+		local reduced = damage * math.clamp(tonumber(props.ArmorPenetration) or 1, 0, 1)
+		if (damage - reduced) * 0.5 > armor then
+			reduced = damage - armor * 2
+		end
+		damage = reduced
+	end
+	local health = tonumber(owner:GetAttribute("Health")) or tonumber(enemy:GetAttribute("Health")) or 100
+	return damage >= math.min(SETTINGS.minDamage, health)
+end
 
-	for _, enemy in listEnemies() do
-		local done = false
-		for _, group in groups do
-			for _, name in MP_GROUPS[group] do
+-- first point of the enemy a bullet can reach: chosen bone first, then the rest
+local function reachablePoint(enemy: any, main: BasePart, origin: Vector3, range: number, penetration: number, props: any): Vector3?
+	local function isEnemyNode(node) return node == enemy end
+	local function try(point: Vector3, part: BasePart): Vector3?
+		local offset = point - origin
+		if offset.Magnitude <= 0.1 or offset.Magnitude > range then
+			return nil
+		end
+		local reached, wallbang = true, false
+		if SETTINGS.visibleOnly then
+			local _
+			reached, _, wallbang = noirPierce(origin, offset, sightParams, isEnemyNode, penetration)
+		end
+		if reached and dealsEnough(props, enemy, part.Name, offset.Magnitude, wallbang == true) then
+			return offset.Unit
+		end
+		return nil
+	end
+
+	local direction = try(main.Position, main)
+	if direction or not SETTINGS.multipoint then
+		return direction
+	end
+	local parts = { main }
+	for _, group in HITBOXES do
+		if SETTINGS[group[1]] then
+			for _, name in group[2] do
 				local part = enemy:FindFirstChild(name)
-				if part and part:IsA("BasePart") then
-					if tryPoint(enemy, part.Position) then done = true break end
-					if SETTINGS.multipoint then
-						for _, point in edgePoints(part, group) do
-							if tryPoint(enemy, point) then done = true break end
-						end
-						if done then break end
-					end
+				if part and part ~= main and part:IsA("BasePart") then
+					table.insert(parts, part)
 				end
 			end
-			if done then break end
+		end
+	end
+	for _, part in parts do
+		local center = part.Position
+		if part ~= main then
+			direction = try(center, part)
+			if direction then return direction end
+		end
+		-- edges as seen from the shooter: left, right, top
+		local side = (center - origin):Cross(Vector3.yAxis)
+		if side.Magnitude > 1e-3 then
+			side = side.Unit * (math.min(part.Size.X, part.Size.Z) / 2 * SETTINGS.pointScale)
+			local top = Vector3.yAxis * (part.Size.Y / 2 * SETTINGS.pointScale)
+			direction = try(center + side, part) or try(center - side, part) or try(center + top, part)
+			if direction then return direction end
+		end
+	end
+	return nil
+end
+
+local function directionToEnemy(origin: Vector3, look: Vector3, range: number, penetration: number, props: any): Vector3?
+	sightParams.FilterDescendantsInstances = game_.rayIgnore()
+	local bestDirection: Vector3? = nil
+	local maxAngle, bestScore = math.rad(SETTINGS.maxAngle), math.huge
+	for _, enemy in listEnemies() do
+		local part = enemy:FindFirstChild(SETTINGS.aimPart) or enemy.PrimaryPart
+		if part and part:IsA("BasePart") then
+			local angle = look:Angle(part.Position - origin)
+			local score = angle -- lower wins
+			if SETTINGS.target == "distance" then
+				score = (part.Position - origin).Magnitude
+			elseif SETTINGS.target == "health" then
+				score = tonumber(enemy:GetAttribute("Health")) or math.huge -- VERIFY: print(enemy:GetAttributes())
+				score = math.min(score, 1e6) + angle * 0.01
+			end
+			if angle < maxAngle and score < bestScore then
+				local direction = reachablePoint(enemy, part, origin, range, penetration, props)
+				if direction then
+					bestDirection, bestScore = direction, score
+				end
+			end
 		end
 	end
 	return bestDirection
@@ -1209,15 +1154,9 @@ end
 
 local originalCreate = game_.bullet.create
 local originalSend = shootPacket.Send
-local shot = { weapon = nil :: any, sequence = nil :: number?, aim = nil :: Vector3?,
-	muzzle = nil :: Vector3?, muzzleAt = 0, muzzleWeapon = nil :: any }
+local shot = { weapon = nil :: any, sequence = nil :: number?, aim = nil :: Vector3?, offset = Vector3.zero }
 
 local function redirectBullet(bullet: any, predicted: any): any
-	-- remember where the game spawns the bullet; auto shoot checks visibility from the same point
-	if predicted and typeof(predicted.Origin) == "Vector3" then
-		shot.muzzle, shot.muzzleAt = predicted.Origin, os.clock()
-		shot.muzzleWeapon = bullet and bullet.Weapon or nil
-	end
 	if not NOIR_FLAGS.silent then
 		shot.aim = nil
 		return predicted
@@ -1226,12 +1165,13 @@ local function redirectBullet(bullet: any, predicted: any): any
 	local weapon = bullet.Weapon
 	local look = camera.CFrame.LookVector
 	local origin = if predicted then predicted.Origin else camera.CFrame.Position
+	shot.offset = camera.CFrame:PointToObjectSpace(origin)
 	local spread = if predicted then lookFrame(look):VectorToObjectSpace(predicted.Direction) else nil
 
 	if shot.weapon ~= weapon or shot.sequence ~= weapon.ShotSeq then
 		shot.weapon, shot.sequence = weapon, weapon.ShotSeq
 		local wanted = directionToEnemy(origin, look, bullet.Properties.Range or 500,
-			tonumber(bullet.Properties.Penetration) or 0)
+			tonumber(bullet.Properties.Penetration) or 0, bullet.Properties)
 		if wanted and spread and bullet.Properties.BulletsPerShot == 1 then
 			wanted = aimThroughSpread(spread, wanted)
 		end
@@ -1307,11 +1247,8 @@ do
             if type(weapon.Rounds) ~= "number" or weapon.Rounds <= 0 then return end
 
             local props = weapon.Properties or {}
-            -- aim from where the bullet will spawn: the last muzzle the game reported, camera otherwise
-            local origin = if typeof(shot.muzzle) == "Vector3" and shot.muzzleWeapon == weapon
-                and os.clock() - shot.muzzleAt < 1 then shot.muzzle else camera.CFrame.Position
-            local target = directionToEnemy(origin, camera.CFrame.LookVector,
-                props.Range or 500, tonumber(props.Penetration) or 0)
+            local target = directionToEnemy(camera.CFrame:PointToWorldSpace(shot.offset), camera.CFrame.LookVector,
+                props.Range or 500, tonumber(props.Penetration) or 0, props)
             if not target then return end
 
             NOIR_WALL.nextShot = now + CONFIG.interval
@@ -1723,40 +1660,7 @@ do
             end
         end
     end
-    local bloomEffect, colorEffect
     local function world()
-        if NOIR_FLAGS.exposure then
-            force("exposure", Lighting, "ExposureCompensation", NOIR_CFG.world.exposure)
-        else
-            release("exposure")
-        end
-        if NOIR_FLAGS.bloom then
-            if not bloomEffect or not bloomEffect.Parent then
-                bloomEffect = Instance.new("BloomEffect")
-                bloomEffect.Name = "NoirBloom"
-                bloomEffect.Parent = Lighting
-            end
-            bloomEffect.Intensity = NOIR_CFG.world.bloomIntensity
-            bloomEffect.Size = NOIR_CFG.world.bloomSize
-            bloomEffect.Threshold = NOIR_CFG.world.bloomThreshold
-        elseif bloomEffect then
-            bloomEffect:Destroy()
-            bloomEffect = nil
-        end
-        if NOIR_FLAGS.colorcorrection then
-            if not colorEffect or not colorEffect.Parent then
-                colorEffect = Instance.new("ColorCorrectionEffect")
-                colorEffect.Name = "NoirColorCorrection"
-                colorEffect.Parent = Lighting
-            end
-            colorEffect.Brightness = NOIR_CFG.world.ccBrightness
-            colorEffect.Contrast = NOIR_CFG.world.ccContrast
-            colorEffect.Saturation = NOIR_CFG.world.ccSaturation
-            colorEffect.TintColor = NOIR_CFG.world.ccTint
-        elseif colorEffect then
-            colorEffect:Destroy()
-            colorEffect = nil
-        end
         if NOIR_FLAGS.fullbright then
             force("fullbright", Lighting, "Ambient", Color3.new(1, 1, 1))
             force("fullbright", Lighting, "OutdoorAmbient", Color3.new(1, 1, 1))
@@ -1816,1113 +1720,6 @@ do
         ring.Color = NOIR_CFG.aim.circleColor
         circle.Visible = true
     end
-
-    -- Shitaro-inspired forced crosshair; pure local UI, independently configurable.
-    local crossLines = {}
-    for i = 1, 4 do
-        local line = Instance.new("Frame")
-        line.AnchorPoint = Vector2.new(0.5, 0.5)
-        line.BorderSizePixel = 0
-        line.Visible = false
-        line.Parent = gui
-        crossLines[i] = line
-    end
-    local function drawCrosshair()
-        local cfg = NOIR_CFG.world
-        local length, gap, thickness = cfg.crossSize, cfg.crossGap, cfg.crossThickness
-        for i, line in ipairs(crossLines) do
-            line.Visible = NOIR_FLAGS.crosshair
-            if NOIR_FLAGS.crosshair then
-                local horizontal = i <= 2
-                local sign = (i == 1 or i == 3) and -1 or 1
-                local offset = sign * (gap + length / 2)
-                line.Size = UDim2.fromOffset(horizontal and length or thickness, horizontal and thickness or length)
-                line.Position = UDim2.new(0.5, horizontal and offset or 0, 0.5, horizontal and 0 or offset)
-                line.BackgroundColor3 = cfg.crossColor
-            end
-        end
-    end
-
-    -- Third person uses BloxStrike's perspective controller and Roblox zoom, as in Shitaro.
-    -- The camera system handles collisions; never offset CFrame every frame.
-    local HttpService = game:GetService("HttpService")
-    local weaponModels = optional(function()
-        return require(ReplicatedStorage.Controllers.Observers.Players.Components.CreateWeaponModel)
-    end)
-    local characterResolver = optional(function()
-        return require(ReplicatedStorage.Components.Common.CharacterResolver)
-    end)
-    local cameraBinding = "NoirThirdPerson_" .. tostring(math.random(1, 1000000000))
-    local savedCamera = nil
-
-    local function restoreCamera()
-        if not savedCamera then return end
-        local previous = savedCamera
-        savedCamera = nil
-        pcall(function()
-            -- Widen first, then restore the original range and mode.
-            localPlayer.CameraMaxZoomDistance = math.max(previous.max, previous.min, localPlayer.CameraMaxZoomDistance)
-            localPlayer.CameraMinZoomDistance = previous.min
-            localPlayer.CameraMaxZoomDistance = previous.max
-            localPlayer.CameraMode = previous.mode
-        end)
-    end
-    -- The original Shitaro third-person module follows verbatim. The adapter only
-    -- supplies its services, module dependencies and cleanup registry.
-    local thirdCleanup = {}
-    local thirdWorld = { third = false, third_dist = NOIR_CFG.world.thirdDistance }
-    local getups = getupvalues or (debug and debug.getupvalues)
-    local setup = setupvalue or (debug and debug.setupvalue)
-    local identityGet = getthreadidentity or getidentity
-    local identitySet = setthreadidentity or setidentity
-    local function plain(fn, ...)
-        if type(identitySet) ~= "function" then return pcall(fn, ...) end
-        local old
-        if type(identityGet) == "function" then
-            local ok, value = pcall(identityGet)
-            if ok and type(value) == "number" then old = value end
-        end
-        pcall(identitySet, 2)
-        local result = table.pack(pcall(fn, ...))
-        if old then pcall(identitySet, old) end
-        return table.unpack(result, 1, result.n)
-    end
-    local thirdLifetime = { shared = { fields = {} } }
-    thirdLifetime.teardown = function(fn) table.insert(thirdCleanup, fn) end
-    thirdLifetime.adopt = function(fn) table.insert(thirdCleanup, fn) end
-    thirdLifetime.upvalue = function(fn, index, replacement)
-        if type(getups) ~= "function" or type(setup) ~= "function" then return false end
-        local ok, values = pcall(getups, fn)
-        if not ok or type(values) ~= "table" then return false end
-        local original = values[index]
-        if not pcall(setup, fn, index, replacement) then return false end
-        table.insert(thirdCleanup, function()
-            local good, current = pcall(getups, fn)
-            if good and type(current) == "table" and current[index] == replacement then
-                pcall(setup, fn, index, original)
-            end
-        end)
-        return true
-    end
-    local thirdModules = {
-        tp_model = weaponModels,
-        char_resolver = characterResolver,
-        inventory = inventory,
-        weapon = optional(function() return require(ReplicatedStorage.Components.Weapon) end),
-        remotes = game_.remotes,
-        local_char = optional(function() return require(ReplicatedStorage.Controllers.CharacterController.LocalCharacter) end),
-        weapon_props = optional(function() return require(ReplicatedStorage.Components.Common.GetWeaponProperties) end),
-        vm_flash = optional(function()
-            return require(ReplicatedStorage.Components.Common.VFXLibary.CreateMuzzleFlash.Camera)
-        end),
-        emit_fx = optional(function()
-            return require(ReplicatedStorage.Components.Common.VFXLibary.CreateMuzzleFlash.EmitParticles)
-        end),
-    }
-    local D = {}
-    local thirdDependencies = {
-        b = { lp = localPlayer, http = HttpService, workspace = workspace, plain = plain, getups = getups,
-            host = gui.Parent, storage = ReplicatedStorage,
-            weak = function() return setmetatable({}, { __mode = "k" }) end,
-            module = function(root, ...)
-                local object = root
-                for _, name in ipairs({ ... }) do
-                    object = object and object:FindFirstChild(name)
-                end
-                if not object then return nil end
-                local ok, result = pcall(require, object)
-                return ok and result or nil
-            end,
-            reclaim = function() end },
-        q = { world = thirdWorld, misc = { hands = false }, white = Color3.new(1, 1, 1) },
-        f = { trim = function(list, count) for index = #list, count + 1, -1 do list[index] = nil end end },
-        a = thirdLifetime, j = thirdModules,
-    }
-    D.load = function(name) return thirdDependencies[name] end
-
-D.H=function()local j,h,b,K=D.load("b"),D.load("q"),D.load("a"),D.load("j");
-local S=h.world;
-local o=j.lp;
-local t=j.http;
-local G=j.workspace;
-local i=K.tp_model;
-local Y=K.char_resolver;
-local O=K.inventory;
-local T,x=K.remotes,K.vm_flash;
-local p=K.emit_fx;
-local A=Enum.CameraMode.LockFirstPerson;
-local M=Enum.CameraMode.Classic;
-local a=Enum.CameraType.Custom;
-local B=table.concat;
-local N=math.max;
-local I,R,n,E,d,w=type(i)=="table"and type(rawget(i,"ClearPlayerCache"))=="function",{},false,false,false;
-local P={};
-local function r(L)if type(L)~="string"then return nil;
-elseif  L==""then return nil;
-end;
-local Z,X=pcall(t.JSONDecode,t,L);
-if Z then
-    if type(X)=="table"then return X;
-end;
-end;
-return nil;
-end;
-local function t(L)if type(L)~="table"then return"";
-end;
-local Z={};
-for X,q in L,nil,nil do
-    local L=type(q)=="table"and q.Position or nil;
-    if type(L)=="table"then Z[X]=tostring(q.Sticker).."@"..tostring(L.Rotation)..","..tostring(L.X)..","..tostring(L.Y);
-else
-    Z[X]=tostring(type(q)=="table"and q.Sticker or q);
-end;
-end;
-return B(Z,";");
-end;
-local function L(Z)return B({tostring(Z.Identifier),tostring(Z.Name),tostring(Z.Skin),tostring(Z.Float),tostring(Z.StatTrack),tostring(Z.NameTag),t(Z.Stickers)},"|");
-end;
-local function t()local B={};
-for Z=1,3,1 do
-    local X=r(o:GetAttribute("Slot"..Z));
-    if X then
-        B[Z]=X;
-    end;
-end;
-return B;
-end;
-local function B()local Z;
-if type(Y)=="table"then if type(Y.getPlayerCharacter)=="function"then local X,q=pcall(Y.getPlayerCharacter,o);
-Z=if X then
-    if typeof(q)=="Instance"then q
-else
-    Z
-else
-    Z;
-else
-end;
-else
-end;
-Z=Z or o.Character;
-if Z then
-    if Z.Parent then
-        if Z:GetAttribute("Dead")~=true then
-            return Z;
-        end;
-    end;
-end;
-return nil;
-end;
-local Y=j.plain;
-local function Z(X,...)task.spawn(Y,X,...);
-end;
-local function X()if n then
-    n=false;
-    Y(i.ClearPlayerCache,o);
-end;
-table.clear(R);
-end;
-local function q(U)local z,J,y,f,k,g,Q=o:GetAttribute("CurrentEquipped"),o:GetAttribute("Slot1"),o:GetAttribute("Slot2"),o:GetAttribute("Slot3"),o:GetAttribute("Slot5"),o:GetAttribute("HasDefuseKit")==true or o:GetAttribute("HasRescueKit")==true,o:GetAttribute("Team");
-local c=U==R.char and J==R.s1 and y==R.s2 and f==R.s3 and k==R.s5 and g==R.kit and Q==R.team;
-if c then
-    if z==R.raw then
-        return;
-    end;
-end;
-R.char=U;
-R.raw=z;
-R.s1=J;
-R.s2=y;
-R.s3=f;
-R.s5=k;
-R.kit=g;
-R.team=Q;
-f=r(z);
-k,g=f and L(f)or nil,f~=nil and f.IsSuppressed==true;
-if c then
-    if n then
-        if k==R.sig then
-            if g==R.sup then
-                return;
-            end;
-            R.sup=g;
-            J,Q=Y(i.RefreshSuppressorState,o,f);
-            if J then
-                if Q then
-                    return;
-                end;
-            end;
-        end;
-    end;
-end;
-R.sig=k;
-R.sup=g;
-R.name=f and f.Name or nil;
-n=true;
-if f then
-    Z(i,o,f,t());
-else
-    Z(i.ClearPlayerCache,o);
-    Z(i.RefreshObjectiveKitHolster,o);
-    Z(i.RefreshBombHolster,o);
-end;
-end;
-local function t(i)local Y,r=o.Character,G.CurrentCamera;
-if Y then
-    if r then
-        if Y:GetAttribute("Dead")==true then
-            return;
-        elseif  o:GetAttribute("IsSpectating")==true then
-            return;
-        end;
-    else
-        return;
-    end;
-else
-    return;
-end;
-local G=r.CameraSubject;
-if r.CameraType~=a then
-    return;
-elseif  typeof(G)~="Instance"then return;
-elseif  not(G:IsDescendantOf(Y))then
-    return;
-end;
-G=i and N(tonumber(S.third_dist)or 10,0.5)or 0.5;
-if o.CameraMaxZoomDistance~=G then
-    o.CameraMaxZoomDistance=G;
-    o.CameraMinZoomDistance=G;
-elseif  o.CameraMinZoomDistance~=G then
-    o.CameraMaxZoomDistance=G;
-    o.CameraMinZoomDistance=G;
-end;
-G=i and M or A;
-if o.CameraMode~=G then
-    o.CameraMode=G;
-end;
-end;
-local function G()local i=type(O)=="table"and rawget(O,"peekCurrentEquippedForMovement")or nil;
-if type(i)~="function"then return"MuzzlePart";
-end;
-local Y,O=pcall(i);
-i=Y and type(O)=="table"and O.Properties or nil;
-if type(i)=="table"then if i.ShootingOptions=="Dual"then return O.ShootingHand=="Left"and"MuzzlePartL"or"MuzzlePartR";
-end;
-end;
-return"MuzzlePart";
-end;
-P.on=function()local i=n and S.third==true;
-return i;
-end;
-P.name=function()if n then
-    if S.third then
-        return R.name;
-    end;
-end;
-return nil;
-end;
-P.model=function()if n then
-    if not(S.third)then
-        return nil;
-    end;
-else
-    return nil;
-end;
-local i=R.char;
-local Y=i and(i:FindFirstChild("WeaponModel"));
-i=Y and(Y:FindFirstChild("Equipped"));
-if i then
-    if i:IsA("Model")then
-        return i;
-    end;
-end;
-return nil;
-end;
-P.muzzle=function(i)local Y=P.model();
-local O=Y and(Y:FindFirstChild("Interactables"));
-if not(O)then
-    return nil;
-end;
-Y=O:FindFirstChild(i or G());
-if Y then
-    if Y:IsA("BasePart")then
-        return Y;
-    end;
-end;
-Y=O:FindFirstChild("MuzzlePart");
-if Y then
-    if Y:IsA("BasePart")then
-        return Y;
-    end;
-end;
-return nil;
-end;
-P.step=function()local G=S.third==true;
-local i=G~=d or G and S.third_dist~=w;
-if i then
-    local Y;
-    Y,d=S.third_dist,G;
-    w=Y;
-    t(G);
-end;
-if not(I)then
-    return;
-end;
-i=G and B()or nil;
-if not i then
-    if n then
-        X();
-    elseif  next(R)~=nil then
-        X();
-    end;
-    return;
-end;
-q(i);
-end;
-h=K.weapon;
-K=type(h)=="table"and b.shared.fields[h]or nil;
-local G,i=K and K.shoot or(type(h)=="table"and rawget(h,"shoot")or nil),j.getups;
-if type(x)=="function"and type(p)=="function"and type(G)=="function"and type(i)=="function"then K,j=pcall(i,G);
-if K and type(j)=="table"then for h,Y in j,nil,nil do
-    if Y==x then
-        b.upvalue(G,h,function(j,h,...)if not(E)then
-            if n then
-                if S.third then
-                    if typeof(j)=="Instance"then if type(h)=="string"then local S=P.muzzle(j.Name);
-                    local Y=S and(S:FindFirstChild(h));
-                    if Y then
-                        pcall(p,Y);
-                    end;
-                end;
-            end;
-        end;
-    end;
-end;
-return x(j,h,...);
-end);
-break;
-end;
-end;
-end;
-end;
-i=type(T)=="table"and T.VFX or nil;
-G=type(i)=="table"and i.CreateCharacterMuzzleFlash or nil;
-if type(G)=="table"then if type(G.Listen)=="function"then K,T=pcall(G.Listen,function(j)if type(j)=="table"then if j.UserId==o.UserId then
-    E=true;
-end;
-end;
-end);
-if K then
-    if type(T)=="function"then b.adopt(T);
-end;
-end;
-end;
-end;
-b.teardown(function()if I then
-    X();
-end;
-if d then
-    d=false;
-    t(false);
-end;
-end);
-return P;
-end;
-D.I=function()local j=D.load("b");
-local h,b,K,S,o=D.load("q"),D.load("f"),D.load("a"),D.load("j"),D.load("H");
-local t=h.world;
-local G=h.misc;
-local i=j.workspace;
-local Y=j.host;
-local O=S.local_char;
-local T=S.weapon_props;
-local S=b.trim;
-local b=table.clear;
-local x=Enum.Material.ForceField;
-local p=Enum.HighlightDepthMode.Occluded;
-local A,M=h.white,{forcefield=x};
-M.neon=Enum.Material.Neon;
-M.metal=Enum.Material.Metal;
-M.chrome=Enum.Material.Glass;
-local h,a,B,N={HumanoidRootPart=true,Camera=true,ViewmodelLight=true,MuzzlePart=true},{SurfaceGui=1,BillboardGui=1,Beam=1,Trail=1,Highlight=1,PointLight=1,SpotLight=1,SurfaceLight=1,Smoke=1,Fire=1,Sparkles=1,ParticleEmitter=2,Decal=3},{Shirt="ShirtTemplate",Pants="PantsTemplate"},{WeaponModel=true,WeaponAttachments=true};
-local I=NumberSequence.new(1);
-local R=j.weak();
-local n=j.weak();
-local E=j.weak();
-local d=j.weak();
-local w=j.weak();
-local P=j.weak();
-local r,L,Z,X,q=j.weak(),{},{},{};
-local U,z,J=true,0,{};
-local function y(f)local k=J[f];
-if k then
-    return k;
-end;
-k=nil;
-if type(T)=="function"then local g,Q=pcall(T,f);
-k=if g then
-    if type(Q)=="table"then Q
-else
-    k
-else
-    k;
-else
-end;
-if k then
-else
-    local T=j.module(j.storage,"Database","Custom","Weapons",f);
-    k=if type(T)=="table"then T
-else
-    k;
-end;
-j.reclaim();
-local j="other";
-if k then
-    local T,g,Q=k.Class,k.MuzzleType,k.Type;
-    j=if T=="Melee"then"knife"else if T=="Grenade"then"grenades"else if T=="C4"then"bomb"else if T=="Weapon"then if g=="Sniper"then"snipers"else if g=="ShotGun"then"shotguns"else if g=="MachineGun"then"machine guns"else if Q=="Pistol"and g~="Zeus x27"then"pistols"else if Q=="Rifle"then"rifles"else if Q=="SMG"then"smgs"else j
-else
-    j;
-else
-end;
-if k then
-    J[f]=j;
-end;
-return j;
-end;
-local function j(T,J)local f=T.Name;
-if f=="Left Arm"then return true;
-elseif  f=="Right Arm"then return true;
-elseif  f=="Glove"then return true;
-elseif  f=="Sleeve"then return true;
-end;
-local k=T.Parent;
-while k and k~=J do
-    f=k.Name;
-    if f=="Left Arm"then return true;
-elseif  f=="Right Arm"then return true;
-elseif  f=="Arms"then return true;
-end;
-k=k.Parent;
-end;
-return false;
-end;
-local function T(J,f)local k=J.Parent;
-while k and k~=f do
-    if N[k.Name]then
-        if k.Parent==f then
-            return true;
-        end;
-    end;
-    k=k.Parent;
-end;
-return false;
-end;
-local function N()local J=i.CurrentCamera;
-if J~=q then
-    for i=#X,1,-1 do
-        X[i]:Disconnect();
-        X[i]=nil;
-    end;
-    q,U=J,true;
-    if J then
-        local function i()U=true;
-    end;
-    X[1]=J.ChildAdded:Connect(i);
-    X[2]=J.ChildRemoved:Connect(i);
-end;
-end;
-if U then
-    U=false;
-    local i=0;
-    if J then
-        local f=J:GetChildren();
-        for J=1,#f,1 do
-            local k=f[J];
-            if k:IsA("Model")then
-                i+=1;
-                Z[i]=k;
-            else
-            end;
-        end;
-    else
-    end;
-    S(Z,i);
-end;
-return Z;
-end;
-local function i(J,f)local k,g=r[J];
-if k then
-    g=k;
-else
-    g={parts={},texs={},arms={},vis={},cloth={},dirty=true};
-    r[J]=g;
-    local function k()g.dirty=true;
-end;
-g.added=J.DescendantAdded:Connect(k);
-g.gone=J.DescendantRemoving:Connect(k);
-end;
-if g.dirty then
-    g.dirty=false;
-    g.arm_tops=nil;
-    g.tool_tops=nil;
-    local k,Q,c,H,_=g.parts,g.texs,g.arms,g.vis,g.cloth;
-    b(c);
-    local b,s,F,v,u=J:GetDescendants(),0,0,0,0;
-    for V=1,#b,1 do
-        local e=b[V];
-        if not(f)then
-            if T(e,J)then
-                continue;
-            end;
-        end;
-        if e:IsA("BasePart")then
-            V=e.Name;
-            if f then
-                if h[V]then
-                else
-                    s+=1;
-                    k[s]=e;
-                    c[e]=j(e,J);
-                end;
-            else
-                if V~="HumanoidRootPart"then if V~="CameraPart"then local j=s+1;
-                k[j]=e;
-                s=j;
-            else
-            end;
-        else
-        end;
-    end;
-else
-    if e:IsA("Texture")then
-        F+=1;
-        Q[F]=e;
-    else
-        if f then
-            if a[e.ClassName]then
-                v+=1;
-                H[v]=e;
-            else
-            end;
-        else
-            if e.ClassName=="Decal"then v+=1;
-            H[v]=e;
-        else
-            if B[e.ClassName]then
-                u+=1;
-                _[u]=e;
-            else
-            end;
-        end;
-    end;
-end;
-end;
-end;
-S(k,s);
-S(Q,F);
-S(H,v);
-S(_,u);
-end;
-return g;
-end;
-local function j()for h,b in r,nil,nil do
-    if not(h.Parent)then
-        if b.added then
-            b.added:Disconnect();
-        end;
-        if b.gone then
-            b.gone:Disconnect();
-        end;
-        r[h]=nil;
-    end;
-end;
-end;
-local function h(b,T,J,f,k)local g,Q=J or x,R[b];
-if Q then
-else
-    Q={mat=b.Material,col=b.Color,refl=b.Reflectance};
-    if b:IsA("MeshPart")then
-        Q.tex=b.TextureID;
-    end;
-    R[b]=Q;
-    J=b:GetChildren();
-    for c=1,#J,1 do
-        local H=J[c];
-        if H:IsA("SurfaceAppearance")then
-            if n[H]==nil then
-                n[H]=b;
-                c=Q.sa;
-                if c then
-                else
-                    c={};
-                    Q.sa=c;
-                end;
-                c[#c+1]=H;
-                H.Parent=nil;
-            end;
-        end;
-    end;
-end;
-Q.gen=k;
-if b.Material~=g then
-    b.Material=g;
-end;
-if b.Color~=T then
-    b.Color=T;
-end;
-if f then
-    if b.Reflectance~=f then
-        b.Reflectance=f;
-    end;
-    Q.lit=true;
-elseif  Q.lit then
-    Q.lit=nil;
-    b.Reflectance=Q.refl;
-end;
-if Q.tex then
-    if b.TextureID~=""then b.TextureID="";
-end;
-end;
-end;
-local function b(T,J,f,k,g)if not(k)then
-    h(T,J,f,nil,g);
-    return false;
-end;
-if T.Transparency<1 then
-    if T.LocalTransparencyModifier<1 then
-        h(T,J,f,1,g);
-        return true;
-    end;
-end;
-return false;
-end;
-local function h(T)local J=R[T];
-if not(J)then
-    return;
-end;
-R[T]=nil;
-local f=T.Parent~=nil;
-if f then
-    T.Material=J.mat;
-    T.Color=J.col;
-    if J.lit then
-        T.Reflectance=J.refl;
-    end;
-    if J.tex then
-        T.TextureID=J.tex;
-    end;
-end;
-local k=J.sa;
-if k then
-    for g=1,#k,1 do
-        J=k[g];
-        n[J]=nil;
-        if f then
-            J.Parent=T;
-        end;
-    end;
-end;
-end;
-local function T(J,f)local k=E[J];
-if k then
-    k.gen=f;
-else
-    E[J]={t=J.Transparency,gen=f};
-end;
-if J.Transparency~=1 then
-    J.Transparency=1;
-end;
-end;
-local function J(f)local k=E[f];
-if not(k)then
-    return;
-end;
-E[f]=nil;
-if f.Parent then
-    f.Transparency=k.t;
-end;
-end;
-local function f(k,g)local Q=d[k];
-if Q then
-    Q.gen=g;
-else
-    d[k]={t=k.Transparency,gen=g};
-end;
-if k.Transparency<1 then
-    k.Transparency=1;
-end;
-end;
-local function k(g)local Q=d[g];
-if not(Q)then
-    return;
-end;
-d[g]=nil;
-if g.Parent then
-    g.Transparency=Q.t;
-end;
-end;
-local function g(Q,c)local H=a[Q.ClassName];
-if not(H)then
-    return;
-end;
-local a=w[Q];
-if a then
-    a.gen=c;
-else
-    a={k=H,gen=c};
-    if H==3 then
-        a.t=Q.Transparency;
-    else
-        a.e=Q.Enabled;
-        if H==2 then
-            a.t=Q.Transparency;
-        end;
-    end;
-    w[Q]=a;
-end;
-if H==3 then
-    if Q.Transparency<1 then
-        Q.Transparency=1;
-    end;
-else
-    if Q.Enabled then
-        Q.Enabled=false;
-    end;
-    if H==2 then
-        if Q.Transparency~=I then
-            Q.Transparency=I;
-        end;
-    end;
-end;
-end;
-local function a(I)local Q=w[I];
-if not(Q)then
-    return;
-end;
-w[I]=nil;
-if not(I.Parent)then
-    return;
-end;
-if Q.k==3 then
-    I.Transparency=Q.t;
-else
-    if Q.k==2 then
-        I.Transparency=Q.t;
-    end;
-    I.Enabled=Q.e;
-end;
-end;
-local function I(Q,c)local H=P[Q];
-local _=H and H.k or B[Q.ClassName];
-local B=Q[_];
-if H then
-    if B~=""then H.t=B;
-end;
-else
-    H={k=_,t=B};
-    P[Q]=H;
-end;
-H.gen=c;
-if B~=""then Q[_]="";
-end;
-end;
-local function B(Q)local c=P[Q];
-if not(c)then
-    return;
-end;
-P[Q]=nil;
-if Q.Parent then
-    Q[c.k]=c.t;
-end;
-end;
-local function Q(c,H,_)local s=_ and"arm_tops"or"tool_tops";
-local F=c[s];
-if F~=nil then
-    return F;
-end;
-local v,u,V=c.parts,c.arms,{};
-for e=1,#v,1 do
-    local l=v[e];
-    if u[l]~=_ then
-        while l and l~=H and not V[l]do
-            V[l]=true;
-            l=l.Parent;
-        end;
-    end;
-end;
-local e,l={},0;
-F={};
-for C=1,#v,1 do
-    local W=v[C];
-    if u[W]==_ then
-        local _,v=W.Parent,W;
-        while _ and _~=H and not V[_]do
-            v=if _:IsA("Model")then
-                _
-            else
-                v;
-                _=_.Parent;
-            end;
-            if e[v]then
-            else
-                e[v]=true;
-                l+=1;
-                C=F;
-                if l>8 then
-                    F=false;
-                    break;
-                end;
-                C[l]=v;
-            end;
-        else
-        end;
-    end;
-    c[s]=F;
-    return F;
-end;
-local function c(H,_,s)local F=L[H];
-if F then
-else
-    local v=Instance.new("Highlight");
-    v.FillTransparency=1;
-    v.OutlineTransparency=0.2;
-    v.DepthMode=p;
-    v.Adornee=H;
-    v.Parent=Y;
-    F={inst=v};
-    L[H]=F;
-end;
-F.gen=s;
-if F.col~=_ then
-    F.col=_;
-    F.inst.OutlineColor=_:Lerp(A,0.6);
-end;
-end;
-local function Y()for p,A in L,nil,nil do
-    L[p]=nil;
-    pcall(A.inst.Destroy,A.inst);
-end;
-end;
-local p={restore_all=function()for A in R,nil,nil do
-    h(A);
-end;
-for A,H in n,nil,nil do
-    n[A]=nil;
-    if H then
-        if H.Parent then
-            A.Parent=H;
-        end;
-    end;
-end;
-end,show_all=function()for A in E,nil,nil do
-    J(A);
-end;
-for A in d,nil,nil do
-    k(A);
-end;
-for A in w,nil,nil do
-    a(A);
-end;
-for A in P,nil,nil do
-    B(A);
-end;
-end,drop_cache=function()for A,n in r,nil,nil do
-    if n.added then
-        n.added:Disconnect();
-    end;
-    if n.gone then
-        n.gone:Disconnect();
-    end;
-    r[A]=nil;
-end;
-for A=#X,1,-1 do
-    X[A]:Disconnect();
-    X[A]=nil;
-end;
-S(Z,0);
-q,U=nil,true;
-end,sync=function()local S,A,n,r=t.body_chams,t.tool_chams,t.third,t.hand_chams;
-if S then
-elseif  A then
-elseif  n then
-elseif  r then
-elseif  next(R)==nil then
-    if next(E)==nil then
-        if next(d)==nil then
-            if next(w)==nil then
-                if next(P)==nil then
-                    if next(L)==nil then
-                        return;
-                    end;
-                end;
-            end;
-        end;
-    end;
-end;
-local Z=O and O.getCurrentCharacter()or nil;
-local O,X=Z and not Z.IsDestroyed and Z.Character or nil,N();
-z+=1;
-Z=z;
-if O and S then
-    local N=i(O,false);
-    local q,U,z=N.parts,t.body_chams_col,t.body_chams_mat;
-    local H,_,s=M[z]or x,z=="chrome",false;
-    for z=1,#q,1 do
-        s=if b(q[z],U,H,_,Z)then
-            true
-        else
-            s;
-        end;
-        if s then
-            H,_,q=N.texs,N.vis,N.cloth;
-            for N=1,#H,1 do
-                f(H[N],Z);
-            end;
-            for N=1,#_,1 do
-                g(_[N],Z);
-            end;
-            for N=1,#q,1 do
-                I(q[N],Z);
-            end;
-            c(O,U,Z);
-        end;
-    end;
-    S,O=t.hand_chams_mat,t.tool_chams_mat;
-    local N,I,q,U,z,H,_=M[S]or x,M[O]or x,S=="chrome",O=="chrome",t.hand_chams_col,t.tool_chams_col,G.hands;
-    S,O=_ or r and(q or N==x),t.tool_chams_kinds;
-    for t=1,#X,1 do
-        local G=X[t];
-        t=i(G,true);
-        local M,s,F,v,u=t.parts,t.texs,t.arms,t.vis,A and(O==nil or O[y(G.Name)]==true);
-        local V,e,l=u and(U or I==x),false,false;
-        for x=1,#M,1 do
-            local C=M[x];
-            x=F[C];
-            if n or _ and x then
-                T(C,Z);
-            else
-                if x then
-                    e=if r then
-                        if b(C,z,N,q,Z)then
-                            true
-                        else
-                            e
-                        else
-                            e;
-                        else
-                            l=if u then
-                                if b(C,H,I,U,Z)then
-                                    true
-                                else
-                                    l
-                                else
-                                    l;
-                                end;
-                            end;
-                        end;
-                        if n then
-                            for T=1,#s,1 do
-                                f(s[T],Z);
-                            end;
-                            for T=1,#v,1 do
-                                g(v[T],Z);
-                            end;
-                        elseif  e or l then
-                            if S and V then
-                                c(G,l and H or z,Z);
-                            else
-                                F=Q(t,G,e);
-                                if F then
-                                    M=e and z or H;
-                                    for t=1,#F,1 do
-                                        c(F[t],M,Z);
-                                    end;
-                                end;
-                            end;
-                        end;
-                    end;
-                    if n and A then
-                        S=o.model();
-                        if S and(O==nil or O[y(o.name()or"")]==true)then
-                            z,X=i(S,true).parts,false;
-                            for o=1,#z,1 do
-                                X=if b(z[o],H,I,U,Z)then
-                                    true
-                                else
-                                    X;
-                                end;
-                                if X then
-                                    c(S,H,Z);
-                                end;
-                            end;
-                        end;
-                        for b,S in R,nil,nil do
-                            if S.gen~=Z then
-                                h(b);
-                            end;
-                        end;
-                        for h,b in E,nil,nil do
-                            if b.gen~=Z then
-                                J(h);
-                            end;
-                        end;
-                        for h,b in d,nil,nil do
-                            if b.gen~=Z then
-                                k(h);
-                            end;
-                        end;
-                        for h,b in w,nil,nil do
-                            if b.gen~=Z then
-                                a(h);
-                            end;
-                        end;
-                        for h,b in P,nil,nil do
-                            if b.gen~=Z then
-                                B(h);
-                            end;
-                        end;
-                        for h,b in L,nil,nil do
-                            if b.gen~=Z then
-                                L[h]=nil;
-                                b.inst:Destroy();
-                            end;
-                        end;
-                        j();
-                    end
-                };
-                p.unload=function()Y();
-                p.restore_all();
-                p.show_all();
-                p.drop_cache();
-            end;
-            K.teardown(p.unload);
-            return p;
-        end;
-        
-    local thirdPerson = D.H()
-    thirdDependencies.H = thirdPerson
-    local thirdVisuals = D.I()
-    local perspectiveUndo = noirHook(cameraController, "setPerspective", function(original, firstPerson, arg, distance, ...)
-        if thirdWorld.third then return original(false, arg, thirdWorld.third_dist, ...) end
-        return original(firstPerson, arg, distance, ...)
-    end)
-    if perspectiveUndo then table.insert(undo, perspectiveUndo) end
-    local thirdWasOn = false
-    RunService:BindToRenderStep(cameraBinding, Enum.RenderPriority.Camera.Value - 1, function()
-        local enabled = NOIR_FLAGS.thirdperson == true
-        if enabled and not thirdWasOn then
-            savedCamera = { mode = localPlayer.CameraMode, min = localPlayer.CameraMinZoomDistance,
-                max = localPlayer.CameraMaxZoomDistance }
-        end
-        thirdWorld.third, thirdWorld.third_dist = enabled, NOIR_CFG.world.thirdDistance
-        thirdPerson.step()
-        if thirdWasOn and not enabled then restoreCamera() end
-        thirdWasOn = enabled
-    end)
-    local viewmodelBinding = cameraBinding .. "_Viewmodel"
-    RunService:BindToRenderStep(viewmodelBinding, Enum.RenderPriority.Camera.Value + 1, function()
-        local camera = workspace.CurrentCamera
-        thirdVisuals.sync()
-    end)
 
     -- auto buy (buy calls from shitaro)
     local GROUPS = { -- same slot for different teams
@@ -3028,7 +1825,6 @@ if O and S then
         guard(syncFov)
         guard(world)
         guard(drawCircle)
-        guard(drawCrosshair)
     end)
     local heartbeat = RunService.Heartbeat:Connect(function()
         if not NOIR_FLAGS.autobuy then
@@ -3042,14 +1838,7 @@ if O and S then
         unload = function()
             render:Disconnect()
             heartbeat:Disconnect()
-            RunService:UnbindFromRenderStep(cameraBinding)
-            RunService:UnbindFromRenderStep(viewmodelBinding)
-            thirdWorld.third = false
-            for index = #thirdCleanup, 1, -1 do pcall(thirdCleanup[index]) end
-            restoreCamera()
-            for _, name in { "fullbright", "nofog", "time", "exposure" } do release(name) end
-            if bloomEffect then bloomEffect:Destroy() end
-            if colorEffect then colorEffect:Destroy() end
+            for _, name in { "fullbright", "nofog", "time" } do release(name) end
             for _, revert in undo do pcall(revert) end
             if appliedFov and cameraController then pcall(cameraController.updateCameraFOV, DEFAULT_FOV) end
             gui:Destroy()
@@ -3081,15 +1870,9 @@ do
         esp = "boxes, health and off-screen arrows",
         bomb = "C4 marker and defuse timer",
         noflash = "flashbangs do nothing", nosmoke = "smokes never spawn for you",
-        bhop = "hold jump to hop", strafe = "air strafes into the direction you turn",
-        edgejump = "jumps at ledges instead of falling", jumpbug = "jumps on the landing tick to keep speed",
-        reload = "reloads when the magazine runs low",
+        bhop = "hold jump to hop", reload = "reloads when the magazine runs low",
         autoplant = "hold C4 on a site", autodefuse = "stand within 5 studs as CT",
         autobuy = "buys your list when the buy window opens",
-        thirdperson = "moves the camera behind you; collision limited",
-        crosshair = "draws a configurable crosshair at screen center",
-        exposure = "overrides local exposure", bloom = "adds a local bloom effect",
-        colorcorrection = "adds local color correction",
         fov = "camera field of view, scope zoom untouched",
         fullbright = "flat bright lighting, no shadows", nofog = "removes fog and haze", time = "local time of day",
     }
@@ -3591,64 +2374,6 @@ do
         return refresh
     end
 
-    -- dropdown of booleans in one table: every option toggles a key (hitbox lists)
-    local function multiChoice(parent, id, name, target, options)
-        local holder = blank(parent, 0)
-        list(holder, 3)
-        local head, caption = fieldHead(holder, name)
-        local arrow = label(head, {
-            AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 0), Size = UDim2.new(0, 14, 1, 0),
-            Text = "▼", TextSize = 8, TextColor3 = THEME.dim, TextXAlignment = Enum.TextXAlignment.Right,
-        })
-        local drop = blank(holder, 0)
-        drop.Visible = false
-        list(drop, 2)
-        local items = {}
-        painter(function()
-            local picked = {}
-            for _, option in options do
-                if target[option] == true then table.insert(picked, option) end
-            end
-            caption.Text = name .. ":  " .. (#picked > 0 and table.concat(picked, ", ") or "-")
-            arrow.Text = drop.Visible and "▲" or "▼"
-            for option, item in items do
-                item.TextColor3 = target[option] == true and ui.accent or THEME.dim
-            end
-        end)
-        for _, option in options do
-            local item = round(button(drop, {
-                Size = UDim2.new(1, 0, 0, 20), Text = option, BackgroundColor3 = THEME.bg, TextSize = 11,
-                TextColor3 = THEME.dim,
-            }, row), 5)
-            hover(item, THEME.bg, THEME.hover)
-            item.Activated:Connect(function()
-                target[option] = not target[option]
-                repaint()
-            end)
-            items[option] = item
-        end
-        head.Activated:Connect(function() drop.Visible = not drop.Visible repaint() end)
-        if id then
-            controls[id] = {
-                get = function()
-                    local picked = {}
-                    for _, option in options do
-                        if target[option] == true then table.insert(picked, option) end
-                    end
-                    return picked
-                end,
-                set = function(v)
-                    if type(v) ~= "table" then return end
-                    local allow = {}
-                    for _, option in v do allow[option] = true end
-                    for _, option in options do target[option] = allow[option] == true end
-                    repaint()
-                end,
-            }
-        end
-        register(holder, name, parent)
-    end
-
     local function colorPicker(parent, id, name, target, field)
         local holder = blank(parent, 0)
         list(holder, 4)
@@ -3707,27 +2432,31 @@ do
     local box = section(left, "SILENT AIM")
     feature(box, "silent", "silent aim")
     feature(box, "autoshoot", "auto shoot")
-    slider(box, "aim.interval", "shot interval", NOIR_CFG.autoshoot, "interval", 0.05, 0.5, 2, "s")
     feature(box, "wall", "auto wall")
+    choice(box, "aim.target", "target", SETTINGS, "target", { "crosshair", "distance", "health" })
+    slider(box, "aim.fov", "fov", SETTINGS, "maxAngle", 1, 180, 0, " deg")
     check(box, "aim.visible", "visible only", function() return SETTINGS.visibleOnly end,
         function(v) SETTINGS.visibleOnly = v repaint() end)
-    box = section(left, "WEAPON")
-    feature(box, "norecoil", "no recoil")
-    feature(box, "nospread", "no spread")
-    box = section(right, "TARGETING")
-    choice(box, "aim.prefer", "prefer", SETTINGS, "prefer", { "head", "chest", "stomach", "arms", "legs" })
-    slider(box, "aim.fov", "fov", SETTINGS, "maxAngle", 1, 180, 0, " deg")
     feature(box, "fovcircle", "fov circle")
     colorPicker(box, "aim.circlecolor", "circle color", SETTINGS, "circleColor")
-    box = section(right, "MULTIPOINT")
-    check(box, "aim.multipoint", "multipoints", function() return SETTINGS.multipoint end,
+
+    box = section(right, "HITBOXES")
+    choice(box, "aim.part", "prefer", SETTINGS, "aimPart", { "Head", "UpperTorso", "LowerTorso" })
+    for _, name in { "head", "chest", "stomach", "arms", "legs" } do
+        check(box, "aim." .. name, name, function() return SETTINGS[name] end,
+            function(v) SETTINGS[name] = v repaint() end)
+    end
+    check(box, "aim.multi", "multipoints", function() return SETTINGS.multipoint end,
         function(v) SETTINGS.multipoint = v repaint() end)
-    multiChoice(box, "aim.hitbox", "hitboxes", SETTINGS.hitbox, MP_ORDER)
-    slider(box, "aim.size.head", "head size", SETTINGS.size, "head", 0, 100, 0, "%")
-    slider(box, "aim.size.chest", "chest size", SETTINGS.size, "chest", 0, 100, 0, "%")
-    slider(box, "aim.size.stomach", "stomach size", SETTINGS.size, "stomach", 0, 100, 0, "%")
-    slider(box, "aim.size.arms", "arms size", SETTINGS.size, "arms", 0, 100, 0, "%")
-    slider(box, "aim.size.legs", "legs size", SETTINGS.size, "legs", 0, 100, 0, "%")
+    slider(box, "aim.scale", "point scale", SETTINGS, "pointScale", 0, 1, 2, "")
+
+    box = section(left, "ACCURACY")
+    feature(box, "norecoil", "no recoil")
+    feature(box, "nospread", "no spread")
+    slider(box, "aim.mindmg", "min damage", SETTINGS, "minDamage", 0, 100, 0, " hp")
+
+    box = section(right, "WEAPON")
+    slider(box, "aim.interval", "shot interval", NOIR_CFG.autoshoot, "interval", 0.05, 0.5, 2, "s")
 
     left, right = tab("trigger")
     box = section(left, "TRIGGER BOT")
@@ -3736,7 +2465,6 @@ do
     slider(box, "trigger.delay", "delay", NOIR_CFG.trigger, "delay", 0, 0.5, 2, "s")
     slider(box, "trigger.interval", "interval", NOIR_CFG.trigger, "interval", 0.05, 0.5, 2, "s")
     slider(box, "trigger.range", "range", NOIR_CFG.trigger, "maxRange", 50, 1000, 0, " st")
-    multiChoice(box, "trigger.hitbox", "hitboxes", NOIR_CFG.trigger.hitbox, MP_ORDER)
 
     left, right = tab("visuals")
     box = section(left, "PLAYERS")
@@ -3744,13 +2472,6 @@ do
     slider(box, "esp.distance", "max distance", NOIR_CFG.esp, "maxDistance", 100, 3000, 0, " st")
     slider(box, "esp.danger", "danger distance", NOIR_CFG.esp, "dangerDistance", 0, 200, 0, " st")
     colorPicker(box, "esp.color", "esp color", NOIR_CFG.esp, "color")
-    box = section(left, "ESP ELEMENTS")
-    for _, item in { { "boxes", "boxes" }, { "names", "names" }, { "distance", "distance" },
-        { "health", "health bar and value" }, { "arrows", "off-screen arrows" }, { "gem", "marker" } } do
-        local key = item[1]
-        check(box, "esp." .. key, item[2], function() return NOIR_CFG.esp[key] end,
-            function(value) NOIR_CFG.esp[key] = value repaint() end)
-    end
     box = section(right, "WORLD")
     feature(box, "bomb", "bomb esp")
     feature(box, "noflash", "anti flash")
@@ -3760,39 +2481,15 @@ do
     box = section(left, "CAMERA")
     feature(box, "fov", "custom fov")
     slider(box, "world.fov", "fov", NOIR_CFG.world, "fov", 70, 120, 0, " deg")
-    feature(box, "thirdperson", "third person")
-    slider(box, "world.thirdDistance", "distance", NOIR_CFG.world, "thirdDistance", 1, 30, 0, " st")
-    box = section(left, "CROSSHAIR")
-    feature(box, "crosshair", "force crosshair")
-    slider(box, "world.crossSize", "size", NOIR_CFG.world, "crossSize", 2, 40, 0, " px")
-    slider(box, "world.crossGap", "gap", NOIR_CFG.world, "crossGap", 0, 40, 0, " px")
-    slider(box, "world.crossThickness", "thickness", NOIR_CFG.world, "crossThickness", 1, 8, 0, " px")
-    colorPicker(box, "world.crossColor", "color", NOIR_CFG.world, "crossColor")
     box = section(right, "LIGHTING")
     feature(box, "fullbright", "fullbright")
     feature(box, "nofog", "no fog")
     feature(box, "time", "time of day")
     slider(box, "world.hour", "hour", NOIR_CFG.world, "hour", 0, 24, 1, "h")
-    feature(box, "exposure", "exposure")
-    slider(box, "world.exposure", "exposure value", NOIR_CFG.world, "exposure", -3, 3, 1)
-    box = section(right, "BLOOM")
-    feature(box, "bloom", "bloom")
-    slider(box, "world.bloomIntensity", "intensity", NOIR_CFG.world, "bloomIntensity", 0, 4, 1)
-    slider(box, "world.bloomSize", "size", NOIR_CFG.world, "bloomSize", 1, 56, 0)
-    slider(box, "world.bloomThreshold", "threshold", NOIR_CFG.world, "bloomThreshold", 0, 5, 1)
-    box = section(right, "COLOR CORRECTION")
-    feature(box, "colorcorrection", "color correction")
-    slider(box, "world.ccBrightness", "brightness", NOIR_CFG.world, "ccBrightness", -1, 1, 2)
-    slider(box, "world.ccContrast", "contrast", NOIR_CFG.world, "ccContrast", -1, 2, 2)
-    slider(box, "world.ccSaturation", "saturation", NOIR_CFG.world, "ccSaturation", -1, 2, 2)
-    colorPicker(box, "world.ccTint", "tint", NOIR_CFG.world, "ccTint")
 
     left, right = tab("misc")
     box = section(left, "MOVEMENT")
     feature(box, "bhop", "bhop")
-    feature(box, "strafe", "auto strafe")
-    feature(box, "edgejump", "edge jump")
-    feature(box, "jumpbug", "jump bug")
     box = section(left, "WEAPON")
     feature(box, "reload", "auto reload")
     slider(box, "reload.min", "reload below", NOIR_CFG.reload, "minRounds", 1, 10, 0)
@@ -3848,14 +2545,12 @@ do
             scale.Scale = targetScale()
         end
     end)
-    label(box, { Size = UDim2.new(1, 0, 0, 28), Text = "bind: click chip  /  right click: hold or toggle",
-        TextColor3 = THEME.dim, TextSize = 10, TextWrapped = true }, row)
     action(box, "reset positions", function()
         for _, item in movable do item.target.Position = item.home end
     end)
 
     local function unloadAll()
-        for _, name in { "NoirMenu", "NoirExtras", "NoirESP", "NoirBomb", "NoirTrigger", "NoirBhop", "NoirVision", "NoirReload", "NoirObjective" } do
+        for _, name in { "NoirMenu", "NoirExtras", "NoirESP", "NoirBomb", "NoirTrigger", "NoirBhop", "NoirVision", "NoirReload" } do
             if globals[name] then pcall(globals[name].unload) end
         end
         if globals.bloxStrikeSilentAim then pcall(globals.bloxStrikeSilentAim.stop) end
