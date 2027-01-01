@@ -1855,83 +1855,7 @@ do
     local cameraBinding = "NoirThirdPerson_" .. tostring(math.random(1, 1000000000))
     local savedCamera = nil
 
-    -- Shitaro also hides every first-person model parented directly to the camera.
-    -- Keep and restore each property separately; weapon swaps and camera replacement
-    -- are reconciled while the feature is active. This never touches the character.
-    local hiddenViewmodel = {}
-    local hiddenSequence = NumberSequence.new(1)
-    local viewmodelSkip = { HumanoidRootPart = true, Camera = true, ViewmodelLight = true, MuzzlePart = true }
-    local viewmodelEffects = { SurfaceGui = true, BillboardGui = true, Beam = true, Trail = true,
-        Highlight = true, PointLight = true, SpotLight = true, SurfaceLight = true,
-        Smoke = true, Fire = true, Sparkles = true, ParticleEmitter = true }
-    local viewmodelCamera, nextViewmodelScan = nil, 0
-    local function restoreViewmodelObject(object, saved)
-        for property, state in pairs(saved) do
-            pcall(function()
-                if object[property] == state.forced then object[property] = state.original end
-            end)
-        end
-        hiddenViewmodel[object] = nil
-    end
-    local function restoreViewmodel()
-        for object, saved in pairs(hiddenViewmodel) do restoreViewmodelObject(object, saved) end
-        viewmodelCamera, nextViewmodelScan = nil, 0
-    end
-    local function hideProperty(object, property, value)
-        local ok, current = pcall(function() return object[property] end)
-        if not ok then return end
-        local saved = hiddenViewmodel[object]
-        if not saved then saved = {} hiddenViewmodel[object] = saved end
-        local state = saved[property]
-        if not state then
-            state = { original = current, forced = value }
-            saved[property] = state
-        elseif current ~= state.forced then
-            -- Preserve a legitimate game-side change while we're hiding the object.
-            state.original = current
-        end
-        if current ~= value then pcall(function() object[property] = value end) end
-    end
-    local function syncViewmodel(camera)
-        local now = os.clock()
-        if camera ~= viewmodelCamera then
-            restoreViewmodel()
-            viewmodelCamera = camera
-        end
-        if now >= nextViewmodelScan then
-            nextViewmodelScan = now + 0.2
-            local seen = {}
-            for _, model in ipairs(camera:GetChildren()) do
-                if model:IsA("Model") then
-                    for _, object in ipairs(model:GetDescendants()) do
-                        if object:IsA("BasePart") and not viewmodelSkip[object.Name] then
-                            seen[object] = true
-                            hideProperty(object, "Transparency", 1)
-                        elseif object:IsA("Decal") or object:IsA("Texture") then
-                            seen[object] = true
-                            hideProperty(object, "Transparency", 1)
-                        elseif viewmodelEffects[object.ClassName] then
-                            seen[object] = true
-                            hideProperty(object, "Enabled", false)
-                            if object:IsA("ParticleEmitter") then
-                                hideProperty(object, "Transparency", hiddenSequence)
-                            end
-                        end
-                    end
-                end
-            end
-            for object, saved in pairs(hiddenViewmodel) do
-                if not seen[object] then restoreViewmodelObject(object, saved) end
-            end
-        else
-            -- The game may reapply viewmodel visibility between scans.
-            for object, saved in pairs(hiddenViewmodel) do
-                for property, state in pairs(saved) do hideProperty(object, property, state.forced) end
-            end
-        end
-    end
     local function restoreCamera()
-        restoreViewmodel()
         if not savedCamera then return end
         local previous = savedCamera
         savedCamera = nil
@@ -1986,6 +1910,8 @@ do
         inventory = inventory,
         weapon = optional(function() return require(ReplicatedStorage.Components.Weapon) end),
         remotes = game_.remotes,
+        local_char = optional(function() return require(ReplicatedStorage.Controllers.CharacterController.LocalCharacter) end),
+        weapon_props = optional(function() return require(ReplicatedStorage.Components.Common.GetWeaponProperties) end),
         vm_flash = optional(function()
             return require(ReplicatedStorage.Components.Common.VFXLibary.CreateMuzzleFlash.Camera)
         end),
@@ -1995,8 +1921,22 @@ do
     }
     local D = {}
     local thirdDependencies = {
-        b = { lp = localPlayer, http = HttpService, workspace = workspace, plain = plain, getups = getups },
-        q = { world = thirdWorld }, a = thirdLifetime, j = thirdModules,
+        b = { lp = localPlayer, http = HttpService, workspace = workspace, plain = plain, getups = getups,
+            host = gui.Parent, storage = ReplicatedStorage,
+            weak = function() return setmetatable({}, { __mode = "k" }) end,
+            module = function(root, ...)
+                local object = root
+                for _, name in ipairs({ ... }) do
+                    object = object and object:FindFirstChild(name)
+                end
+                if not object then return nil end
+                local ok, result = pcall(require, object)
+                return ok and result or nil
+            end,
+            reclaim = function() end },
+        q = { world = thirdWorld, misc = { hands = false }, white = Color3.new(1, 1, 1) },
+        f = { trim = function(list, count) for index = #list, count + 1, -1 do list[index] = nil end end },
+        a = thirdLifetime, j = thirdModules,
     }
     D.load = function(name) return thirdDependencies[name] end
 
@@ -2287,7 +2227,680 @@ end;
 end);
 return P;
 end;
+D.I=function()local j=D.load("b");
+local h,b,K,S,o=D.load("q"),D.load("f"),D.load("a"),D.load("j"),D.load("H");
+local t=h.world;
+local G=h.misc;
+local i=j.workspace;
+local Y=j.host;
+local O=S.local_char;
+local T=S.weapon_props;
+local S=b.trim;
+local b=table.clear;
+local x=Enum.Material.ForceField;
+local p=Enum.HighlightDepthMode.Occluded;
+local A,M=h.white,{forcefield=x};
+M.neon=Enum.Material.Neon;
+M.metal=Enum.Material.Metal;
+M.chrome=Enum.Material.Glass;
+local h,a,B,N={HumanoidRootPart=true,Camera=true,ViewmodelLight=true,MuzzlePart=true},{SurfaceGui=1,BillboardGui=1,Beam=1,Trail=1,Highlight=1,PointLight=1,SpotLight=1,SurfaceLight=1,Smoke=1,Fire=1,Sparkles=1,ParticleEmitter=2,Decal=3},{Shirt="ShirtTemplate",Pants="PantsTemplate"},{WeaponModel=true,WeaponAttachments=true};
+local I=NumberSequence.new(1);
+local R=j.weak();
+local n=j.weak();
+local E=j.weak();
+local d=j.weak();
+local w=j.weak();
+local P=j.weak();
+local r,L,Z,X,q=j.weak(),{},{},{};
+local U,z,J=true,0,{};
+local function y(f)local k=J[f];
+if k then
+    return k;
+end;
+k=nil;
+if type(T)=="function"then local g,Q=pcall(T,f);
+k=if g then
+    if type(Q)=="table"then Q
+else
+    k
+else
+    k;
+else
+end;
+if k then
+else
+    local T=j.module(j.storage,"Database","Custom","Weapons",f);
+    k=if type(T)=="table"then T
+else
+    k;
+end;
+j.reclaim();
+local j="other";
+if k then
+    local T,g,Q=k.Class,k.MuzzleType,k.Type;
+    j=if T=="Melee"then"knife"else if T=="Grenade"then"grenades"else if T=="C4"then"bomb"else if T=="Weapon"then if g=="Sniper"then"snipers"else if g=="ShotGun"then"shotguns"else if g=="MachineGun"then"machine guns"else if Q=="Pistol"and g~="Zeus x27"then"pistols"else if Q=="Rifle"then"rifles"else if Q=="SMG"then"smgs"else j
+else
+    j;
+else
+end;
+if k then
+    J[f]=j;
+end;
+return j;
+end;
+local function j(T,J)local f=T.Name;
+if f=="Left Arm"then return true;
+elseif  f=="Right Arm"then return true;
+elseif  f=="Glove"then return true;
+elseif  f=="Sleeve"then return true;
+end;
+local k=T.Parent;
+while k and k~=J do
+    f=k.Name;
+    if f=="Left Arm"then return true;
+elseif  f=="Right Arm"then return true;
+elseif  f=="Arms"then return true;
+end;
+k=k.Parent;
+end;
+return false;
+end;
+local function T(J,f)local k=J.Parent;
+while k and k~=f do
+    if N[k.Name]then
+        if k.Parent==f then
+            return true;
+        end;
+    end;
+    k=k.Parent;
+end;
+return false;
+end;
+local function N()local J=i.CurrentCamera;
+if J~=q then
+    for i=#X,1,-1 do
+        X[i]:Disconnect();
+        X[i]=nil;
+    end;
+    q,U=J,true;
+    if J then
+        local function i()U=true;
+    end;
+    X[1]=J.ChildAdded:Connect(i);
+    X[2]=J.ChildRemoved:Connect(i);
+end;
+end;
+if U then
+    U=false;
+    local i=0;
+    if J then
+        local f=J:GetChildren();
+        for J=1,#f,1 do
+            local k=f[J];
+            if k:IsA("Model")then
+                i+=1;
+                Z[i]=k;
+            else
+            end;
+        end;
+    else
+    end;
+    S(Z,i);
+end;
+return Z;
+end;
+local function i(J,f)local k,g=r[J];
+if k then
+    g=k;
+else
+    g={parts={},texs={},arms={},vis={},cloth={},dirty=true};
+    r[J]=g;
+    local function k()g.dirty=true;
+end;
+g.added=J.DescendantAdded:Connect(k);
+g.gone=J.DescendantRemoving:Connect(k);
+end;
+if g.dirty then
+    g.dirty=false;
+    g.arm_tops=nil;
+    g.tool_tops=nil;
+    local k,Q,c,H,_=g.parts,g.texs,g.arms,g.vis,g.cloth;
+    b(c);
+    local b,s,F,v,u=J:GetDescendants(),0,0,0,0;
+    for V=1,#b,1 do
+        local e=b[V];
+        if not(f)then
+            if T(e,J)then
+                continue;
+            end;
+        end;
+        if e:IsA("BasePart")then
+            V=e.Name;
+            if f then
+                if h[V]then
+                else
+                    s+=1;
+                    k[s]=e;
+                    c[e]=j(e,J);
+                end;
+            else
+                if V~="HumanoidRootPart"then if V~="CameraPart"then local j=s+1;
+                k[j]=e;
+                s=j;
+            else
+            end;
+        else
+        end;
+    end;
+else
+    if e:IsA("Texture")then
+        F+=1;
+        Q[F]=e;
+    else
+        if f then
+            if a[e.ClassName]then
+                v+=1;
+                H[v]=e;
+            else
+            end;
+        else
+            if e.ClassName=="Decal"then v+=1;
+            H[v]=e;
+        else
+            if B[e.ClassName]then
+                u+=1;
+                _[u]=e;
+            else
+            end;
+        end;
+    end;
+end;
+end;
+end;
+S(k,s);
+S(Q,F);
+S(H,v);
+S(_,u);
+end;
+return g;
+end;
+local function j()for h,b in r,nil,nil do
+    if not(h.Parent)then
+        if b.added then
+            b.added:Disconnect();
+        end;
+        if b.gone then
+            b.gone:Disconnect();
+        end;
+        r[h]=nil;
+    end;
+end;
+end;
+local function h(b,T,J,f,k)local g,Q=J or x,R[b];
+if Q then
+else
+    Q={mat=b.Material,col=b.Color,refl=b.Reflectance};
+    if b:IsA("MeshPart")then
+        Q.tex=b.TextureID;
+    end;
+    R[b]=Q;
+    J=b:GetChildren();
+    for c=1,#J,1 do
+        local H=J[c];
+        if H:IsA("SurfaceAppearance")then
+            if n[H]==nil then
+                n[H]=b;
+                c=Q.sa;
+                if c then
+                else
+                    c={};
+                    Q.sa=c;
+                end;
+                c[#c+1]=H;
+                H.Parent=nil;
+            end;
+        end;
+    end;
+end;
+Q.gen=k;
+if b.Material~=g then
+    b.Material=g;
+end;
+if b.Color~=T then
+    b.Color=T;
+end;
+if f then
+    if b.Reflectance~=f then
+        b.Reflectance=f;
+    end;
+    Q.lit=true;
+elseif  Q.lit then
+    Q.lit=nil;
+    b.Reflectance=Q.refl;
+end;
+if Q.tex then
+    if b.TextureID~=""then b.TextureID="";
+end;
+end;
+end;
+local function b(T,J,f,k,g)if not(k)then
+    h(T,J,f,nil,g);
+    return false;
+end;
+if T.Transparency<1 then
+    if T.LocalTransparencyModifier<1 then
+        h(T,J,f,1,g);
+        return true;
+    end;
+end;
+return false;
+end;
+local function h(T)local J=R[T];
+if not(J)then
+    return;
+end;
+R[T]=nil;
+local f=T.Parent~=nil;
+if f then
+    T.Material=J.mat;
+    T.Color=J.col;
+    if J.lit then
+        T.Reflectance=J.refl;
+    end;
+    if J.tex then
+        T.TextureID=J.tex;
+    end;
+end;
+local k=J.sa;
+if k then
+    for g=1,#k,1 do
+        J=k[g];
+        n[J]=nil;
+        if f then
+            J.Parent=T;
+        end;
+    end;
+end;
+end;
+local function T(J,f)local k=E[J];
+if k then
+    k.gen=f;
+else
+    E[J]={t=J.Transparency,gen=f};
+end;
+if J.Transparency~=1 then
+    J.Transparency=1;
+end;
+end;
+local function J(f)local k=E[f];
+if not(k)then
+    return;
+end;
+E[f]=nil;
+if f.Parent then
+    f.Transparency=k.t;
+end;
+end;
+local function f(k,g)local Q=d[k];
+if Q then
+    Q.gen=g;
+else
+    d[k]={t=k.Transparency,gen=g};
+end;
+if k.Transparency<1 then
+    k.Transparency=1;
+end;
+end;
+local function k(g)local Q=d[g];
+if not(Q)then
+    return;
+end;
+d[g]=nil;
+if g.Parent then
+    g.Transparency=Q.t;
+end;
+end;
+local function g(Q,c)local H=a[Q.ClassName];
+if not(H)then
+    return;
+end;
+local a=w[Q];
+if a then
+    a.gen=c;
+else
+    a={k=H,gen=c};
+    if H==3 then
+        a.t=Q.Transparency;
+    else
+        a.e=Q.Enabled;
+        if H==2 then
+            a.t=Q.Transparency;
+        end;
+    end;
+    w[Q]=a;
+end;
+if H==3 then
+    if Q.Transparency<1 then
+        Q.Transparency=1;
+    end;
+else
+    if Q.Enabled then
+        Q.Enabled=false;
+    end;
+    if H==2 then
+        if Q.Transparency~=I then
+            Q.Transparency=I;
+        end;
+    end;
+end;
+end;
+local function a(I)local Q=w[I];
+if not(Q)then
+    return;
+end;
+w[I]=nil;
+if not(I.Parent)then
+    return;
+end;
+if Q.k==3 then
+    I.Transparency=Q.t;
+else
+    if Q.k==2 then
+        I.Transparency=Q.t;
+    end;
+    I.Enabled=Q.e;
+end;
+end;
+local function I(Q,c)local H=P[Q];
+local _=H and H.k or B[Q.ClassName];
+local B=Q[_];
+if H then
+    if B~=""then H.t=B;
+end;
+else
+    H={k=_,t=B};
+    P[Q]=H;
+end;
+H.gen=c;
+if B~=""then Q[_]="";
+end;
+end;
+local function B(Q)local c=P[Q];
+if not(c)then
+    return;
+end;
+P[Q]=nil;
+if Q.Parent then
+    Q[c.k]=c.t;
+end;
+end;
+local function Q(c,H,_)local s=_ and"arm_tops"or"tool_tops";
+local F=c[s];
+if F~=nil then
+    return F;
+end;
+local v,u,V=c.parts,c.arms,{};
+for e=1,#v,1 do
+    local l=v[e];
+    if u[l]~=_ then
+        while l and l~=H and not V[l]do
+            V[l]=true;
+            l=l.Parent;
+        end;
+    end;
+end;
+local e,l={},0;
+F={};
+for C=1,#v,1 do
+    local W=v[C];
+    if u[W]==_ then
+        local _,v=W.Parent,W;
+        while _ and _~=H and not V[_]do
+            v=if _:IsA("Model")then
+                _
+            else
+                v;
+                _=_.Parent;
+            end;
+            if e[v]then
+            else
+                e[v]=true;
+                l+=1;
+                C=F;
+                if l>8 then
+                    F=false;
+                    break;
+                end;
+                C[l]=v;
+            end;
+        else
+        end;
+    end;
+    c[s]=F;
+    return F;
+end;
+local function c(H,_,s)local F=L[H];
+if F then
+else
+    local v=Instance.new("Highlight");
+    v.FillTransparency=1;
+    v.OutlineTransparency=0.2;
+    v.DepthMode=p;
+    v.Adornee=H;
+    v.Parent=Y;
+    F={inst=v};
+    L[H]=F;
+end;
+F.gen=s;
+if F.col~=_ then
+    F.col=_;
+    F.inst.OutlineColor=_:Lerp(A,0.6);
+end;
+end;
+local function Y()for p,A in L,nil,nil do
+    L[p]=nil;
+    pcall(A.inst.Destroy,A.inst);
+end;
+end;
+local p={restore_all=function()for A in R,nil,nil do
+    h(A);
+end;
+for A,H in n,nil,nil do
+    n[A]=nil;
+    if H then
+        if H.Parent then
+            A.Parent=H;
+        end;
+    end;
+end;
+end,show_all=function()for A in E,nil,nil do
+    J(A);
+end;
+for A in d,nil,nil do
+    k(A);
+end;
+for A in w,nil,nil do
+    a(A);
+end;
+for A in P,nil,nil do
+    B(A);
+end;
+end,drop_cache=function()for A,n in r,nil,nil do
+    if n.added then
+        n.added:Disconnect();
+    end;
+    if n.gone then
+        n.gone:Disconnect();
+    end;
+    r[A]=nil;
+end;
+for A=#X,1,-1 do
+    X[A]:Disconnect();
+    X[A]=nil;
+end;
+S(Z,0);
+q,U=nil,true;
+end,sync=function()local S,A,n,r=t.body_chams,t.tool_chams,t.third,t.hand_chams;
+if S then
+elseif  A then
+elseif  n then
+elseif  r then
+elseif  next(R)==nil then
+    if next(E)==nil then
+        if next(d)==nil then
+            if next(w)==nil then
+                if next(P)==nil then
+                    if next(L)==nil then
+                        return;
+                    end;
+                end;
+            end;
+        end;
+    end;
+end;
+local Z=O and O.getCurrentCharacter()or nil;
+local O,X=Z and not Z.IsDestroyed and Z.Character or nil,N();
+z+=1;
+Z=z;
+if O and S then
+    local N=i(O,false);
+    local q,U,z=N.parts,t.body_chams_col,t.body_chams_mat;
+    local H,_,s=M[z]or x,z=="chrome",false;
+    for z=1,#q,1 do
+        s=if b(q[z],U,H,_,Z)then
+            true
+        else
+            s;
+        end;
+        if s then
+            H,_,q=N.texs,N.vis,N.cloth;
+            for N=1,#H,1 do
+                f(H[N],Z);
+            end;
+            for N=1,#_,1 do
+                g(_[N],Z);
+            end;
+            for N=1,#q,1 do
+                I(q[N],Z);
+            end;
+            c(O,U,Z);
+        end;
+    end;
+    S,O=t.hand_chams_mat,t.tool_chams_mat;
+    local N,I,q,U,z,H,_=M[S]or x,M[O]or x,S=="chrome",O=="chrome",t.hand_chams_col,t.tool_chams_col,G.hands;
+    S,O=_ or r and(q or N==x),t.tool_chams_kinds;
+    for t=1,#X,1 do
+        local G=X[t];
+        t=i(G,true);
+        local M,s,F,v,u=t.parts,t.texs,t.arms,t.vis,A and(O==nil or O[y(G.Name)]==true);
+        local V,e,l=u and(U or I==x),false,false;
+        for x=1,#M,1 do
+            local C=M[x];
+            x=F[C];
+            if n or _ and x then
+                T(C,Z);
+            else
+                if x then
+                    e=if r then
+                        if b(C,z,N,q,Z)then
+                            true
+                        else
+                            e
+                        else
+                            e;
+                        else
+                            l=if u then
+                                if b(C,H,I,U,Z)then
+                                    true
+                                else
+                                    l
+                                else
+                                    l;
+                                end;
+                            end;
+                        end;
+                        if n then
+                            for T=1,#s,1 do
+                                f(s[T],Z);
+                            end;
+                            for T=1,#v,1 do
+                                g(v[T],Z);
+                            end;
+                        elseif  e or l then
+                            if S and V then
+                                c(G,l and H or z,Z);
+                            else
+                                F=Q(t,G,e);
+                                if F then
+                                    M=e and z or H;
+                                    for t=1,#F,1 do
+                                        c(F[t],M,Z);
+                                    end;
+                                end;
+                            end;
+                        end;
+                    end;
+                    if n and A then
+                        S=o.model();
+                        if S and(O==nil or O[y(o.name()or"")]==true)then
+                            z,X=i(S,true).parts,false;
+                            for o=1,#z,1 do
+                                X=if b(z[o],H,I,U,Z)then
+                                    true
+                                else
+                                    X;
+                                end;
+                                if X then
+                                    c(S,H,Z);
+                                end;
+                            end;
+                        end;
+                        for b,S in R,nil,nil do
+                            if S.gen~=Z then
+                                h(b);
+                            end;
+                        end;
+                        for h,b in E,nil,nil do
+                            if b.gen~=Z then
+                                J(h);
+                            end;
+                        end;
+                        for h,b in d,nil,nil do
+                            if b.gen~=Z then
+                                k(h);
+                            end;
+                        end;
+                        for h,b in w,nil,nil do
+                            if b.gen~=Z then
+                                a(h);
+                            end;
+                        end;
+                        for h,b in P,nil,nil do
+                            if b.gen~=Z then
+                                B(h);
+                            end;
+                        end;
+                        for h,b in L,nil,nil do
+                            if b.gen~=Z then
+                                L[h]=nil;
+                                b.inst:Destroy();
+                            end;
+                        end;
+                        j();
+                    end
+                };
+                p.unload=function()Y();
+                p.restore_all();
+                p.show_all();
+                p.drop_cache();
+            end;
+            K.teardown(p.unload);
+            return p;
+        end;
+        
     local thirdPerson = D.H()
+    thirdDependencies.H = thirdPerson
+    local thirdVisuals = D.I()
     local perspectiveUndo = noirHook(cameraController, "setPerspective", function(original, firstPerson, arg, distance, ...)
         if thirdWorld.third then return original(false, arg, thirdWorld.third_dist, ...) end
         return original(firstPerson, arg, distance, ...)
@@ -2308,11 +2921,7 @@ end;
     local viewmodelBinding = cameraBinding .. "_Viewmodel"
     RunService:BindToRenderStep(viewmodelBinding, Enum.RenderPriority.Camera.Value + 1, function()
         local camera = workspace.CurrentCamera
-        if thirdWorld.third and camera then
-            syncViewmodel(camera)
-        else
-            restoreViewmodel()
-        end
+        thirdVisuals.sync()
     end)
 
     -- auto buy (buy calls from shitaro)
