@@ -17,7 +17,14 @@ local SETTINGS = {
 }
 
 -- ===== Noir Auto Wall: shared by silent aim and triggerbot =====
-local NOIR_WALL = { enabled = true, nextShot = 0 } -- nextShot: shared by trigger and auto shoot
+local NOIR_WALL = { nextShot = 0 } -- shared by trigger and auto shoot
+-- switched from the menu, everything starts OFF
+local NOIR_FLAGS = {
+    silent = false, autoshoot = false, wall = false, trigger = false,
+    esp = false, bomb = false, noflash = false, nosmoke = false,
+    bhop = false, reload = false,
+}
+local NOIR_HOOKS = {} -- flag name -> function(value), runs on toggle
 
 -- extra studs per material on top of weapon Penetration (values taken from shitaro)
 local WALL_BONUS = {
@@ -61,7 +68,7 @@ local function noirPierce(origin, offset, params, isTarget, penetration)
                 if isTarget(node) then return true, node end
                 node = node.Parent
             end
-            if not NOIR_WALL.enabled or not penetration then return false end
+            if not NOIR_FLAGS.wall or not penetration then return false end
 
             -- thickness: cast back at this part only to find the exit side
             local only = RaycastParams.new()
@@ -341,6 +348,8 @@ do
     local connection = RunService.RenderStepped:Connect(function(dt)
         local camera = workspace.CurrentCamera
         if not camera then return end
+        gui.Enabled = NOIR_FLAGS.esp
+        if not NOIR_FLAGS.esp then return end
         local now = os.clock()
         if now >= nextScan then
             nextScan = now + CONFIG.scanInterval
@@ -572,6 +581,10 @@ task.spawn(function()
     end
 
     table.insert(connections, RunService.Heartbeat:Connect(function()
+        if not NOIR_FLAGS.bomb then
+            hide()
+            return
+        end
         local good, err = pcall(update)
         if not good then
             hide()
@@ -665,6 +678,10 @@ task.spawn(function()
     end
 
     local connection = RunService.Heartbeat:Connect(function()
+        if not NOIR_FLAGS.trigger then
+            since = nil
+            return
+        end
         local good, err = pcall(step)
         if not good then
             since, nextShot = nil, os.clock() + 1
@@ -701,7 +718,7 @@ task.spawn(function()
     local original = character.SampleInput
     local function sample(self, context, ...)
         local input = original(self, context, ...)
-        if type(input) == "table" and self and self.JumpInputDown == true then
+        if type(input) == "table" and NOIR_FLAGS.bhop and self and self.JumpInputDown == true then
             local state = (context and context.State) or self.MovementState
             if type(state) == "table" then
                 local buttons = tonumber(input.Buttons) or 0
@@ -731,7 +748,7 @@ task.spawn(function()
     if env.NoirVision then env.NoirVision.unload() end
 
     local restore = {}
-    local function replace(moduleName, key, replacement)
+    local function replace(moduleName, key, flag, blocked)
         local ok, module = pcall(function()
             return require(ReplicatedStorage.Components.Common.VFXLibary[moduleName]) -- OK: "VFXLibary" is the game's spelling
         end)
@@ -740,6 +757,10 @@ task.spawn(function()
             return nil
         end
         local original = module[key]
+        local function replacement(...)
+            if NOIR_FLAGS[flag] then return blocked end
+            return original(...)
+        end
         module[key] = replacement
         table.insert(restore, function()
             if module[key] == replacement then module[key] = original end
@@ -747,10 +768,12 @@ task.spawn(function()
         return module
     end
 
-    replace("FlashEffect", "Flash", function() return false end)
-    local smoke = replace("CreateVoxelSmoke", "Create", function() return nil end)
+    replace("FlashEffect", "Flash", "noflash", false)
+    local smoke = replace("CreateVoxelSmoke", "Create", "nosmoke", nil)
     if smoke and type(smoke.DestroyAll) == "function" then
-        pcall(smoke.DestroyAll) -- clear smokes that are already up
+        NOIR_HOOKS.nosmoke = function(value)
+            if value then pcall(smoke.DestroyAll) end -- clear smokes that are already up
+        end
     end
 
     env.NoirVision = {
@@ -903,6 +926,10 @@ local originalSend = shootPacket.Send
 local shot = { weapon = nil :: any, sequence = nil :: number?, aim = nil :: Vector3? }
 
 local function redirectBullet(bullet: any, predicted: any): any
+	if not NOIR_FLAGS.silent then
+		shot.aim = nil
+		return predicted
+	end
 	local camera = workspace.CurrentCamera
 	local weapon = bullet.Weapon
 	local look = camera.CFrame.LookVector
@@ -958,7 +985,7 @@ globals.bloxStrikeSilentAim = {
 	end,
 }
 
-notify("YS HUB - BLOXSTRIKE", "Silent Aim is on. Made by Yamis_Scripts on rscripts.net")
+notify("YS HUB - BLOXSTRIKE", "Loaded. Tap N for the menu. Silent aim by Yamis_Scripts on rscripts.net")
 
 -- ===== Noir Auto Shoot: fires as soon as silent aim has a target =====
 do
@@ -976,6 +1003,7 @@ do
         local nextScan = 0
 
         local function step()
+            if not (NOIR_FLAGS.autoshoot and NOIR_FLAGS.silent) then return end
             local now = os.clock()
             if now < nextScan or now < NOIR_WALL.nextShot then return end
             nextScan = now + CONFIG.scanInterval
@@ -1016,12 +1044,10 @@ do
 end
 -- ===== end of Noir Auto Shoot =====
 
--- ===== Noir Reload: auto reload + insta reload =====
+-- ===== Noir Reload: auto reload =====
 do
     -- Stop: getgenv().NoirReload.unload()
     local CONFIG = {
-        auto = true,
-        insta = true,   -- set to false if shots stop registering after a reload
         minRounds = 1,  -- auto reload when rounds drop below this (1 = empty magazine)
         cooldown = 0.8, -- seconds between auto reload calls
     }
@@ -1033,59 +1059,12 @@ do
         return require(ReplicatedStorage.Controllers.InventoryController), -- OK
             require(ReplicatedStorage.Components.Weapon)                   -- OK: used by shitaro
     end)
-    local packets = game_.remotes.Inventory
 
-    if ok and type(Weapon.reload) == "function" and not table.isfrozen(Weapon) then
-        local originalReload = Weapon.reload
-
-        -- returns true when the reload was handled here
-        local function instant(weapon)
-            local send = packets.ReloadWeapon -- OK: used by shitaro
-            local props = weapon.Properties
-            if not send or type(send.Send) ~= "function" or type(props) ~= "table" then return false end
-            if weapon.IsDestroyed or weapon.IsEquipped ~= true or weapon.IsAdjustingSuppressor then return false end
-            if props.Class ~= "Weapon" or props.RechargeTime then return false end
-
-            local full, rounds, reserve = tonumber(props.Rounds), tonumber(weapon.Rounds), tonumber(weapon.Capacity)
-            local id = weapon.Identifier
-            if not full or not rounds or not reserve or rounds >= full or type(id) ~= "string" then return false end
-            local deathmatch = workspace:GetAttribute("Gamemode") == "Deathmatch"
-            if reserve <= 0 and not deathmatch then return false end
-
-            local magazine = packets.CreateMagazine
-            if magazine and type(magazine.Send) == "function" then pcall(magazine.Send, id) end
-            if not pcall(send.Send, { Identifier = id, Rounds = rounds, Capacity = reserve }) then return false end
-
-            if deathmatch and tonumber(props.ReloadAnimationCount) == 1 then
-                weapon.Rounds, weapon.Capacity = full, tonumber(props.Capacity) or reserve
-            else
-                local taken = math.max(math.min(full - rounds, reserve), 0)
-                weapon.Rounds, weapon.Capacity = rounds + taken, reserve - taken
-            end
-            weapon.IsReloading, weapon.IsShooting = false, false
-            weapon.CurrentReloadIdentity, weapon.CurrentWalkSpeedOverride = nil, nil
-            local track = rawget(weapon, "ReloadTrackFinishedConnection")
-            if track then
-                pcall(track.Disconnect, track)
-                weapon.ReloadTrackFinishedConnection = nil
-            end
-            return true
-        end
-
-        local function reload(weapon, ...)
-            if CONFIG.insta then
-                local good, handled = pcall(instant, weapon)
-                if good and handled then return end
-                if not good then warn("[NoirReload]", handled) end
-            end
-            return originalReload(weapon, ...)
-        end
-        Weapon.reload = reload
-
+    if ok and type(Weapon.reload) == "function" then
         local nextReload = 0
         local connection = RunService.Heartbeat:Connect(function()
             local now = os.clock()
-            if not CONFIG.auto or now < nextReload then return end
+            if not NOIR_FLAGS.reload or now < nextReload then return end
             local good, err = pcall(function()
                 local weapon = inventory.peekCurrentEquippedForMovement()
                 if not weapon or weapon.IsDestroyed or weapon.IsReloading or type(weapon.reload) ~= "function" then return end
@@ -1105,7 +1084,6 @@ do
         globals.NoirReload = {
             unload = function()
                 connection:Disconnect()
-                if Weapon.reload == reload then Weapon.reload = originalReload end
                 globals.NoirReload = nil
             end,
         }
@@ -1114,3 +1092,131 @@ do
     end
 end
 -- ===== end of Noir Reload =====
+
+-- ===== Noir Menu: tap N to open, drag the title bar =====
+do
+    -- Stop: getgenv().NoirMenu.unload()
+    if globals.NoirMenu then globals.NoirMenu.unload() end
+    local UserInputService = game:GetService("UserInputService") -- OK
+
+    local TABS = {
+        { "aim", { { "silent", "silent aim" }, { "autoshoot", "auto shoot" }, { "wall", "auto wall" } } },
+        { "trigger", { { "trigger", "trigger bot" } } },
+        { "visuals", { { "esp", "player esp" }, { "bomb", "bomb esp" }, { "noflash", "anti flash" }, { "nosmoke", "anti smoke" } } },
+        { "misc", { { "bhop", "bhop" }, { "reload", "auto reload" } } },
+    }
+    local WHITE, GREY = Color3.new(1, 1, 1), Color3.fromRGB(125, 125, 132)
+    local BG, PANEL = Color3.fromRGB(12, 12, 14), Color3.fromRGB(22, 22, 26)
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "NoirMenu"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 1100
+    local ok = pcall(function()
+        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui") -- VERIFY: gethui
+    end)
+    if not ok then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
+
+    local function make(class, parent, props)
+        local obj = Instance.new(class)
+        for key, value in props do obj[key] = value end
+        obj.Parent = parent
+        return obj
+    end
+    local function button(parent, props)
+        local b = make("TextButton", parent, {
+            BorderSizePixel = 0, AutoButtonColor = false, BackgroundColor3 = PANEL,
+            Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = GREY,
+        })
+        for key, value in props do b[key] = value end
+        return b
+    end
+    local function outline(parent)
+        make("UIStroke", parent, { Color = Color3.fromRGB(70, 70, 76), ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+    end
+
+    local open = button(gui, { Position = UDim2.new(0, 10, 0.3, 0), Size = UDim2.fromOffset(30, 30), Text = "N", TextColor3 = WHITE })
+    outline(open)
+
+    local window = make("Frame", gui, {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(280, 190), BackgroundColor3 = BG, BorderSizePixel = 0,
+        Visible = false, Active = true,
+    })
+    outline(window)
+    local bar = button(window, { Size = UDim2.new(1, 0, 0, 24), Text = "NOIR", TextColor3 = WHITE })
+    make("Frame", window, { Position = UDim2.fromOffset(0, 24), Size = UDim2.new(1, 0, 0, 1), BorderSizePixel = 0, BackgroundColor3 = WHITE })
+
+    local pages, tabs = {}, {}
+    local function select(name)
+        for key, page in pages do
+            page.Visible = key == name
+            tabs[key].TextColor3 = key == name and WHITE or GREY
+            tabs[key].BackgroundColor3 = key == name and PANEL or BG
+        end
+    end
+
+    for index, tab in TABS do
+        local name, items = tab[1], tab[2]
+        tabs[name] = button(window, {
+            Position = UDim2.fromOffset(6, 32 + (index - 1) * 28), Size = UDim2.fromOffset(72, 24), Text = name,
+        })
+        local page = make("Frame", window, {
+            Position = UDim2.fromOffset(86, 32), Size = UDim2.new(1, -92, 1, -38), BackgroundTransparency = 1,
+        })
+        pages[name] = page
+        for row, item in items do
+            local flag = item[1]
+            local line = button(page, {
+                Position = UDim2.fromOffset(0, (row - 1) * 28), Size = UDim2.new(1, 0, 0, 24),
+                Text = "      " .. item[2], TextXAlignment = Enum.TextXAlignment.Left,
+            })
+            local box = make("Frame", line, {
+                Position = UDim2.new(0, 7, 0.5, -5), Size = UDim2.fromOffset(10, 10),
+                BorderSizePixel = 0, BackgroundColor3 = WHITE,
+            })
+            outline(box)
+            local function paint()
+                box.BackgroundTransparency = NOIR_FLAGS[flag] and 0 or 1
+                line.TextColor3 = NOIR_FLAGS[flag] and WHITE or GREY
+            end
+            line.Activated:Connect(function()
+                NOIR_FLAGS[flag] = not NOIR_FLAGS[flag]
+                paint()
+                if NOIR_HOOKS[flag] then NOIR_HOOKS[flag](NOIR_FLAGS[flag]) end
+            end)
+            paint()
+        end
+        tabs[name].Activated:Connect(function() select(name) end)
+    end
+    select("aim")
+    open.Activated:Connect(function() window.Visible = not window.Visible end)
+
+    -- drag by the title bar (touch and mouse)
+    local dragging, start, origin = nil, nil, nil
+    bar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging, start, origin = input, input.Position, window.Position
+        end
+    end)
+    local moved = UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input == dragging or input.UserInputType == Enum.UserInputType.MouseMovement) then
+            local delta = input.Position - start
+            window.Position = UDim2.new(origin.X.Scale, origin.X.Offset + delta.X, origin.Y.Scale, origin.Y.Offset + delta.Y)
+        end
+    end)
+    local ended = UserInputService.InputEnded:Connect(function(input)
+        if input == dragging or input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = nil end
+    end)
+
+    globals.NoirMenu = {
+        unload = function()
+            moved:Disconnect()
+            ended:Disconnect()
+            gui:Destroy()
+            for flag in NOIR_FLAGS do NOIR_FLAGS[flag] = false end
+            globals.NoirMenu = nil
+        end,
+    }
+end
+-- ===== end of Noir Menu =====
