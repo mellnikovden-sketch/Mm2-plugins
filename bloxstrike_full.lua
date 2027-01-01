@@ -27,7 +27,8 @@ local NOIR_CFG = {
 	esp = { maxDistance = 1500, dangerDistance = 60, scanInterval = 0.2, defaultMaxHealth = 100,
 		color = Color3.new(1, 1, 1) },
 	reload = { minRounds = 1, cooldown = 0.8 }, -- minRounds 1 = reload on empty magazine
-	world = { fov = 90, hour = 12 },
+	world = { fov = 90, hour = 12, thirdDistance = 10, crossSize = 10, crossGap = 6,
+        crossThickness = 2, crossColor = Color3.new(1, 1, 1) },
 	buy = { primary = "AK-47", secondary = "none", zeus = false, he = true, flash = true, smoke = true, molotov = true },
 }
 local SETTINGS = NOIR_CFG.aim
@@ -55,7 +56,7 @@ local NOIR_FLAGS = {
     bhop = false, strafe = false, edgejump = false, jumpbug = false,
     reload = false, autoplant = false, autodefuse = false,
     norecoil = false, nospread = false, fovcircle = false, autobuy = false,
-    fov = false, fullbright = false, nofog = false, time = false,
+    fov = false, fullbright = false, nofog = false, time = false, thirdperson = false, crosshair = false,
 }
 local NOIR_HOOKS = {} -- flag name -> function(value), runs on toggle
 
@@ -1774,6 +1775,63 @@ do
         circle.Visible = true
     end
 
+    -- Shitaro-inspired forced crosshair; pure local UI, independently configurable.
+    local crossLines = {}
+    for i = 1, 4 do
+        local line = Instance.new("Frame")
+        line.AnchorPoint = Vector2.new(0.5, 0.5)
+        line.BorderSizePixel = 0
+        line.Visible = false
+        line.Parent = gui
+        crossLines[i] = line
+    end
+    local function drawCrosshair()
+        local cfg = NOIR_CFG.world
+        local length, gap, thickness = cfg.crossSize, cfg.crossGap, cfg.crossThickness
+        for i, line in ipairs(crossLines) do
+            line.Visible = NOIR_FLAGS.crosshair
+            if NOIR_FLAGS.crosshair then
+                local horizontal = i <= 2
+                local sign = (i == 1 or i == 3) and -1 or 1
+                local offset = sign * (gap + length / 2)
+                line.Size = UDim2.fromOffset(horizontal and length or thickness, horizontal and thickness or length)
+                line.Position = UDim2.new(0.5, horizontal and offset or 0, 0.5, horizontal and 0 or offset)
+                line.BackgroundColor3 = cfg.crossColor
+            end
+        end
+    end
+
+    -- Camera offset runs after Roblox's camera update and never writes player state.
+    -- Restore only our own last frame; don't overwrite a newer camera controller update.
+    local cameraBinding = "NoirThirdPerson_" .. tostring(math.random(1, 1000000000))
+    local lastCamera, lastBase, lastOutput
+    local function restoreCamera()
+        if lastCamera and lastBase and lastOutput then
+            pcall(function()
+                if lastCamera.CFrame == lastOutput then lastCamera.CFrame = lastBase end
+            end)
+        end
+        lastCamera, lastBase, lastOutput = nil, nil, nil
+    end
+    RunService:BindToRenderStep(cameraBinding, Enum.RenderPriority.Camera.Value + 1, function()
+        if not NOIR_FLAGS.thirdperson then restoreCamera() return end
+        local camera = workspace.CurrentCamera
+        if not camera then restoreCamera() return end
+        if lastCamera ~= camera then restoreCamera() end
+        local base = camera.CFrame
+        if camera == lastCamera and base == lastOutput then base = lastBase end
+        local distance = NOIR_CFG.world.thirdDistance
+        local direction = -base.LookVector * distance
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = localPlayer.Character and { localPlayer.Character } or {}
+        local hit = workspace:Raycast(base.Position, direction, params)
+        if hit then direction = direction.Unit * math.max(0, hit.Distance - 0.3) end
+        local result = base + direction
+        lastCamera, lastBase, lastOutput = camera, base, result
+        camera.CFrame = result
+    end)
+
     -- auto buy (buy calls from shitaro)
     local GROUPS = { -- same slot for different teams
         { "AK-47", "M4A1-S", "M4A4" }, { "Galil AR", "FAMAS" }, { "SG 553", "AUG" }, { "MAC-10", "MP9" },
@@ -1878,6 +1936,7 @@ do
         guard(syncFov)
         guard(world)
         guard(drawCircle)
+        guard(drawCrosshair)
     end)
     local heartbeat = RunService.Heartbeat:Connect(function()
         if not NOIR_FLAGS.autobuy then
@@ -1891,6 +1950,8 @@ do
         unload = function()
             render:Disconnect()
             heartbeat:Disconnect()
+            RunService:UnbindFromRenderStep(cameraBinding)
+            restoreCamera()
             for _, name in { "fullbright", "nofog", "time" } do release(name) end
             for _, revert in undo do pcall(revert) end
             if appliedFov and cameraController then pcall(cameraController.updateCameraFOV, DEFAULT_FOV) end
@@ -1928,6 +1989,8 @@ do
         reload = "reloads when the magazine runs low",
         autoplant = "hold C4 on a site", autodefuse = "stand within 5 studs as CT",
         autobuy = "buys your list when the buy window opens",
+        thirdperson = "moves the camera behind you; collision limited",
+        crosshair = "draws a configurable crosshair at screen center",
         fov = "camera field of view, scope zoom untouched",
         fullbright = "flat bright lighting, no shadows", nofog = "removes fog and haze", time = "local time of day",
     }
@@ -1936,7 +1999,7 @@ do
         field = Color3.fromRGB(31, 31, 39), hover = Color3.fromRGB(40, 40, 50), line = Color3.fromRGB(44, 44, 55),
         text = Color3.fromRGB(232, 232, 240), dim = Color3.fromRGB(132, 132, 148),
     }
-    local ui = { key = Enum.KeyCode.Insert, accent = Color3.new(1, 1, 1), watermark = true, scale = "auto",
+    local ui = { key = Enum.KeyCode.Insert, accent = Color3.fromRGB(177, 133, 255), watermark = true, scale = "auto",
         keylist = true, toasts = true }
 
     local connections, painters = {}, {}
@@ -2591,6 +2654,14 @@ do
     box = section(left, "CAMERA")
     feature(box, "fov", "custom fov")
     slider(box, "world.fov", "fov", NOIR_CFG.world, "fov", 70, 120, 0, " deg")
+    feature(box, "thirdperson", "third person")
+    slider(box, "world.thirdDistance", "distance", NOIR_CFG.world, "thirdDistance", 1, 30, 0, " st")
+    box = section(left, "CROSSHAIR")
+    feature(box, "crosshair", "force crosshair")
+    slider(box, "world.crossSize", "size", NOIR_CFG.world, "crossSize", 2, 40, 0, " px")
+    slider(box, "world.crossGap", "gap", NOIR_CFG.world, "crossGap", 0, 40, 0, " px")
+    slider(box, "world.crossThickness", "thickness", NOIR_CFG.world, "crossThickness", 1, 8, 0, " px")
+    colorPicker(box, "world.crossColor", "color", NOIR_CFG.world, "crossColor")
     box = section(right, "LIGHTING")
     feature(box, "fullbright", "fullbright")
     feature(box, "nofog", "no fog")
@@ -2658,6 +2729,8 @@ do
             scale.Scale = targetScale()
         end
     end)
+    label(box, { Size = UDim2.new(1, 0, 0, 28), Text = "bind: click chip  /  right click: hold or toggle",
+        TextColor3 = THEME.dim, TextSize = 10, TextWrapped = true }, row)
     action(box, "reset positions", function()
         for _, item in movable do item.target.Position = item.home end
     end)
