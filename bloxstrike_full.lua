@@ -1015,3 +1015,102 @@ do
     end
 end
 -- ===== end of Noir Auto Shoot =====
+
+-- ===== Noir Reload: auto reload + insta reload =====
+do
+    -- Stop: getgenv().NoirReload.unload()
+    local CONFIG = {
+        auto = true,
+        insta = true,   -- set to false if shots stop registering after a reload
+        minRounds = 1,  -- auto reload when rounds drop below this (1 = empty magazine)
+        cooldown = 0.8, -- seconds between auto reload calls
+    }
+
+    if globals.NoirReload then globals.NoirReload.unload() end
+
+    local RunService = game:GetService("RunService") -- OK
+    local ok, inventory, Weapon = pcall(function()
+        return require(ReplicatedStorage.Controllers.InventoryController), -- OK
+            require(ReplicatedStorage.Components.Weapon)                   -- OK: used by shitaro
+    end)
+    local packets = game_.remotes.Inventory
+
+    if ok and type(Weapon.reload) == "function" and not table.isfrozen(Weapon) then
+        local originalReload = Weapon.reload
+
+        -- returns true when the reload was handled here
+        local function instant(weapon)
+            local send = packets.ReloadWeapon -- OK: used by shitaro
+            local props = weapon.Properties
+            if not send or type(send.Send) ~= "function" or type(props) ~= "table" then return false end
+            if weapon.IsDestroyed or weapon.IsEquipped ~= true or weapon.IsAdjustingSuppressor then return false end
+            if props.Class ~= "Weapon" or props.RechargeTime then return false end
+
+            local full, rounds, reserve = tonumber(props.Rounds), tonumber(weapon.Rounds), tonumber(weapon.Capacity)
+            local id = weapon.Identifier
+            if not full or not rounds or not reserve or rounds >= full or type(id) ~= "string" then return false end
+            local deathmatch = workspace:GetAttribute("Gamemode") == "Deathmatch"
+            if reserve <= 0 and not deathmatch then return false end
+
+            local magazine = packets.CreateMagazine
+            if magazine and type(magazine.Send) == "function" then pcall(magazine.Send, id) end
+            if not pcall(send.Send, { Identifier = id, Rounds = rounds, Capacity = reserve }) then return false end
+
+            if deathmatch and tonumber(props.ReloadAnimationCount) == 1 then
+                weapon.Rounds, weapon.Capacity = full, tonumber(props.Capacity) or reserve
+            else
+                local taken = math.max(math.min(full - rounds, reserve), 0)
+                weapon.Rounds, weapon.Capacity = rounds + taken, reserve - taken
+            end
+            weapon.IsReloading, weapon.IsShooting = false, false
+            weapon.CurrentReloadIdentity, weapon.CurrentWalkSpeedOverride = nil, nil
+            local track = rawget(weapon, "ReloadTrackFinishedConnection")
+            if track then
+                pcall(track.Disconnect, track)
+                weapon.ReloadTrackFinishedConnection = nil
+            end
+            return true
+        end
+
+        local function reload(weapon, ...)
+            if CONFIG.insta then
+                local good, handled = pcall(instant, weapon)
+                if good and handled then return end
+                if not good then warn("[NoirReload]", handled) end
+            end
+            return originalReload(weapon, ...)
+        end
+        Weapon.reload = reload
+
+        local nextReload = 0
+        local connection = RunService.Heartbeat:Connect(function()
+            local now = os.clock()
+            if not CONFIG.auto or now < nextReload then return end
+            local good, err = pcall(function()
+                local weapon = inventory.peekCurrentEquippedForMovement()
+                if not weapon or weapon.IsDestroyed or weapon.IsReloading or type(weapon.reload) ~= "function" then return end
+                local props = weapon.Properties
+                if not props or props.Class ~= "Weapon" then return end
+                if type(weapon.Rounds) ~= "number" or weapon.Rounds >= CONFIG.minRounds then return end
+                if (tonumber(weapon.Capacity) or 0) <= 0 and workspace:GetAttribute("Gamemode") ~= "Deathmatch" then return end
+                nextReload = now + CONFIG.cooldown
+                weapon:reload()
+            end)
+            if not good then
+                nextReload = now + 1
+                warn("[NoirReload]", err)
+            end
+        end)
+
+        globals.NoirReload = {
+            unload = function()
+                connection:Disconnect()
+                if Weapon.reload == reload then Weapon.reload = originalReload end
+                globals.NoirReload = nil
+            end,
+        }
+    else
+        warn("[NoirReload] weapon module not found or frozen:", inventory)
+    end
+end
+-- ===== end of Noir Reload =====
