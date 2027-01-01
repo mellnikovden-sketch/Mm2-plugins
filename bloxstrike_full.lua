@@ -24,44 +24,8 @@ local NOIR_CFG = {
 	autoshoot = { interval = 0.1, scanInterval = 0.03 },
 	trigger = { delay = 0.08, interval = 0.1, maxRange = 500,
 		hitbox = { head = true, chest = true, stomach = true, arms = true, legs = false } },
-	-- ESP2D settings ported from del1veryScrypt.txt; every ESP toggle starts off
-	esp = {
-		esp = false,
-		espEnemyColor = Color3.fromRGB(255, 60, 60),
-		espTeam = false,
-		espTeamColor = Color3.fromRGB(60, 160, 255),
-		espFill = 0.6,
-		espNames = false,
-		espDistance = false,
-		espChams = false,
-		espChamsOccluded = false,
-		espBox = false,
-		espBoxStyle = "Corner",
-		espBoxFill = false,
-		espHealth = false,
-		espHealthText = false,
-		espArmor = false,
-		espWeapon = false,
-		espSkeleton = false,
-		espHeadDot = false,
-		espSnap = false,
-		espSnapFrom = "Bottom",
-		espArrows = false,
-		espArrowRadius = 220,
-		espArrowSize = 14,
-		espVisCheck = false,
-		espVisColor = Color3.fromRGB(90, 255, 120),
-		espMaxDist = 3000,
-		espTextSize = 12,
-		espFlags = false,
-		espDormant = false,
-		espDormantTime = 4,
-		espFade = 0.35,
-		espChamsMode = "Glow",
-		espColorMode = "Enemy / Teammate",
-		espTColor = Color3.fromRGB(255, 170, 60),
-		espCTColor = Color3.fromRGB(80, 150, 255),
-	},
+	esp = { maxDistance = 1500, dangerDistance = 60, scanInterval = 0.2, defaultMaxHealth = 100,
+		color = Color3.new(1, 1, 1) },
 	reload = { minRounds = 1, cooldown = 0.8 }, -- minRounds 1 = reload on empty magazine
 	world = { fov = 90, hour = 12 },
 	buy = { primary = "AK-47", secondary = "none", zeus = false, he = true, flash = true, smoke = true, molotov = true },
@@ -248,780 +212,248 @@ if not game:IsLoaded() then
 	game.Loaded:Wait()
 end
 
--- ===== Noir ESP: del1veryScrypt ESP2D mechanics, adapted to BloxStrike =====
+-- ===== Noir ESP (independent from silent aim) =====
 do
     -- Stop: getgenv().NoirESP.unload()
     local CONFIG = NOIR_CFG.esp
+
     local Players = game:GetService("Players")       -- OK
     local RunService = game:GetService("RunService") -- OK
-    local HttpService = game:GetService("HttpService") -- OK
-    local ReplicatedStorage = game:GetService("ReplicatedStorage") -- OK
     local localPlayer = Players.LocalPlayer
     local env = (type(getgenv) == "function" and getgenv()) or _G
-    if env.NoirESP and type(env.NoirESP.unload) == "function" then pcall(env.NoirESP.unload) end
+    if env.NoirESP then env.NoirESP.unload() end
 
-    local BLACK = Color3.new(0, 0, 0)
-    local WHITE = Color3.new(1, 1, 1)
-    local RED = Color3.fromRGB(255, 60, 60)
-    local GREEN = Color3.fromRGB(90, 255, 110)
-    local BLUE = Color3.fromRGB(90, 170, 255)
-    local DORMANT = Color3.fromRGB(150, 150, 160)
-    local NO_RAW = {}
-
-    -- W2S: Z > 0 is in front; viewport X grows right, Y grows down; source distance scale is 0.28
-    -- bone pairs use Roblox part names
-    local BONES = {
-        { "Head", "UpperTorso" },
-        { "UpperTorso", "LowerTorso" },
-        { "UpperTorso", "LeftUpperArm" },
-        { "LeftUpperArm", "LeftLowerArm" },
-        { "LeftLowerArm", "LeftHand" },
-        { "UpperTorso", "RightUpperArm" },
-        { "RightUpperArm", "RightLowerArm" },
-        { "RightLowerArm", "RightHand" },
-        { "LowerTorso", "LeftUpperLeg" },
-        { "LeftUpperLeg", "LeftLowerLeg" },
-        { "LeftLowerLeg", "LeftFoot" },
-        { "LowerTorso", "RightUpperLeg" },
-        { "RightUpperLeg", "RightLowerLeg" },
-        { "RightLowerLeg", "RightFoot" },
-    }
+    local TEAMS = { ["Terrorists"] = true, ["Counter-Terrorists"] = true }
+    local CALM = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.new(1, 1, 1)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(120, 120, 120)),
+        ColorSequenceKeypoint.new(1, Color3.new(1, 1, 1)),
+    })
+    local DANGER = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.new(1, 1, 1)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(0, 0, 0)),
+        ColorSequenceKeypoint.new(1, Color3.new(1, 1, 1)),
+    })
 
     local gui = Instance.new("ScreenGui")
     gui.Name = "NoirESP"
     gui.IgnoreGuiInset = true
     gui.ResetOnSpawn = false
     gui.DisplayOrder = 999
-    gui.Enabled = false
-    local parent
-    local parentOk = pcall(function()
-        parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui") -- VERIFY: gethui
-        if typeof(parent) ~= "Instance" then error("invalid gui parent") end
-        gui.Parent = parent
+    local ok = pcall(function()
+        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui") -- VERIFY: gethui
     end)
-    if not parentOk then
-        gui.Parent = localPlayer:WaitForChild("PlayerGui")
+    if not ok then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
+
+    local function make(class, parent, props)
+        local obj = Instance.new(class)
+        for key, value in props do obj[key] = value end
+        obj.Parent = parent
+        return obj
     end
 
-    local holder = Instance.new("Folder")
-    holder.Name = "ZamlbloxESP"
-    holder.Parent = gui
-    local layer = Instance.new("Frame")
-    layer.Name = "ESP2D"
-    layer.Size = UDim2.fromScale(1, 1)
-    layer.BackgroundTransparency = 1
-    layer.Parent = gui
+    local function text(parent, props)
+        local t = make("TextLabel", parent, {
+            BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 11,
+            TextColor3 = Color3.new(1, 1, 1), TextStrokeTransparency = 0.3,
+        })
+        for key, value in props do t[key] = value end
+        return t
+    end
 
     local cache = {}
-    local connections = {}
-    local rayParams = RaycastParams.new()
-    rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
-    local function attr(entity, key)
-        if not entity then return nil end
-        local good, value = pcall(function() return entity:GetAttribute(key) end)
-        if not good then return nil end
-        return value -- preserve false: Dead=false is required by dormant esp
-    end
+    local function newEntry(title)
+        local e = { title = title, ghost = 1, meters = -1, hpShown = -1 }
+        e.box = make("Frame", gui, { BackgroundTransparency = 1, Visible = false })
+        local stroke = make("UIStroke", e.box, { Thickness = 2, Color = Color3.new(1, 1, 1) })
+        e.gradient = make("UIGradient", stroke, { Color = CALM })
 
-    local function isPlayer(entity)
-        return entity and entity:IsA("Player")
-    end
-
-    local function characterOf(entity)
-        if not entity then return nil end
-        if isPlayer(entity) then return entity.Character end
-        return entity -- bot and zombie entries are models
-    end
-
-    local function displayName(entity)
-        if not entity then return "?" end
-        if isPlayer(entity) then return entity.DisplayName end
-        return entity.Name
-    end
-
-    local function isBot(entity)
-        return entity ~= nil and not isPlayer(entity)
-    end
-
-    local function teammate(entity)
-        if not entity or entity == localPlayer then return true end
-        if workspace:GetAttribute("Gamemode") == "Deathmatch" then return false end
-        local mine = attr(localPlayer, "Team")
-        local theirs = attr(entity, "Team")
-        -- unknown teams are treated as enemies; zombies have no team and stay enemies
-        return mine ~= nil and theirs == mine
-    end
-
-    local function liveCharacter(entity)
-        local char = characterOf(entity)
-        if not char or not char:IsDescendantOf(workspace) then return nil end
-        if attr(char, "Dead") or attr(char, "Ragdolled") then return nil end
-        local health = tonumber(attr(char, "Health"))
-        if health and health <= 0 then return nil end
-        if not char:FindFirstChild("Head") then return nil end
-        return char
-    end
-
-    local function dormantCharacter(entity)
-        local char = characterOf(entity)
-        if not char or char:IsDescendantOf(workspace) then return nil end
-        if attr(char, "Dead") or attr(entity, "Dead") ~= false then return nil end
-        if not char:FindFirstChild("Head") then return nil end
-        return char
-    end
-
-    local horde = nil
-    local hordeRetry = 0
-    local active = true
-    local function loadHorde()
-        -- same controller path already used by bloxstrike_full.lua.txt; never yield in RenderStepped
-        if not active or horde or os.clock() < hordeRetry then return end
-        hordeRetry = os.clock() + 1
-        task.spawn(function()
-            local good, result = pcall(function()
-                return require(ReplicatedStorage.Controllers.HordeController) -- VERIFY: horde controller
-            end)
-            if active and good and type(result) == "table" then horde = result end
-        end)
-    end
-    local function liveShells()
-        loadHorde()
-        if type(horde) == "table" and type(horde.GetLiveShells) == "function" then
-            local good, result = pcall(horde.GetLiveShells)
-            if good and type(result) == "table" then return result end
+        local back = make("Frame", e.box, {
+            BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(15, 15, 20),
+            Position = UDim2.new(0, -8, 0, 0), Size = UDim2.new(0, 4, 1, 0),
+        })
+        local function fill(color)
+            return make("Frame", back, {
+                BorderSizePixel = 0, BackgroundColor3 = color,
+                AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1),
+                Size = UDim2.fromScale(1, 1),
+            })
         end
-        local list = {}
-        local shells = workspace:FindFirstChild("HordeShells")
-        if shells then
-            for _, zombie in shells:GetChildren() do
-                if zombie:IsA("Model") and zombie:FindFirstChild("Head") then table.insert(list, zombie) end
-            end
-        end
-        return list
+        e.trail = fill(Color3.fromRGB(110, 110, 110)) -- grey "damage ghost"
+        e.bar = fill(Color3.new(1, 1, 1))
+
+        e.name = text(e.box, {
+            AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 0, -3),
+            Size = UDim2.fromOffset(200, 13),
+        })
+        e.hp = text(e.box, {
+            AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 1, 3),
+            Size = UDim2.fromOffset(120, 13),
+        })
+        e.gem = make("Frame", e.box, {
+            BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.new(0.5, 0, 0, -23), Size = UDim2.fromOffset(7, 7),
+        })
+        e.arrow = text(gui, {
+            Text = "▲", TextSize = 20, AnchorPoint = Vector2.new(0.5, 0.5),
+            Size = UDim2.fromOffset(24, 24), Visible = false,
+        })
+        return e
     end
 
-    local entityCache = {}
-    local entityCacheAt = -1
-    local function entities()
-        local now = os.clock()
-        if entityCacheAt >= 0 and now - entityCacheAt < 0.2 then return entityCache end
+    local function destroy(model)
+        cache[model].box:Destroy()
+        cache[model].arrow:Destroy()
+        cache[model] = nil
+    end
+
+    local function isEnemy(team)
+        local mine = localPlayer:GetAttribute("Team")
+        if not TEAMS[mine] or not TEAMS[team] then return false end
+        return workspace:GetAttribute("Gamemode") == "Deathmatch" or team ~= mine
+    end
+
+    local function isAlive(model)
+        return model:IsDescendantOf(workspace)
+            and model:GetAttribute("Dead") ~= true
+            and model:GetAttribute("ClientCharacterPresentationVisible") ~= false
+            and (tonumber(model:GetAttribute("Health")) or 1) > 0
+    end
+
+    local function scan()
         local list = {}
         for _, player in Players:GetPlayers() do
-            if player ~= localPlayer then table.insert(list, player) end
-        end
-        local characters = workspace:FindFirstChild("Characters")
-        if characters then
-            for _, bot in characters:GetChildren() do
-                if bot:IsA("Model") and attr(bot, "Bot") == true then table.insert(list, bot) end
+            local char = player.Character
+            if player ~= localPlayer and char and player:GetAttribute("Dead") ~= true
+                and isEnemy(player:GetAttribute("Team")) and isAlive(char) then
+                list[char] = player.DisplayName
             end
         end
-        for _, zombie in ipairs(liveShells()) do
-            if typeof(zombie) == "Instance" and zombie:IsA("Model") and zombie:FindFirstChild("Head") then
-                table.insert(list, zombie)
-            end
-        end
-        entityCache, entityCacheAt = list, now
-        return list
-    end
-
-    -- VERIFY: CurrentEquipped/Armor JSON and the player attribute names against the live game
-    local function decode(value)
-        if type(value) ~= "string" or value == "" then return nil end
-        local good, data = pcall(HttpService.JSONDecode, HttpService, value)
-        if good and type(data) == "table" then return data end
-        return nil
-    end
-
-    local function equippedName(entity, entry)
-        local raw = attr(entity, "CurrentEquipped")
-        if raw ~= entry.eqRaw then
-            entry.eqRaw = raw
-            local data = decode(raw)
-            entry.eqName = type(data) == "table" and type(data.Name) == "string" and data.Name or nil
-        end
-        return entry.eqName
-    end
-
-    local function armorValue(entity, entry)
-        local raw = attr(entity, "Armor")
-        if raw ~= entry.arRaw then
-            entry.arRaw = raw
-            local data = decode(raw)
-            entry.arValue = type(data) == "table" and tonumber(data.Health) or 0
-            entry.arHelmet = type(data) == "table" and type(data.Type) == "string"
-                and string.find(data.Type, "Helmet", 1, true) ~= nil or false
-        end
-        return tonumber(entry.arValue) or 0
-    end
-
-    local function immune(entity)
-        if attr(entity, "Invincible") == true then return true end
-        local char = characterOf(entity)
-        if not char then return false end
-        if attr(char, "Invincible") == true then return true end
-        for _, other in ipairs(entities()) do
-            if characterOf(other) == char and attr(other, "Invincible") == true then return true end
-        end
-        return false
-    end
-
-    local function frame(parent, zIndex, color)
-        local object = Instance.new("Frame")
-        object.BorderSizePixel = 0
-        object.BackgroundColor3 = color or BLACK
-        object.Visible = false
-        object.ZIndex = zIndex
-        object.Parent = parent
-        return object
-    end
-
-    local function centeredFrame(parent, zIndex)
-        local object = frame(parent, zIndex)
-        object.AnchorPoint = Vector2.new(0.5, 0.5)
-        return object
-    end
-
-    local function text(parent)
-        local object = Instance.new("TextLabel")
-        object.BackgroundTransparency = 1
-        object.Font = Enum.Font.GothamBold
-        object.TextStrokeTransparency = 0.35
-        object.TextStrokeColor3 = BLACK
-        object.AnchorPoint = Vector2.new(0.5, 0)
-        object.Visible = false
-        object.ZIndex = 4
-        object.Parent = parent
-        return object
-    end
-
-    local function rect(object, x, y, width, height)
-        object.Position = UDim2.fromOffset(x, y)
-        object.Size = UDim2.fromOffset(width, height)
-        object.Visible = true
-    end
-
-    -- radians, normalized to [-pi, pi]; screen y grows down
-    local function normalizeAngle(value)
-        return (value + math.pi) % (2 * math.pi) - math.pi
-    end
-
-    local function line(object, x1, y1, x2, y2, thickness, color)
-        local dx, dy = x2 - x1, y2 - y1
-        object.Position = UDim2.fromOffset((x1 + x2) / 2, (y1 + y2) / 2)
-        object.Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy), thickness)
-        local angle = 0
-        if dx ~= 0 or dy ~= 0 then angle = normalizeAngle(math.atan2(dy, dx)) end
-        object.Rotation = math.deg(angle)
-        object.BackgroundColor3 = color
-        object.Visible = true
-    end
-
-    local function destroyEntry(entity)
-        local entry = cache[entity]
-        if not entry then return end
-        if entry.highlight then entry.highlight:Destroy() end
-        if entry.root then entry.root:Destroy() end
-        if entry.outer then entry.outer:Destroy() end
-        cache[entity] = nil
-    end
-
-    local function clearAll()
-        local keys = {}
-        for entity in pairs(cache) do table.insert(keys, entity) end
-        for _, entity in ipairs(keys) do destroyEntry(entity) end
-    end
-
-    local function createEntry(entity, char)
-        destroyEntry(entity)
-        local highlight = Instance.new("Highlight")
-        highlight.OutlineTransparency = 0
-        highlight.Adornee = char
-        highlight.Enabled = false
-        highlight.Parent = holder
-
-        local root = frame(layer, 1)
-        root.BackgroundTransparency = 1
-        local outer = frame(layer, 1)
-        outer.BackgroundTransparency = 1
-        local entry = {
-            highlight = highlight,
-            root = root,
-            outer = outer,
-            char = char,
-            vis = false,
-            visAt = 0,
-            alpha = 0,
-            fadeApplied = -1,
-            dormant = false,
-            eqRaw = NO_RAW,
-            arRaw = NO_RAW,
-        }
-
-        entry.fill = frame(root, 1)
-        entry.fill.BackgroundTransparency = 0.82
-        entry.boxOut, entry.box = {}, {}
-        for index = 1, 8 do
-            entry.boxOut[index] = frame(root, 2)
-            entry.box[index] = frame(root, 3)
-        end
-        entry.hpBack, entry.hpBar = frame(root, 2), frame(root, 3)
-        entry.arBack, entry.arBar = frame(root, 2), frame(root, 3, BLUE)
-        entry.hpText = text(root)
-        entry.hpText.AnchorPoint = Vector2.new(1, 0.5)
-        entry.name, entry.weapon, entry.dist = text(root), text(root), text(root)
-        entry.flags = text(root)
-        entry.flags.AnchorPoint = Vector2.new(0, 0)
-        entry.flags.RichText = true
-        entry.flags.TextXAlignment = Enum.TextXAlignment.Left
-        entry.flags.TextYAlignment = Enum.TextYAlignment.Top
-
-        entry.bones = {}
-        for index = 1, #BONES do entry.bones[index] = centeredFrame(root, 2) end
-        entry.headDot = frame(root, 3)
-        entry.headDot.AnchorPoint = Vector2.new(0.5, 0.5)
-        entry.headDot.BackgroundTransparency = 1
-        local corner = Instance.new("UICorner")
-        corner.CornerRadius = UDim.new(1, 0)
-        corner.Parent = entry.headDot
-        entry.headStroke = Instance.new("UIStroke")
-        entry.headStroke.Thickness = 1
-        entry.headStroke.Transparency = 0
-        entry.headStroke.Parent = entry.headDot
-        entry.snapOut, entry.snap = centeredFrame(outer, 1), centeredFrame(outer, 2)
-        entry.snapOut.BackgroundTransparency = 0.5
-        entry.arrow = { centeredFrame(outer, 3), centeredFrame(outer, 3) }
-
-        entry.fade = {}
-        local function track(object, property, base)
-            table.insert(entry.fade, { object, property, base })
-        end
-        track(entry.fill, "BackgroundTransparency", 0.82)
-        for index = 1, 8 do
-            track(entry.boxOut[index], "BackgroundTransparency", 0)
-            track(entry.box[index], "BackgroundTransparency", 0)
-        end
-        for _, object in ipairs({ entry.hpBack, entry.hpBar, entry.arBack, entry.arBar, entry.snap,
-            entry.arrow[1], entry.arrow[2] }) do
-            track(object, "BackgroundTransparency", 0)
-        end
-        track(entry.snapOut, "BackgroundTransparency", 0.5)
-        for _, object in ipairs({ entry.hpText, entry.name, entry.weapon, entry.dist, entry.flags }) do
-            track(object, "TextTransparency", 0)
-            track(object, "TextStrokeTransparency", 0.35)
-        end
-        for _, object in ipairs(entry.bones) do track(object, "BackgroundTransparency", 0) end
-        track(entry.headStroke, "Transparency", 0)
-
-        cache[entity] = entry
-        return entry
-    end
-
-    local function applyFade(entry)
-        local amount = 1 - entry.alpha
-        if amount == entry.fadeApplied then return end
-        entry.fadeApplied = amount
-        for _, item in ipairs(entry.fade) do
-            local object, property, base = item[1], item[2], item[3]
-            if object then object[property] = base + (1 - base) * amount end
-        end
-    end
-
-    local function boxCorners(entry, x, y, width, height, color)
-        local portion = CONFIG.espBoxStyle == "Full" and 0.5 or 0.25
-        local cornerWidth = math.ceil(width * portion)
-        local cornerHeight = math.ceil(height * portion)
-        local parts = {
-            { x, y, cornerWidth, 1 },
-            { x, y, 1, cornerHeight },
-            { x + width - cornerWidth, y, cornerWidth, 1 },
-            { x + width - 1, y, 1, cornerHeight },
-            { x, y + height - 1, cornerWidth, 1 },
-            { x, y + height - cornerHeight, 1, cornerHeight },
-            { x + width - cornerWidth, y + height - 1, cornerWidth, 1 },
-            { x + width - 1, y + height - cornerHeight, 1, cornerHeight },
-        }
-        for index = 1, 8 do
-            local part = parts[index]
-            rect(entry.boxOut[index], part[1] - 1, part[2] - 1, part[3] + 2, part[4] + 2)
-            rect(entry.box[index], part[1], part[2], part[3], part[4])
-            entry.box[index].BackgroundColor3 = color
-        end
-    end
-
-    local function draw(entity, char, entry, isTeammate, camera, viewport, now)
-        local head = char:FindFirstChild("Head")
-        local root = char:FindFirstChild("HumanoidRootPart") or head
-        if not head or not root then return false end
-        local distance = (head.Position - camera.CFrame.Position).Magnitude
-        if distance > CONFIG.espMaxDist and CONFIG.espMaxDist < 3000 then
-            entry.root.Visible, entry.outer.Visible, entry.highlight.Enabled = false, false, false
-            return true
-        end
-
-        if CONFIG.espVisCheck == true and not isTeammate and not entry.dormant then
-            if now - entry.visAt > 0.12 then
-                entry.visAt = now
-                local filter = {}
-                local own = characterOf(localPlayer)
-                if own then table.insert(filter, own) end
-                table.insert(filter, camera)
-                rayParams.FilterDescendantsInstances = filter
-                local hit = workspace:Raycast(camera.CFrame.Position, head.Position - camera.CFrame.Position, rayParams)
-                entry.vis = hit == nil or hit.Instance:IsDescendantOf(char)
-            end
-        else
-            entry.vis = false
-        end
-
-        local color
-        if CONFIG.espColorMode == "Team Side" then
-            local team = attr(entity, "Team")
-            color = team == "Terrorists" and CONFIG.espTColor
-                or team == "Counter-Terrorists" and CONFIG.espCTColor
-                or isTeammate and CONFIG.espTeamColor or CONFIG.espEnemyColor
-        elseif CONFIG.espColorMode == "Player Color" then
-            local playerColor = attr(entity, "CompetitivePlayerColor")
-            color = typeof(playerColor) == "Color3" and playerColor
-                or isTeammate and CONFIG.espTeamColor or CONFIG.espEnemyColor
-        else
-            color = isTeammate and CONFIG.espTeamColor or CONFIG.espEnemyColor
-        end
-        if entry.vis then color = CONFIG.espVisColor end
-        if entry.dormant then color = DORMANT end
-
-        local chamsColor = color
-        local fillTransparency = CONFIG.espFill
-        local mode = CONFIG.espChamsMode
-        if mode == "Outline" then
-            fillTransparency = 1
-        elseif mode == "Solid" then
-            fillTransparency = 0
-        elseif mode == "Pulse" then
-            fillTransparency = 0.5 + 0.38 * math.sin(now * 4.5)
-        elseif mode == "Rainbow" then
-            chamsColor = Color3.fromHSV((now * 0.25) % 1, 0.85, 1)
-        elseif mode == "Health" then
-            local health = math.clamp(tonumber(attr(char, "Health")) or 100, 0, 100)
-            chamsColor = RED:Lerp(GREEN, health / 100)
-        end
-        local fade = 1 - entry.alpha
-        entry.highlight.Enabled = CONFIG.espChams == true and not entry.dormant
-        entry.highlight.DepthMode = CONFIG.espChamsOccluded == true
-            and Enum.HighlightDepthMode.Occluded or Enum.HighlightDepthMode.AlwaysOnTop
-        entry.highlight.FillColor, entry.highlight.OutlineColor = chamsColor, chamsColor
-        entry.highlight.FillTransparency = fillTransparency + (1 - fillTransparency) * fade
-        entry.highlight.OutlineTransparency = fade
-
-        local bottomY = root.Position.Y - 3
-        local leftFoot, rightFoot = char:FindFirstChild("LeftFoot"), char:FindFirstChild("RightFoot")
-        if leftFoot and rightFoot then
-            bottomY = math.min(leftFoot.Position.Y, rightFoot.Position.Y) - leftFoot.Size.Y / 2
-        end
-        local topPoint = camera:WorldToViewportPoint(Vector3.new(root.Position.X,
-            head.Position.Y + head.Size.Y / 2 + 0.25, root.Position.Z)) -- OK: camera projection
-        local bottomPoint = camera:WorldToViewportPoint(Vector3.new(root.Position.X, bottomY, root.Position.Z))
-        local height = bottomPoint.Y - topPoint.Y
-        local width = height * 0.52
-        local centerX = (topPoint.X + bottomPoint.X) / 2
-        local onScreen = topPoint.Z > 0 and bottomPoint.Z > 0 and height > 2
-            and centerX + width / 2 > 0 and centerX - width / 2 < viewport.X
-            and bottomPoint.Y > 0 and topPoint.Y < viewport.Y
-
-        entry.outer.Visible = true
-        local showArrows = CONFIG.espArrows == true and not onScreen
-        entry.arrow[1].Visible, entry.arrow[2].Visible = showArrows, showArrows
-        if showArrows then
-            local relative = camera.CFrame:PointToObjectSpace(root.Position)
-            local dx, dy = relative.X, -relative.Y
-            local length = math.sqrt(dx * dx + dy * dy)
-            if length < 0.001 then dx, dy, length = 0, 1, 1 end
-            local angle = normalizeAngle(math.atan2(dy / length, dx / length))
-            local ax = viewport.X / 2 + math.cos(angle) * CONFIG.espArrowRadius
-            local ay = viewport.Y / 2 + math.sin(angle) * CONFIG.espArrowRadius
-            for index = 1, 2 do
-                local arrowAngle = angle + math.pi + (index == 1 and 0.5 or -0.5)
-                line(entry.arrow[index], ax, ay,
-                    ax + math.cos(arrowAngle) * CONFIG.espArrowSize,
-                    ay + math.sin(arrowAngle) * CONFIG.espArrowSize, 2, color)
-            end
-        end
-
-        local showSnap = CONFIG.espSnap == true and onScreen
-        entry.snap.Visible, entry.snapOut.Visible = showSnap, showSnap
-        if showSnap then
-            local originY = CONFIG.espSnapFrom == "Top" and 0
-                or CONFIG.espSnapFrom == "Center" and viewport.Y / 2 or viewport.Y
-            line(entry.snapOut, viewport.X / 2, originY, centerX, bottomPoint.Y, 3, BLACK)
-            entry.snapOut.BackgroundTransparency = 0.5
-            line(entry.snap, viewport.X / 2, originY, centerX, bottomPoint.Y, 1, color)
-        end
-
-        entry.root.Visible = onScreen
-        if not onScreen then return true end
-
-        local x, y = math.floor(centerX - width / 2), math.floor(topPoint.Y)
-        local boxWidth, boxHeight = math.floor(width), math.floor(height)
-        if CONFIG.espBox == true then
-            boxCorners(entry, x, y, boxWidth, boxHeight, color)
-        else
-            for index = 1, 8 do
-                entry.boxOut[index].Visible, entry.box[index].Visible = false, false
-            end
-        end
-        entry.fill.Visible = CONFIG.espBoxFill == true
-        if entry.fill.Visible then
-            rect(entry.fill, x, y, boxWidth, boxHeight)
-            entry.fill.BackgroundColor3 = color
-        end
-
-        local health = math.clamp(tonumber(attr(char, "Health")) or 100, 0, 100)
-        entry.hpBack.Visible, entry.hpBar.Visible = CONFIG.espHealth == true, CONFIG.espHealth == true
-        entry.hpText.Visible = CONFIG.espHealth == true and CONFIG.espHealthText == true and health < 100
-        if CONFIG.espHealth == true then
-            local barHeight = math.max(math.floor((boxHeight * health) / 100), 1)
-            rect(entry.hpBack, x - 6, y - 1, 4, boxHeight + 2)
-            rect(entry.hpBar, x - 5, (y + boxHeight) - barHeight, 2, barHeight)
-            entry.hpBar.BackgroundColor3 = RED:Lerp(GREEN, health / 100)
-            if entry.hpText.Visible then
-                entry.hpText.Position = UDim2.fromOffset(x - 8, (y + boxHeight) - barHeight)
-                entry.hpText.Size = UDim2.fromOffset(30, 10)
-                entry.hpText.TextXAlignment = Enum.TextXAlignment.Right
-                entry.hpText.TextSize = math.max(CONFIG.espTextSize - 2, 9)
-                entry.hpText.TextColor3 = WHITE
-                entry.hpText.Text = tostring(math.floor(health + 0.5))
-            end
-        end
-
-        local infoY = (y + boxHeight) + 2
-        local armor = CONFIG.espArmor == true and armorValue(entity, entry) or 0
-        local showArmor = CONFIG.espArmor == true and armor > 0
-        entry.arBack.Visible, entry.arBar.Visible = showArmor, showArmor
-        if showArmor then
-            rect(entry.arBack, x - 1, infoY, boxWidth + 2, 4)
-            rect(entry.arBar, x, infoY + 1,
-                math.max(math.floor((boxWidth * math.clamp(armor, 0, 100)) / 100), 1), 2)
-            infoY = infoY + 5
-        end
-
-        local textSize = CONFIG.espTextSize
-        entry.name.Visible = CONFIG.espNames == true
-        if entry.name.Visible then
-            entry.name.Position = UDim2.fromOffset(centerX, (y - textSize) - 4)
-            entry.name.Size = UDim2.fromOffset(200, textSize + 2)
-            entry.name.TextSize, entry.name.TextColor3 = textSize, entry.dormant and color or WHITE
-            entry.name.Text = entry.dormant
-                and string.format("%s  %.0fs ago", displayName(entity), now - (entry.dormantAt or now))
-                or displayName(entity)
-        end
-
-        local weapon = CONFIG.espWeapon == true and equippedName(entity, entry) or nil
-        entry.weapon.Visible = weapon ~= nil and weapon ~= false
-        if entry.weapon.Visible then
-            entry.weapon.Position = UDim2.fromOffset(centerX, infoY)
-            entry.weapon.Size = UDim2.fromOffset(200, textSize + 2)
-            entry.weapon.TextSize, entry.weapon.TextColor3, entry.weapon.Text = textSize, color, weapon
-            infoY = infoY + textSize + 1
-        end
-
-        entry.dist.Visible = CONFIG.espDistance == true
-        if entry.dist.Visible then
-            entry.dist.Position = UDim2.fromOffset(centerX, infoY)
-            entry.dist.Size = UDim2.fromOffset(200, textSize + 2)
-            entry.dist.TextSize = math.max(textSize - 1, 9)
-            entry.dist.TextColor3 = Color3.fromRGB(210, 210, 215)
-            entry.dist.Text = math.floor(distance * 0.28) .. "m"
-        end
-
-        entry.flags.Visible = CONFIG.espFlags == true
-        if entry.flags.Visible then
-            local flags = {}
-            local armorNow = armorValue(entity, entry)
-            if armorNow > 0 then
-                table.insert(flags, '<font color="#6FB4FF">' .. (entry.arHelmet and "HK" or "K") .. "</font>")
-            end
-            local money = tonumber(attr(entity, "Money"))
-            if money then table.insert(flags, '<font color="#7CE38B">$' .. math.floor(money) .. "</font>") end
-            if (tonumber(attr(entity, "ScopeIncrement")) or 0) > 0 then
-                table.insert(flags, '<font color="#5CE1E6">ZOOM</font>')
-            end
-            if attr(entity, "HasDefuseKit") == true then
-                table.insert(flags, '<font color="#C9A6FF">KIT</font>')
-            end
-            if attr(entity, "IsCrouching") == true then
-                table.insert(flags, '<font color="#D0D0D8">DUCK</font>')
-            end
-            if immune(entity) then table.insert(flags, '<font color="#FFD35C">IMMUNE</font>') end
-            if isBot(entity) then table.insert(flags, '<font color="#9A9AA5">BOT</font>') end
-            local flagSize = math.max(textSize - 2, 9)
-            entry.flags.Position = UDim2.fromOffset((x + boxWidth) + 4, y - 1)
-            entry.flags.Size = UDim2.fromOffset(90, #flags * (flagSize + 1) + 2)
-            entry.flags.TextSize = flagSize
-            entry.flags.TextColor3 = WHITE
-            entry.flags.Text = table.concat(flags, " ")
-        end
-
-        entry.headDot.Visible = CONFIG.espHeadDot == true
-        if entry.headDot.Visible then
-            local point = camera:WorldToViewportPoint(head.Position)
-            local size = math.max(math.floor(boxHeight * 0.13), 4)
-            entry.headDot.Position = UDim2.fromOffset(point.X, point.Y)
-            entry.headDot.Size = UDim2.fromOffset(size, size)
-            entry.headStroke.Color = color
-        end
-
-        for index, pair in ipairs(BONES) do
-            local first = CONFIG.espSkeleton == true and char:FindFirstChild(pair[1]) or nil
-            local second = CONFIG.espSkeleton == true and char:FindFirstChild(pair[2]) or nil
-            if first and second then
-                local a = camera:WorldToViewportPoint(first.Position)
-                local b = camera:WorldToViewportPoint(second.Position)
-                if a.Z > 0 and b.Z > 0 then
-                    line(entry.bones[index], a.X, a.Y, b.X, b.Y, 1, color)
-                else
-                    entry.bones[index].Visible = false
+        local bots = workspace:FindFirstChild("Characters")
+        if bots then
+            for _, bot in bots:GetChildren() do
+                if bot:IsA("Model") and bot:GetAttribute("Bot") == true
+                    and isEnemy(bot:GetAttribute("Team")) and isAlive(bot) then
+                    list[bot] = bot.Name
                 end
-            else
-                entry.bones[index].Visible = false
             end
         end
-        return true
+        for model in cache do
+            if not list[model] then destroy(model) end
+        end
+        for model, title in list do
+            cache[model] = cache[model] or newEntry(title)
+        end
     end
 
-    local function render(dt)
-        local enabled = NOIR_FLAGS.esp == true
-        CONFIG.esp = enabled -- keep the source-style config key in sync with the Noir flag
-        gui.Enabled = enabled
-        if not enabled then
-            entityCacheAt = -1
-            if next(cache) then clearAll() end
+    local tint = nil
+    local function draw(e, model, camera, dt, now)
+        if CONFIG.color ~= tint then
+            tint = CONFIG.color
+            CALM = ColorSequence.new({
+                ColorSequenceKeypoint.new(0, tint),
+                ColorSequenceKeypoint.new(0.5, tint:Lerp(Color3.new(0, 0, 0), 0.55)),
+                ColorSequenceKeypoint.new(1, tint),
+            })
+        end
+        local part = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+        if not part or not model:IsDescendantOf(workspace) then
+            e.box.Visible, e.arrow.Visible = false, false
             return
         end
+        local pos = part.Position
+        local distance = (camera.CFrame.Position - pos).Magnitude
+        if distance > CONFIG.maxDistance then
+            e.box.Visible, e.arrow.Visible = false, false
+            return
+        end
+
+        local danger = distance < CONFIG.dangerDistance
+        local view = camera.ViewportSize
+        local center = camera:WorldToViewportPoint(pos) -- Z <= 0 is behind, Y grows downward
+
+        if center.Z <= 0 or center.X < 0 or center.X > view.X or center.Y < 0 or center.Y > view.Y then
+            -- off screen: arrow on a ring around the crosshair
+            local rel = camera.CFrame:PointToObjectSpace(pos) -- +X right, +Y up
+            local dir = Vector2.new(rel.X, -rel.Y)            -- flip to screen space
+            dir = dir.Magnitude > 0.001 and dir.Unit or Vector2.new(0, 1)
+            local point = view / 2 + dir * (math.min(view.X, view.Y) * 0.36)
+            e.arrow.Position = UDim2.fromOffset(point.X, point.Y)
+            e.arrow.Rotation = math.deg(math.atan2(dir.Y, dir.X)) + 90 -- glyph points up at 0
+            e.arrow.TextColor3 = tint
+            e.box.Visible, e.arrow.Visible = false, true
+            return
+        end
+
+        local top = camera:WorldToViewportPoint(pos + Vector3.new(0, 2.8, 0))
+        local bottom = camera:WorldToViewportPoint(pos - Vector3.new(0, 3, 0))
+        local h = math.max(math.abs(bottom.Y - top.Y), 8)
+        local w = h * 0.55
+        e.box.Position = UDim2.fromOffset(center.X - w / 2, top.Y)
+        e.box.Size = UDim2.fromOffset(w, h)
+        e.box.Visible, e.arrow.Visible = true, false
+
+        e.gradient.Color = danger and DANGER or CALM
+        e.gradient.Rotation = (now * 140) % 360
+        e.gem.Rotation = (now * 180) % 360
+        e.gem.BackgroundColor3 = tint
+
+        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        local health = tonumber(model:GetAttribute("Health")) or (humanoid and humanoid.Health) or 0
+        local maxHealth = tonumber(model:GetAttribute("MaxHealth")) -- VERIFY: print(model:GetAttributes())
+            or (humanoid and humanoid.MaxHealth) or CONFIG.defaultMaxHealth
+        local ratio = math.clamp(health / math.max(maxHealth, 1), 0, 1)
+
+        e.ghost = ratio > e.ghost and ratio or e.ghost + (ratio - e.ghost) * math.min(dt * 3, 1)
+        e.trail.Size = UDim2.fromScale(1, e.ghost)
+        e.bar.Size = UDim2.fromScale(1, ratio)
+
+        local meters = math.floor(distance * 0.28)
+        if meters ~= e.meters then
+            e.meters = meters
+            e.name.Text = e.title .. " · " .. meters .. "m"
+        end
+        local hp = math.floor(health + 0.5)
+        if hp ~= e.hpShown then
+            e.hpShown = hp
+            e.hp.Text = "♥ " .. hp
+        end
+        e.hp.TextTransparency = ratio <= 0.3 and math.abs(math.sin(now * 6)) * 0.6 or 0
+    end
+
+    local nextScan = 0
+    local connection = RunService.RenderStepped:Connect(function(dt)
         local camera = workspace.CurrentCamera
-        if not camera then
-            for _, entry in pairs(cache) do
-                entry.root.Visible, entry.outer.Visible, entry.highlight.Enabled = false, false, false
-            end
-            return
-        end
-        local viewport = camera.ViewportSize
+        if not camera then return end
+        gui.Enabled = NOIR_FLAGS.esp
+        if not NOIR_FLAGS.esp then return end
         local now = os.clock()
-        local seen = {}
-
-        for _, entity in ipairs(entities()) do
-            if entity ~= localPlayer then
-                seen[entity] = true
-                local isTeammate = teammate(entity)
-                local included = not isTeammate or CONFIG.espTeam == true
-                local char = included and liveCharacter(entity) or nil
-                local dormant = false
-
-                if not char and included and not isTeammate and CONFIG.espDormant == true then
-                    local possible = dormantCharacter(entity)
-                    local old = cache[entity]
-                    if possible then
-                        if not old or old.char ~= possible then
-                            if old then destroyEntry(entity) end
-                            old = createEntry(entity, possible)
-                        end
-                        old.dormantAt = old.dormantAt or now
-                        if now - old.dormantAt <= CONFIG.espDormantTime then
-                            char, dormant = possible, true
-                        end
-                    end
-                end
-
-                local entry = cache[entity]
-                local targetAlpha = 1
-                if char then
-                    if not entry or entry.char ~= char then
-                        if entry then destroyEntry(entity) end
-                        entry = createEntry(entity, char)
-                    end
-                    if not dormant then entry.dormantAt = nil end
-                    entry.dormant = dormant
-                elseif entry and included then
-                    local oldChar = entry.char
-                    if oldChar and oldChar:FindFirstChild("Head")
-                        and (oldChar:IsDescendantOf(workspace) or (entry.alpha or 0) > 0) then
-                        entry.goneAt = entry.goneAt or now
-                        if now - entry.goneAt > 3 then
-                            destroyEntry(entity)
-                            entry = nil
-                        else
-                            char, targetAlpha = oldChar, 0
-                            entry.dormant = false
-                        end
-                    else
-                        destroyEntry(entity)
-                        entry = nil
-                    end
-                else
-                    destroyEntry(entity)
-                    entry = nil
-                end
-
-                if entry and char then
-                    if targetAlpha == 1 then entry.goneAt = nil end
-                    if CONFIG.espFade <= 0 then
-                        entry.alpha = targetAlpha
-                    elseif entry.alpha < targetAlpha then
-                        entry.alpha = math.min(entry.alpha + dt / CONFIG.espFade, targetAlpha)
-                    else
-                        entry.alpha = math.max(entry.alpha - dt / CONFIG.espFade, targetAlpha)
-                    end
-                    if targetAlpha == 0 and entry.alpha <= 0 then
-                        entry.root.Visible, entry.outer.Visible, entry.highlight.Enabled = false, false, false
-                    else
-                        local good = pcall(draw, entity, char, entry, isTeammate, camera, viewport, now)
-                        if not good then
-                            entry.root.Visible, entry.outer.Visible, entry.highlight.Enabled = false, false, false
-                        end
-                        applyFade(entry)
-                    end
-                end
+        if now >= nextScan then
+            nextScan = now + CONFIG.scanInterval
+            local good, err = pcall(scan)
+            if not good then warn("[NoirESP]", err) end
+        end
+        for model, e in cache do
+            local good, err = pcall(draw, e, model, camera, dt, now)
+            if not good then
+                e.box.Visible, e.arrow.Visible = false, false
+                warn("[NoirESP]", err)
             end
         end
-
-        local stale = {}
-        for entity in pairs(cache) do
-            if not seen[entity] then table.insert(stale, entity) end
-        end
-        for _, entity in ipairs(stale) do destroyEntry(entity) end
-    end
-
-    table.insert(connections, RunService.RenderStepped:Connect(render)) -- OK
-    table.insert(connections, Players.PlayerRemoving:Connect(function(entity)
-        entityCacheAt = -1
-        destroyEntry(entity)
-    end)) -- OK
-
-    NOIR_HOOKS.esp = function(value)
-        CONFIG.esp = value == true
-    end
-    CONFIG.esp = NOIR_FLAGS.esp == true
+    end)
 
     env.NoirESP = {
         targets = cache,
         unload = function()
-            for _, connection in ipairs(connections) do
-                if connection then connection:Disconnect() end
-            end
-            active = false
-            clearAll()
-            entityCache, entityCacheAt = {}, -1
-            gui.Enabled = false
+            connection:Disconnect()
             gui:Destroy()
-            NOIR_FLAGS.esp = false
-            CONFIG.esp = false
-            NOIR_HOOKS.esp = nil
+            table.clear(cache)
             env.NoirESP = nil
         end,
     }
 end
 -- ===== end of Noir ESP =====
-
-
 
 -- ===== Noir Bomb ESP + timer (always on) =====
 task.spawn(function()
@@ -2488,7 +1920,7 @@ do
         nospread = "no bullet spread on your side",
         fovcircle = "shows the silent aim fov (hidden from 80 deg)",
         trigger = "shoots when the crosshair is on an enemy",
-        esp = "ported 2d box, chams, lines, dormant and fade",
+        esp = "boxes, health and off-screen arrows",
         bomb = "C4 marker and defuse timer",
         noflash = "flashbangs do nothing", nosmoke = "smokes never spawn for you",
         bhop = "hold jump to hop", strafe = "air strafes into the direction you turn",
@@ -3145,54 +2577,11 @@ do
     multiChoice(box, "trigger.hitbox", "hitboxes", NOIR_CFG.trigger.hitbox, MP_ORDER)
 
     left, right = tab("visuals")
-    local espConfig = NOIR_CFG.esp
-    local function espCheck(parent, key, name)
-        return check(parent, "esp." .. key, name, function() return espConfig[key] == true end,
-            function(v) espConfig[key] = v repaint() end)
-    end
-    box = section(left, "ESP")
+    box = section(left, "PLAYERS")
     feature(box, "esp", "player esp")
-    espCheck(box, "espBox", "2d box")
-    choice(box, "esp.boxStyle", "box style", espConfig, "espBoxStyle", { "Corner", "Full" })
-    espCheck(box, "espBoxFill", "box fill")
-    espCheck(box, "espChams", "chams")
-    choice(box, "esp.chamsMode", "chams mode", espConfig, "espChamsMode",
-        { "Glow", "Outline", "Solid", "Pulse", "Rainbow", "Health" })
-    espCheck(box, "espChamsOccluded", "occluded only")
-    slider(box, "esp.fill", "chams fill", espConfig, "espFill", 0, 1, 2)
-    box = section(left, "ESP COLORS")
-    colorPicker(box, "esp.enemyColor", "enemy", espConfig, "espEnemyColor")
-    choice(box, "esp.colorMode", "color mode", espConfig, "espColorMode",
-        { "Enemy / Teammate", "Team Side", "Player Color" })
-    colorPicker(box, "esp.tColor", "terrorist", espConfig, "espTColor")
-    colorPicker(box, "esp.ctColor", "counter-terrorist", espConfig, "espCTColor")
-    espCheck(box, "espTeam", "show teammates")
-    colorPicker(box, "esp.teamColor", "teammate", espConfig, "espTeamColor")
-    espCheck(box, "espVisCheck", "visible check color")
-    colorPicker(box, "esp.visColor", "visible color", espConfig, "espVisColor")
-    box = section(left, "ESP BOX INFO")
-    espCheck(box, "espHealth", "health bar")
-    espCheck(box, "espHealthText", "health number")
-    espCheck(box, "espArmor", "armor bar")
-    box = section(right, "ESP INFO")
-    espCheck(box, "espNames", "names")
-    espCheck(box, "espWeapon", "weapon")
-    espCheck(box, "espFlags", "flags")
-    espCheck(box, "espDistance", "distance")
-    slider(box, "esp.textSize", "text size", espConfig, "espTextSize", 9, 18, 0)
-    box = section(right, "ESP LINES")
-    espCheck(box, "espSkeleton", "skeleton")
-    espCheck(box, "espHeadDot", "head dot")
-    espCheck(box, "espSnap", "snaplines")
-    choice(box, "esp.snapFrom", "snap origin", espConfig, "espSnapFrom", { "Bottom", "Center", "Top" })
-    espCheck(box, "espArrows", "off-screen arrows")
-    slider(box, "esp.arrowRadius", "arrow radius", espConfig, "espArrowRadius", 60, 500, 0)
-    slider(box, "esp.arrowSize", "arrow size", espConfig, "espArrowSize", 8, 30, 0)
-    box = section(right, "ESP WORLD")
-    slider(box, "esp.maxDist", "max distance", espConfig, "espMaxDist", 100, 3000, 0, " st")
-    espCheck(box, "espDormant", "dormant esp")
-    slider(box, "esp.dormantTime", "dormant time", espConfig, "espDormantTime", 1, 15, 0, " s")
-    slider(box, "esp.fade", "fade time", espConfig, "espFade", 0, 1.5, 2, " s")
+    slider(box, "esp.distance", "max distance", NOIR_CFG.esp, "maxDistance", 100, 3000, 0, " st")
+    slider(box, "esp.danger", "danger distance", NOIR_CFG.esp, "dangerDistance", 0, 200, 0, " st")
+    colorPicker(box, "esp.color", "esp color", NOIR_CFG.esp, "color")
     box = section(right, "WORLD")
     feature(box, "bomb", "bomb esp")
     feature(box, "noflash", "anti flash")
