@@ -17,39 +17,74 @@ local SETTINGS = {
 }
 
 -- ===== Noir Auto Wall: shared by silent aim and triggerbot =====
-local NOIR_WALL = {
-    enabled = true,
-    maxThickness = 2, -- studs of wall in total; FILL: tune per weapon by testing on a wall
+local NOIR_WALL = { enabled = true }
+
+-- extra studs per material on top of weapon Penetration (values taken from shitaro)
+local WALL_BONUS = {
+    [Enum.Material.Cardboard] = 10, [Enum.Material.Fabric] = 25, [Enum.Material.Glass] = 25,
+    [Enum.Material.Plastic] = 10, [Enum.Material.SmoothPlastic] = 10,
+    [Enum.Material.Wood] = 10, [Enum.Material.WoodPlanks] = 10,
 }
+local VARIANT_BONUS = { ["Sandy Brick"] = 0, ["IndoorWall"] = 0 }
+
+-- parts bullets ignore
+local function noirIgnored(part)
+    local debris = workspace:FindFirstChild("Debris")
+    local visualizers = debris and debris:FindFirstChild("RaycastVisualizers")
+    return part.Name == "CollisionCapsule" or part.Name == "HumanoidRootPart"
+        or part:HasTag("CharacterAccessory") or part:FindFirstAncestorWhichIsA("Accessory") ~= nil
+        or (visualizers ~= nil and part:IsDescendantOf(visualizers))
+end
 
 -- Returns reached, target. Walks the ray through walls until isTarget(ancestor) is true.
-local function noirPierce(origin, offset, params, isTarget)
-    local from, direction, left = origin, offset.Unit, offset.Magnitude
-    local budget = NOIR_WALL.enabled and NOIR_WALL.maxThickness or 0
-    for _ = 1, 8 do
-        local hit = workspace:Raycast(from, direction * left, params) -- OK
-        if not hit then return true, nil end
-        local node = hit.Instance
-        while node and node ~= workspace do
-            if isTarget(node) then return true, node end
-            node = node.Parent
-        end
-        if budget <= 0 then return false end
+local function noirPierce(origin, offset, params, isTarget, penetration)
+    local direction = offset.Unit
+    local finish = origin + offset
+    local from, used = origin, {}
 
-        -- thickness: cast back at this part only; too thick means the ray starts inside it
-        local only = RaycastParams.new()
-        only.FilterType = Enum.RaycastFilterType.Include
-        only.FilterDescendantsInstances = { hit.Instance }
-        only.CollisionGroup = params.CollisionGroup
-        local far = hit.Position + direction * (budget + 0.05)
-        local exit = workspace:Raycast(far, hit.Position - far, only)
-        if not exit then return false end
-        budget -= (exit.Position - hit.Position).Magnitude
+    local forward = RaycastParams.new() -- own copy: AddToFilter must not leak into the caller
+    forward.FilterType = Enum.RaycastFilterType.Exclude
+    forward.CollisionGroup = params.CollisionGroup
+    forward.FilterDescendantsInstances = params.FilterDescendantsInstances
 
-        local nextFrom = exit.Position + direction * 0.05
-        left -= (nextFrom - from).Magnitude
-        from = nextFrom
+    for _ = 1, 40 do
+        local left = (finish - from):Dot(direction)
         if left <= 0 then return true, nil end
+        local hit = workspace:Raycast(from, direction * left, forward) -- OK
+        if not hit then return true, nil end
+
+        local part = hit.Instance
+        forward:AddToFilter(part) -- OK
+        if not noirIgnored(part) then
+            local node = part
+            while node and node ~= workspace do
+                if isTarget(node) then return true, node end
+                node = node.Parent
+            end
+            if not NOIR_WALL.enabled or not penetration then return false end
+
+            -- thickness: cast back at this part only to find the exit side
+            local only = RaycastParams.new()
+            only.FilterType = Enum.RaycastFilterType.Include
+            only.FilterDescendantsInstances = { part }
+            only.CollisionGroup = params.CollisionGroup
+            local far = hit.Position + direction * 1000
+            local exit = workspace:Raycast(far, hit.Position - far, only)
+            if not exit then return false end
+
+            local key, bonus = part.MaterialVariant, VARIANT_BONUS[part.MaterialVariant]
+            if bonus == nil then
+                local door = part.Parent and part.Parent:HasTag("BreakableDoor")
+                key = door and Enum.Material.Metal or part.Material
+                bonus = WALL_BONUS[key] or 0
+            end
+            if bonus == 0 and workspace:GetAttribute("Map") == "Reactor" then bonus = -1 end
+            used[key] = (used[key] or 0) + (hit.Position - exit.Position).Magnitude
+            if used[key] > bonus + penetration then return false end
+            from = exit.Position
+        else
+            from = hit.Position
+        end
     end
     return false
 end
@@ -596,30 +631,33 @@ task.spawn(function()
         return workspace:GetAttribute("Gamemode") == "Deathmatch" or team ~= mine
     end
 
-    local function enemyUnderCrosshair()
+    local function enemyUnderCrosshair(penetration)
         local camera = workspace.CurrentCamera
         if not camera then return false end
         params.FilterDescendantsInstances = rayIgnore()
         local _, target = noirPierce(camera.CFrame.Position, camera.CFrame.LookVector * CONFIG.maxRange, params,
-            function(node) return node:IsA("Model") and isEnemy(node) end)
+            function(node) return node:IsA("Model") and isEnemy(node) end, penetration)
         return target ~= nil
     end
 
     local since, nextShot = nil, 0
 
     local function step()
-        if localPlayer:GetAttribute("Dead") == true or not enemyUnderCrosshair() then
+        local weapon = inventory.peekCurrentEquippedForMovement()
+        -- guns only: knife, grenades and C4 have no rounds
+        if localPlayer:GetAttribute("Dead") == true or not weapon or weapon.IsDestroyed
+            or type(weapon.shoot) ~= "function" or type(weapon.Rounds) ~= "number" or weapon.Rounds <= 0 then
+            since = nil
+            return
+        end
+        local penetration = weapon.Properties and tonumber(weapon.Properties.Penetration) or 0
+        if not enemyUnderCrosshair(penetration) then
             since = nil
             return
         end
         local now = os.clock()
         since = since or now
         if now - since < CONFIG.delay or now < nextShot then return end
-
-        local weapon = inventory.peekCurrentEquippedForMovement()
-        -- guns only: knife, grenades and C4 have no rounds
-        if not weapon or weapon.IsDestroyed or type(weapon.shoot) ~= "function" then return end
-        if type(weapon.Rounds) ~= "number" or weapon.Rounds <= 0 then return end
 
         nextShot = now + CONFIG.interval
         weapon:shoot() -- VERIFY: watch your ammo counter drop
@@ -810,7 +848,7 @@ local function listEnemies(): { Model }
 	return enemies
 end
 
-local function directionToEnemy(origin: Vector3, look: Vector3, range: number): Vector3?
+local function directionToEnemy(origin: Vector3, look: Vector3, range: number, penetration: number): Vector3?
 	sightParams.FilterDescendantsInstances = game_.rayIgnore()
 	local bestDirection: Vector3? = nil
 	local bestAngle = math.rad(SETTINGS.maxAngle)
@@ -821,7 +859,7 @@ local function directionToEnemy(origin: Vector3, look: Vector3, range: number): 
 			local angle = look:Angle(offset)
 			if offset.Magnitude > 0.1 and offset.Magnitude <= range and angle < bestAngle then
 				local reached = not SETTINGS.visibleOnly
-					or noirPierce(origin, offset, sightParams, function(node) return node == enemy end)
+					or noirPierce(origin, offset, sightParams, function(node) return node == enemy end, penetration)
 				if reached then
 					bestDirection, bestAngle = offset.Unit, angle
 				end
@@ -863,7 +901,8 @@ local function redirectBullet(bullet: any, predicted: any): any
 
 	if shot.weapon ~= weapon or shot.sequence ~= weapon.ShotSeq then
 		shot.weapon, shot.sequence = weapon, weapon.ShotSeq
-		local wanted = directionToEnemy(origin, look, bullet.Properties.Range or 500)
+		local wanted = directionToEnemy(origin, look, bullet.Properties.Range or 500,
+			tonumber(bullet.Properties.Penetration) or 0)
 		if wanted and spread and bullet.Properties.BulletsPerShot == 1 then
 			wanted = aimThroughSpread(spread, wanted)
 		end
