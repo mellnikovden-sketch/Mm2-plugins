@@ -1856,6 +1856,82 @@ do
     local savedCamera, modelSignature, modelCharacter, modelOwned = nil, nil, nil, false
     local modelGeneration, modelBusy, nextModelTry = 0, false, 0
     local modelEquipped, modelSuppressed, modelSlotsSignature = nil, nil, nil
+
+    -- Shitaro also hides every first-person model parented directly to the camera.
+    -- Keep and restore each property separately; weapon swaps and camera replacement
+    -- are reconciled while the feature is active. This never touches the character.
+    local hiddenViewmodel = {}
+    local hiddenSequence = NumberSequence.new(1)
+    local viewmodelSkip = { HumanoidRootPart = true, Camera = true, ViewmodelLight = true, MuzzlePart = true }
+    local viewmodelEffects = { SurfaceGui = true, BillboardGui = true, Beam = true, Trail = true,
+        Highlight = true, PointLight = true, SpotLight = true, SurfaceLight = true,
+        Smoke = true, Fire = true, Sparkles = true, ParticleEmitter = true }
+    local viewmodelCamera, nextViewmodelScan = nil, 0
+    local function restoreViewmodelObject(object, saved)
+        for property, state in pairs(saved) do
+            pcall(function()
+                if object[property] == state.forced then object[property] = state.original end
+            end)
+        end
+        hiddenViewmodel[object] = nil
+    end
+    local function restoreViewmodel()
+        for object, saved in pairs(hiddenViewmodel) do restoreViewmodelObject(object, saved) end
+        viewmodelCamera, nextViewmodelScan = nil, 0
+    end
+    local function hideProperty(object, property, value)
+        local ok, current = pcall(function() return object[property] end)
+        if not ok then return end
+        local saved = hiddenViewmodel[object]
+        if not saved then saved = {} hiddenViewmodel[object] = saved end
+        local state = saved[property]
+        if not state then
+            state = { original = current, forced = value }
+            saved[property] = state
+        elseif current ~= state.forced then
+            -- Preserve a legitimate game-side change while we're hiding the object.
+            state.original = current
+        end
+        if current ~= value then pcall(function() object[property] = value end) end
+    end
+    local function syncViewmodel(camera)
+        local now = os.clock()
+        if camera ~= viewmodelCamera then
+            restoreViewmodel()
+            viewmodelCamera = camera
+        end
+        if now >= nextViewmodelScan then
+            nextViewmodelScan = now + 0.2
+            local seen = {}
+            for _, model in ipairs(camera:GetChildren()) do
+                if model:IsA("Model") then
+                    for _, object in ipairs(model:GetDescendants()) do
+                        if object:IsA("BasePart") and not viewmodelSkip[object.Name] then
+                            seen[object] = true
+                            hideProperty(object, "Transparency", 1)
+                        elseif object:IsA("Decal") or object:IsA("Texture") then
+                            seen[object] = true
+                            hideProperty(object, "Transparency", 1)
+                        elseif viewmodelEffects[object.ClassName] then
+                            seen[object] = true
+                            hideProperty(object, "Enabled", false)
+                            if object:IsA("ParticleEmitter") then
+                                hideProperty(object, "Transparency", hiddenSequence)
+                            end
+                        end
+                    end
+                end
+            end
+            for object, saved in pairs(hiddenViewmodel) do
+                if not seen[object] then restoreViewmodelObject(object, saved) end
+            end
+        else
+            -- The game may reapply viewmodel visibility between scans.
+            for object, saved in pairs(hiddenViewmodel) do
+                for property, state in pairs(saved) do hideProperty(object, property, state.forced) end
+            end
+        end
+    end
     local function clearWeaponModel()
         if modelOwned and type(weaponModels) == "table" and type(weaponModels.ClearPlayerCache) == "function" then
             pcall(weaponModels.ClearPlayerCache, localPlayer)
@@ -1865,6 +1941,7 @@ do
         modelEquipped, modelSuppressed, modelSlotsSignature = nil, nil, nil
     end
     local function restoreCamera()
+        restoreViewmodel()
         clearWeaponModel()
         if not savedCamera then return end
         local previous = savedCamera
@@ -2054,6 +2131,15 @@ do
         if localPlayer.CameraMaxZoomDistance ~= distance then localPlayer.CameraMaxZoomDistance = distance end
         syncWeaponModel(char)
     end)
+    local viewmodelBinding = cameraBinding .. "_Viewmodel"
+    RunService:BindToRenderStep(viewmodelBinding, Enum.RenderPriority.Camera.Value + 1, function()
+        local camera = workspace.CurrentCamera
+        if NOIR_FLAGS.thirdperson and savedCamera and camera then
+            syncViewmodel(camera)
+        else
+            restoreViewmodel()
+        end
+    end)
 
     -- auto buy (buy calls from shitaro)
     local GROUPS = { -- same slot for different teams
@@ -2174,6 +2260,7 @@ do
             render:Disconnect()
             heartbeat:Disconnect()
             RunService:UnbindFromRenderStep(cameraBinding)
+            RunService:UnbindFromRenderStep(viewmodelBinding)
             restoreCamera()
             for _, name in { "fullbright", "nofog", "time", "exposure" } do release(name) end
             if bloomEffect then bloomEffect:Destroy() end
