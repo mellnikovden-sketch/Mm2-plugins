@@ -13,13 +13,18 @@
 -- every tunable in one place, the menu edits these live
 local NOIR_CFG = {
 	aim = {
-		aimPart = "Head",   -- "Head" or "UpperTorso"
+		prefer = "head",    -- hitbox group tried first: head chest stomach arms legs
 		maxAngle = 90,      -- degrees from your crosshair
 		visibleOnly = true, -- skips enemies behind walls
+		multipoint = false, -- also tries points on the hitbox edges
+		hitbox = { head = true, chest = true, stomach = false, arms = false, legs = false },
+		size = { head = 65, chest = 60, stomach = 60, arms = 55, legs = 55 }, -- % of the hitbox, shitaro values
+		originShift = 0,    -- studs the aim ray starts forward, for corners that clip the muzzle
 		circleColor = Color3.new(1, 1, 1),
 	},
 	autoshoot = { interval = 0.1, scanInterval = 0.03 },
-	trigger = { delay = 0.08, interval = 0.1, maxRange = 500 },
+	trigger = { delay = 0.08, interval = 0.1, maxRange = 500,
+		hitbox = { head = true, chest = true, stomach = true, arms = true, legs = false } },
 	esp = { maxDistance = 1500, dangerDistance = 60, scanInterval = 0.2, defaultMaxHealth = 100,
 		color = Color3.new(1, 1, 1) },
 	reload = { minRounds = 1, cooldown = 0.8 }, -- minRounds 1 = reload on empty magazine
@@ -27,6 +32,20 @@ local NOIR_CFG = {
 	buy = { primary = "AK-47", secondary = "none", zeus = false, he = true, flash = true, smoke = true, molotov = true },
 }
 local SETTINGS = NOIR_CFG.aim
+
+-- multipoint hitbox groups: prefer first, then this order (structure from shitaro)
+local MP_ORDER = { "head", "chest", "stomach", "arms", "legs" }
+local MP_GROUPS = {
+	head = { "Head" },
+	chest = { "UpperTorso" },
+	stomach = { "LowerTorso" },
+	arms = { "LeftUpperArm", "RightUpperArm", "LeftLowerArm", "RightLowerArm", "LeftHand", "RightHand" },
+	legs = { "LeftUpperLeg", "RightUpperLeg", "LeftLowerLeg", "RightLowerLeg", "LeftFoot", "RightFoot" },
+}
+local MP_OF = {} -- body part name -> hitbox group
+for group, parts in MP_GROUPS do
+	for _, name in parts do MP_OF[name] = group end
+end
 
 -- ===== Noir Auto Wall: shared by silent aim and triggerbot =====
 local NOIR_WALL = { nextShot = 0 } -- shared by trigger and auto shoot
@@ -704,7 +723,15 @@ task.spawn(function()
         if not camera then return false end
         params.FilterDescendantsInstances = rayIgnore()
         local _, target = noirPierce(camera.CFrame.Position, camera.CFrame.LookVector * CONFIG.maxRange, params,
-            function(node) return node:IsA("Model") and isEnemy(node) end, penetration)
+            function(node)
+                if node:IsA("BasePart") then
+                    local group = MP_OF[node.Name]
+                    if not group or CONFIG.hitbox[group] ~= true then return false end
+                    local model = node:FindFirstAncestorOfClass("Model")
+                    return model ~= nil and isEnemy(model)
+                end
+                return node:IsA("Model") and isEnemy(node)
+            end, penetration)
         return target ~= nil
     end
 
@@ -1013,22 +1040,89 @@ local function listEnemies(): { Model }
 	return enemies
 end
 
+-- points on the hitbox edges: +-X/+-Y for head and torso, +-longest axis for limbs (math from shitaro)
+local function edgePoints(part: BasePart, group: string): { Vector3 }
+	local scale = math.clamp(tonumber(SETTINGS.size[group]) or 0, 0, 100) / 100
+	if scale <= 0 then return {} end
+	local size = part.Size
+	local hx = math.max(size.X * 0.5 - 0.05, 0) * scale
+	local hy = math.max(size.Y * 0.5 - 0.05, 0) * scale
+	local hz = math.max(size.Z * 0.5 - 0.05, 0) * scale
+	local cf = part.CFrame
+	local points = {}
+	if group == "arms" or group == "legs" then
+		local axis = if hy >= hx and hy >= hz then Vector3.new(0, hy, 0)
+			elseif hx >= hz then Vector3.new(hx, 0, 0)
+			else Vector3.new(0, 0, hz)
+		if axis.Magnitude > 0.001 then
+			points[1] = cf:PointToWorldSpace(axis)
+			points[2] = cf:PointToWorldSpace(-axis)
+		end
+	else
+		if hx > 0.001 then
+			points[1] = cf:PointToWorldSpace(Vector3.new(hx, 0, 0))
+			points[2] = cf:PointToWorldSpace(Vector3.new(-hx, 0, 0))
+		end
+		if hy > 0.001 then
+			points[3] = cf:PointToWorldSpace(Vector3.new(0, hy, 0))
+			points[4] = cf:PointToWorldSpace(Vector3.new(0, -hy, 0))
+		end
+	end
+	return points
+end
+
 local function directionToEnemy(origin: Vector3, look: Vector3, range: number, penetration: number): Vector3?
 	sightParams.FilterDescendantsInstances = game_.rayIgnore()
+	local shift = math.clamp(tonumber(SETTINGS.originShift) or 0, 0, 8)
+	if shift > 0 then origin += look * shift end
 	local bestDirection: Vector3? = nil
 	local bestAngle = math.rad(SETTINGS.maxAngle)
+	local budget = 40 -- raycasts per scan, same cap shitaro uses
+
+	local function tryPoint(enemy: Model, position: Vector3): boolean
+		local offset = position - origin
+		local distance = offset.Magnitude
+		if distance <= 0.1 or distance > range then return false end
+		local angle = look:Angle(offset)
+		if angle >= bestAngle then return false end
+		if SETTINGS.visibleOnly then
+			if budget <= 0 then return false end
+			budget -= 1
+			local reached = noirPierce(origin, offset, sightParams,
+				function(node) return node == enemy end, penetration)
+			if not reached then return false end
+		end
+		bestDirection, bestAngle = offset.Unit, angle
+		return true
+	end
+
+	-- prefer group first, then the enabled hitboxes in MP_ORDER; empty list falls back to prefer
+	local groups = {}
+	local prefer = if MP_GROUPS[SETTINGS.prefer] then SETTINGS.prefer else "head"
+	if SETTINGS.hitbox[prefer] == true then groups[1] = prefer end
+	for _, group in MP_ORDER do
+		if group ~= prefer and SETTINGS.hitbox[group] == true then
+			groups[#groups + 1] = group
+		end
+	end
+	if #groups == 0 then groups[1] = prefer end
+
 	for _, enemy in listEnemies() do
-		local part = enemy:FindFirstChild(SETTINGS.aimPart) or enemy.PrimaryPart
-		if part and part:IsA("BasePart") then
-			local offset = part.Position - origin
-			local angle = look:Angle(offset)
-			if offset.Magnitude > 0.1 and offset.Magnitude <= range and angle < bestAngle then
-				local reached = not SETTINGS.visibleOnly
-					or noirPierce(origin, offset, sightParams, function(node) return node == enemy end, penetration)
-				if reached then
-					bestDirection, bestAngle = offset.Unit, angle
+		local done = false
+		for _, group in groups do
+			for _, name in MP_GROUPS[group] do
+				local part = enemy:FindFirstChild(name)
+				if part and part:IsA("BasePart") then
+					if tryPoint(enemy, part.Position) then done = true break end
+					if SETTINGS.multipoint then
+						for _, point in edgePoints(part, group) do
+							if tryPoint(enemy, point) then done = true break end
+						end
+						if done then break end
+					end
 				end
 			end
+			if done then break end
 		end
 	end
 	return bestDirection
@@ -1055,9 +1149,15 @@ end
 
 local originalCreate = game_.bullet.create
 local originalSend = shootPacket.Send
-local shot = { weapon = nil :: any, sequence = nil :: number?, aim = nil :: Vector3? }
+local shot = { weapon = nil :: any, sequence = nil :: number?, aim = nil :: Vector3?,
+	muzzle = nil :: Vector3?, muzzleAt = 0, muzzleWeapon = nil :: any }
 
 local function redirectBullet(bullet: any, predicted: any): any
+	-- remember where the game spawns the bullet; auto shoot checks visibility from the same point
+	if predicted and typeof(predicted.Origin) == "Vector3" then
+		shot.muzzle, shot.muzzleAt = predicted.Origin, os.clock()
+		shot.muzzleWeapon = bullet and bullet.Weapon or nil
+	end
 	if not NOIR_FLAGS.silent then
 		shot.aim = nil
 		return predicted
@@ -1147,7 +1247,10 @@ do
             if type(weapon.Rounds) ~= "number" or weapon.Rounds <= 0 then return end
 
             local props = weapon.Properties or {}
-            local target = directionToEnemy(camera.CFrame.Position, camera.CFrame.LookVector,
+            -- aim from where the bullet will spawn: the last muzzle the game reported, camera otherwise
+            local origin = if typeof(shot.muzzle) == "Vector3" and shot.muzzleWeapon == weapon
+                and os.clock() - shot.muzzleAt < 1 then shot.muzzle else camera.CFrame.Position
+            local target = directionToEnemy(origin, camera.CFrame.LookVector,
                 props.Range or 500, tonumber(props.Penetration) or 0)
             if not target then return end
 
@@ -2274,6 +2377,64 @@ do
         return refresh
     end
 
+    -- dropdown of booleans in one table: every option toggles a key (hitbox lists)
+    local function multiChoice(parent, id, name, target, options)
+        local holder = blank(parent, 0)
+        list(holder, 3)
+        local head, caption = fieldHead(holder, name)
+        local arrow = label(head, {
+            AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 0), Size = UDim2.new(0, 14, 1, 0),
+            Text = "▼", TextSize = 8, TextColor3 = THEME.dim, TextXAlignment = Enum.TextXAlignment.Right,
+        })
+        local drop = blank(holder, 0)
+        drop.Visible = false
+        list(drop, 2)
+        local items = {}
+        painter(function()
+            local picked = {}
+            for _, option in options do
+                if target[option] == true then table.insert(picked, option) end
+            end
+            caption.Text = name .. ":  " .. (#picked > 0 and table.concat(picked, ", ") or "-")
+            arrow.Text = drop.Visible and "▲" or "▼"
+            for option, item in items do
+                item.TextColor3 = target[option] == true and ui.accent or THEME.dim
+            end
+        end)
+        for _, option in options do
+            local item = round(button(drop, {
+                Size = UDim2.new(1, 0, 0, 20), Text = option, BackgroundColor3 = THEME.bg, TextSize = 11,
+                TextColor3 = THEME.dim,
+            }, row), 5)
+            hover(item, THEME.bg, THEME.hover)
+            item.Activated:Connect(function()
+                target[option] = not target[option]
+                repaint()
+            end)
+            items[option] = item
+        end
+        head.Activated:Connect(function() drop.Visible = not drop.Visible repaint() end)
+        if id then
+            controls[id] = {
+                get = function()
+                    local picked = {}
+                    for _, option in options do
+                        if target[option] == true then table.insert(picked, option) end
+                    end
+                    return picked
+                end,
+                set = function(v)
+                    if type(v) ~= "table" then return end
+                    local allow = {}
+                    for _, option in v do allow[option] = true end
+                    for _, option in options do target[option] = allow[option] == true end
+                    repaint()
+                end,
+            }
+        end
+        register(holder, name, parent)
+    end
+
     local function colorPicker(parent, id, name, target, field)
         local holder = blank(parent, 0)
         list(holder, 4)
@@ -2332,18 +2493,28 @@ do
     local box = section(left, "SILENT AIM")
     feature(box, "silent", "silent aim")
     feature(box, "autoshoot", "auto shoot")
+    slider(box, "aim.interval", "shot interval", NOIR_CFG.autoshoot, "interval", 0.05, 0.5, 2, "s")
     feature(box, "wall", "auto wall")
-    box = section(left, "WEAPON CONTROL")
+    check(box, "aim.visible", "visible only", function() return SETTINGS.visibleOnly end,
+        function(v) SETTINGS.visibleOnly = v repaint() end)
+    box = section(left, "WEAPON")
     feature(box, "norecoil", "no recoil")
     feature(box, "nospread", "no spread")
     box = section(right, "TARGETING")
-    choice(box, "aim.part", "bone", SETTINGS, "aimPart", { "Head", "UpperTorso" })
-    check(box, "aim.visible", "visible only", function() return SETTINGS.visibleOnly end,
-        function(v) SETTINGS.visibleOnly = v repaint() end)
+    choice(box, "aim.prefer", "prefer", SETTINGS, "prefer", { "head", "chest", "stomach", "arms", "legs" })
     slider(box, "aim.fov", "fov", SETTINGS, "maxAngle", 1, 180, 0, " deg")
-    slider(box, "aim.interval", "shot interval", NOIR_CFG.autoshoot, "interval", 0.05, 0.5, 2, "s")
     feature(box, "fovcircle", "fov circle")
     colorPicker(box, "aim.circlecolor", "circle color", SETTINGS, "circleColor")
+    slider(box, "aim.origin", "force origin", SETTINGS, "originShift", 0, 8, 1, " st")
+    box = section(right, "MULTIPOINT")
+    check(box, "aim.multipoint", "multipoints", function() return SETTINGS.multipoint end,
+        function(v) SETTINGS.multipoint = v repaint() end)
+    multiChoice(box, "aim.hitbox", "hitboxes", SETTINGS.hitbox, MP_ORDER)
+    slider(box, "aim.size.head", "head size", SETTINGS.size, "head", 0, 100, 0, "%")
+    slider(box, "aim.size.chest", "chest size", SETTINGS.size, "chest", 0, 100, 0, "%")
+    slider(box, "aim.size.stomach", "stomach size", SETTINGS.size, "stomach", 0, 100, 0, "%")
+    slider(box, "aim.size.arms", "arms size", SETTINGS.size, "arms", 0, 100, 0, "%")
+    slider(box, "aim.size.legs", "legs size", SETTINGS.size, "legs", 0, 100, 0, "%")
 
     left, right = tab("trigger")
     box = section(left, "TRIGGER BOT")
@@ -2352,6 +2523,7 @@ do
     slider(box, "trigger.delay", "delay", NOIR_CFG.trigger, "delay", 0, 0.5, 2, "s")
     slider(box, "trigger.interval", "interval", NOIR_CFG.trigger, "interval", 0.05, 0.5, 2, "s")
     slider(box, "trigger.range", "range", NOIR_CFG.trigger, "maxRange", 50, 1000, 0, " st")
+    multiChoice(box, "trigger.hitbox", "hitboxes", NOIR_CFG.trigger.hitbox, MP_ORDER)
 
     left, right = tab("visuals")
     box = section(left, "PLAYERS")
