@@ -16,6 +16,45 @@ local SETTINGS = {
 	visibleOnly = true, -- skips enemies behind walls
 }
 
+-- ===== Noir Auto Wall: shared by silent aim and triggerbot =====
+local NOIR_WALL = {
+    enabled = true,
+    maxThickness = 2, -- studs of wall in total; FILL: tune per weapon by testing on a wall
+}
+
+-- Returns reached, target. Walks the ray through walls until isTarget(ancestor) is true.
+local function noirPierce(origin, offset, params, isTarget)
+    local from, direction, left = origin, offset.Unit, offset.Magnitude
+    local budget = NOIR_WALL.enabled and NOIR_WALL.maxThickness or 0
+    for _ = 1, 8 do
+        local hit = workspace:Raycast(from, direction * left, params) -- OK
+        if not hit then return true, nil end
+        local node = hit.Instance
+        while node and node ~= workspace do
+            if isTarget(node) then return true, node end
+            node = node.Parent
+        end
+        if budget <= 0 then return false end
+
+        -- thickness: cast back at this part only; too thick means the ray starts inside it
+        local only = RaycastParams.new()
+        only.FilterType = Enum.RaycastFilterType.Include
+        only.FilterDescendantsInstances = { hit.Instance }
+        only.CollisionGroup = params.CollisionGroup
+        local far = hit.Position + direction * (budget + 0.05)
+        local exit = workspace:Raycast(far, hit.Position - far, only)
+        if not exit then return false end
+        budget -= (exit.Position - hit.Position).Magnitude
+
+        local nextFrom = exit.Position + direction * 0.05
+        left -= (nextFrom - from).Magnitude
+        from = nextFrom
+        if left <= 0 then return true, nil end
+    end
+    return false
+end
+-- ===== end of Noir Auto Wall =====
+
 local BLOXSTRIKE_PLACES = {
 	[114234929420007] = true,
 	[75364289796924] = true,
@@ -561,13 +600,9 @@ task.spawn(function()
         local camera = workspace.CurrentCamera
         if not camera then return false end
         params.FilterDescendantsInstances = rayIgnore()
-        local hit = workspace:Raycast(camera.CFrame.Position, camera.CFrame.LookVector * CONFIG.maxRange, params)
-        local node = hit and hit.Instance
-        while node and node ~= workspace do
-            if node:IsA("Model") and isEnemy(node) then return true end
-            node = node.Parent
-        end
-        return false
+        local _, target = noirPierce(camera.CFrame.Position, camera.CFrame.LookVector * CONFIG.maxRange, params,
+            function(node) return node:IsA("Model") and isEnemy(node) end)
+        return target ~= nil
     end
 
     local since, nextShot = nil, 0
@@ -785,8 +820,9 @@ local function directionToEnemy(origin: Vector3, look: Vector3, range: number): 
 			local offset = part.Position - origin
 			local angle = look:Angle(offset)
 			if offset.Magnitude > 0.1 and offset.Magnitude <= range and angle < bestAngle then
-				local hit = if SETTINGS.visibleOnly then workspace:Raycast(origin, offset, sightParams) else nil
-				if not hit or hit.Instance:IsDescendantOf(enemy) then
+				local reached = not SETTINGS.visibleOnly
+					or noirPierce(origin, offset, sightParams, function(node) return node == enemy end)
+				if reached then
 					bestDirection, bestAngle = offset.Unit, angle
 				end
 			end
