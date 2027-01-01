@@ -1853,9 +1853,7 @@ do
         return require(ReplicatedStorage.Components.Common.CharacterResolver)
     end)
     local cameraBinding = "NoirThirdPerson_" .. tostring(math.random(1, 1000000000))
-    local savedCamera, modelSignature, modelCharacter, modelOwned = nil, nil, nil, false
-    local modelGeneration, modelBusy, nextModelTry = 0, false, 0
-    local modelEquipped, modelSuppressed, modelSlotsSignature = nil, nil, nil
+    local savedCamera = nil
 
     -- Shitaro also hides every first-person model parented directly to the camera.
     -- Keep and restore each property separately; weapon swaps and camera replacement
@@ -1932,17 +1930,8 @@ do
             end
         end
     end
-    local function clearWeaponModel()
-        if modelOwned and type(weaponModels) == "table" and type(weaponModels.ClearPlayerCache) == "function" then
-            pcall(weaponModels.ClearPlayerCache, localPlayer)
-        end
-        modelGeneration += 1
-        modelOwned, modelSignature, modelCharacter = false, nil, nil
-        modelEquipped, modelSuppressed, modelSlotsSignature = nil, nil, nil
-    end
     local function restoreCamera()
         restoreViewmodel()
-        clearWeaponModel()
         if not savedCamera then return end
         local previous = savedCamera
         savedCamera = nil
@@ -1954,187 +1943,372 @@ do
             localPlayer.CameraMode = previous.mode
         end)
     end
-    local function liveCharacter()
-        local char
-        if type(characterResolver) == "table" and type(characterResolver.getPlayerCharacter) == "function" then
-            local ok, result = pcall(characterResolver.getPlayerCharacter, localPlayer)
-            if ok and typeof(result) == "Instance" and result:IsA("Model") then char = result end
-        end
-        char = char or localPlayer.Character
-        if not char or not char.Parent or char:GetAttribute("Dead") == true
-            or localPlayer:GetAttribute("Dead") == true or localPlayer:GetAttribute("IsSpectating") == true then
-            return nil
-        end
-        return char
-    end
-    local function syncWeaponModel(char)
-        if type(weaponModels) ~= "table" or type(weaponModels.ClearPlayerCache) ~= "function" then return end
-        local attrs = { "CurrentEquipped", "Slot1", "Slot2", "Slot3", "Slot5", "HasDefuseKit", "HasRescueKit", "Team" }
-        local values, parts = {}, {}
-        for _, key in ipairs(attrs) do
-            values[key] = localPlayer:GetAttribute(key)
-            table.insert(parts, tostring(values[key]))
-        end
-        local signature = table.concat(parts, "|")
-        if modelSignature == signature and modelCharacter == char then return end
-        if modelBusy or os.clock() < nextModelTry then return end
-        if modelOwned and modelCharacter ~= char then clearWeaponModel() end
-        local function decode(raw)
-            if type(raw) ~= "string" or raw == "" then return nil end
-            local ok, result = pcall(HttpService.JSONDecode, HttpService, raw)
-            return ok and type(result) == "table" and result or nil
-        end
-        local equipped = decode(values.CurrentEquipped)
-        local slots = {}
-        for index = 1, 3 do slots[index] = decode(values["Slot" .. index]) end
-        local slotsSignature = table.concat({ tostring(values.Slot1), tostring(values.Slot2),
-            tostring(values.Slot3), tostring(values.Slot5), tostring(values.HasDefuseKit),
-            tostring(values.HasRescueKit), tostring(values.Team) }, "|")
-        -- JSON may change for suppression without requiring a weapon rebuild.
-        local itemSignature
-        if equipped then
-            local stickers = {}
-            if type(equipped.Stickers) == "table" then
-                for key, sticker in pairs(equipped.Stickers) do
-                    if type(sticker) == "table" then
-                        local position = type(sticker.Position) == "table" and sticker.Position or {}
-                        table.insert(stickers, table.concat({tostring(key), tostring(sticker.Sticker),
-                            tostring(position.Rotation), tostring(position.X), tostring(position.Y)}, ":"))
-                    else
-                        table.insert(stickers, tostring(key) .. ":" .. tostring(sticker))
-                    end
-                end
-                table.sort(stickers)
-            end
-            itemSignature = table.concat({ tostring(equipped.Identifier), tostring(equipped.Name),
-                tostring(equipped.Skin), tostring(equipped.Float), tostring(equipped.StatTrack),
-                tostring(equipped.NameTag), table.concat(stickers, ";") }, "|")
-        end
-        local suppressed = equipped ~= nil and equipped.IsSuppressed == true
-        local canRefresh = modelOwned and modelCharacter == char and itemSignature ~= nil
-            and itemSignature == modelEquipped and slotsSignature == modelSlotsSignature
-            and suppressed ~= modelSuppressed and type(weaponModels.RefreshSuppressorState) == "function"
-        local generation = modelGeneration
-        modelBusy = true
-        task.spawn(function()
-            local ok, result
-            if canRefresh then
-                ok, result = pcall(weaponModels.RefreshSuppressorState, localPlayer, equipped)
-            end
-            if not canRefresh or not ok or not result then
-                if equipped then
-                    ok = pcall(weaponModels, localPlayer, equipped, slots)
-                else
-                    ok = pcall(weaponModels.ClearPlayerCache, localPlayer)
-                    if type(weaponModels.RefreshObjectiveKitHolster) == "function" then
-                        pcall(weaponModels.RefreshObjectiveKitHolster, localPlayer)
-                    end
-                    if type(weaponModels.RefreshBombHolster) == "function" then
-                        pcall(weaponModels.RefreshBombHolster, localPlayer)
-                    end
-                end
-            end
-            modelBusy = false
-            if generation ~= modelGeneration or not NOIR_FLAGS.thirdperson or liveCharacter() ~= char then
-                if ok then pcall(weaponModels.ClearPlayerCache, localPlayer) end
-                return
-            end
-            if ok then
-                modelSignature, modelCharacter, modelOwned = signature, char, equipped ~= nil
-                modelEquipped, modelSuppressed, modelSlotsSignature = itemSignature, suppressed, slotsSignature
-            else
-                nextModelTry = os.clock() + 2
-                warn("[NoirThirdPerson] could not build weapon model")
-            end
-        end)
-    end
-
-    -- Mirror first-person muzzle emitters onto the equipped third-person model.
-    local weapon = optional(function() return require(ReplicatedStorage.Components.Weapon) end)
-    local cameraFlash = optional(function()
-        return require(ReplicatedStorage.Components.Common.VFXLibary.CreateMuzzleFlash.Camera)
-    end)
-    local emitParticles = optional(function()
-        return require(ReplicatedStorage.Components.Common.VFXLibary.CreateMuzzleFlash.EmitParticles)
-    end)
+    -- The original Shitaro third-person module follows verbatim. The adapter only
+    -- supplies its services, module dependencies and cleanup registry.
+    local thirdCleanup = {}
+    local thirdWorld = { third = false, third_dist = NOIR_CFG.world.thirdDistance }
     local getups = getupvalues or (debug and debug.getupvalues)
     local setup = setupvalue or (debug and debug.setupvalue)
-    local characterFlashSeen = false
-    local flashRemote = type(game_.remotes.VFX) == "table" and game_.remotes.VFX.CreateCharacterMuzzleFlash
-    if type(flashRemote) == "table" and type(flashRemote.Listen) == "function" then
-        local ok, unsubscribe = pcall(flashRemote.Listen, function(packet)
-            if type(packet) == "table" and packet.UserId == localPlayer.UserId then characterFlashSeen = true end
-        end)
-        if ok and type(unsubscribe) == "function" then table.insert(undo, unsubscribe) end
+    local identityGet = getthreadidentity or getidentity
+    local identitySet = setthreadidentity or setidentity
+    local function plain(fn, ...)
+        if type(identitySet) ~= "function" then return pcall(fn, ...) end
+        local old
+        if type(identityGet) == "function" then
+            local ok, value = pcall(identityGet)
+            if ok and type(value) == "number" then old = value end
+        end
+        pcall(identitySet, 2)
+        local result = table.pack(pcall(fn, ...))
+        if old then pcall(identitySet, old) end
+        return table.unpack(result, 1, result.n)
     end
-    local shoot = type(weapon) == "table" and rawget(weapon, "shoot")
-    if type(shoot) == "function" and type(cameraFlash) == "function" and type(emitParticles) == "function"
-        and type(getups) == "function" and type(setup) == "function" then
-        local ok, upvalues = pcall(getups, shoot)
-        if ok and type(upvalues) == "table" then
-            for index, value in pairs(upvalues) do
-                if value == cameraFlash then
-                    local function mirrorMuzzle(source, effectName, ...)
-                        if not characterFlashSeen and NOIR_FLAGS.thirdperson and modelOwned
-                            and typeof(source) == "Instance" and type(effectName) == "string" then
-                            local char = liveCharacter()
-                            local models = char and char:FindFirstChild("WeaponModel")
-                            local equippedModel = models and models:FindFirstChild("Equipped")
-                            local interactables = equippedModel and equippedModel:FindFirstChild("Interactables")
-                            local muzzle = interactables and (interactables:FindFirstChild(source.Name)
-                                or interactables:FindFirstChild("MuzzlePart"))
-                            local effect = muzzle and muzzle:FindFirstChild(effectName)
-                            if effect then pcall(emitParticles, effect) end
-                        end
-                        return cameraFlash(source, effectName, ...)
-                    end
-                    if pcall(setup, shoot, index, mirrorMuzzle) then
-                        table.insert(undo, function()
-                            local good, current = pcall(getups, shoot)
-                            if good and type(current) == "table" and current[index] == mirrorMuzzle then
-                                pcall(setup, shoot, index, cameraFlash)
-                            end
-                        end)
-                    end
-                    break
-                end
+    local thirdLifetime = { shared = { fields = {} } }
+    thirdLifetime.teardown = function(fn) table.insert(thirdCleanup, fn) end
+    thirdLifetime.adopt = function(fn) table.insert(thirdCleanup, fn) end
+    thirdLifetime.upvalue = function(fn, index, replacement)
+        if type(getups) ~= "function" or type(setup) ~= "function" then return false end
+        local ok, values = pcall(getups, fn)
+        if not ok or type(values) ~= "table" then return false end
+        local original = values[index]
+        if not pcall(setup, fn, index, replacement) then return false end
+        table.insert(thirdCleanup, function()
+            local good, current = pcall(getups, fn)
+            if good and type(current) == "table" and current[index] == replacement then
+                pcall(setup, fn, index, original)
             end
-        end
+        end)
+        return true
     end
+    local thirdModules = {
+        tp_model = weaponModels,
+        char_resolver = characterResolver,
+        inventory = inventory,
+        weapon = optional(function() return require(ReplicatedStorage.Components.Weapon) end),
+        remotes = game_.remotes,
+        vm_flash = optional(function()
+            return require(ReplicatedStorage.Components.Common.VFXLibary.CreateMuzzleFlash.Camera)
+        end),
+        emit_fx = optional(function()
+            return require(ReplicatedStorage.Components.Common.VFXLibary.CreateMuzzleFlash.EmitParticles)
+        end),
+    }
+    local D = {}
+    local thirdDependencies = {
+        b = { lp = localPlayer, http = HttpService, workspace = workspace, plain = plain, getups = getups },
+        q = { world = thirdWorld }, a = thirdLifetime, j = thirdModules,
+    }
+    D.load = function(name) return thirdDependencies[name] end
+
+D.H=function()local j,h,b,K=D.load("b"),D.load("q"),D.load("a"),D.load("j");
+local S=h.world;
+local o=j.lp;
+local t=j.http;
+local G=j.workspace;
+local i=K.tp_model;
+local Y=K.char_resolver;
+local O=K.inventory;
+local T,x=K.remotes,K.vm_flash;
+local p=K.emit_fx;
+local A=Enum.CameraMode.LockFirstPerson;
+local M=Enum.CameraMode.Classic;
+local a=Enum.CameraType.Custom;
+local B=table.concat;
+local N=math.max;
+local I,R,n,E,d,w=type(i)=="table"and type(rawget(i,"ClearPlayerCache"))=="function",{},false,false,false;
+local P={};
+local function r(L)if type(L)~="string"then return nil;
+elseif  L==""then return nil;
+end;
+local Z,X=pcall(t.JSONDecode,t,L);
+if Z then
+    if type(X)=="table"then return X;
+end;
+end;
+return nil;
+end;
+local function t(L)if type(L)~="table"then return"";
+end;
+local Z={};
+for X,q in L,nil,nil do
+    local L=type(q)=="table"and q.Position or nil;
+    if type(L)=="table"then Z[X]=tostring(q.Sticker).."@"..tostring(L.Rotation)..","..tostring(L.X)..","..tostring(L.Y);
+else
+    Z[X]=tostring(type(q)=="table"and q.Sticker or q);
+end;
+end;
+return B(Z,";");
+end;
+local function L(Z)return B({tostring(Z.Identifier),tostring(Z.Name),tostring(Z.Skin),tostring(Z.Float),tostring(Z.StatTrack),tostring(Z.NameTag),t(Z.Stickers)},"|");
+end;
+local function t()local B={};
+for Z=1,3,1 do
+    local X=r(o:GetAttribute("Slot"..Z));
+    if X then
+        B[Z]=X;
+    end;
+end;
+return B;
+end;
+local function B()local Z;
+if type(Y)=="table"then if type(Y.getPlayerCharacter)=="function"then local X,q=pcall(Y.getPlayerCharacter,o);
+Z=if X then
+    if typeof(q)=="Instance"then q
+else
+    Z
+else
+    Z;
+else
+end;
+else
+end;
+Z=Z or o.Character;
+if Z then
+    if Z.Parent then
+        if Z:GetAttribute("Dead")~=true then
+            return Z;
+        end;
+    end;
+end;
+return nil;
+end;
+local Y=j.plain;
+local function Z(X,...)task.spawn(Y,X,...);
+end;
+local function X()if n then
+    n=false;
+    Y(i.ClearPlayerCache,o);
+end;
+table.clear(R);
+end;
+local function q(U)local z,J,y,f,k,g,Q=o:GetAttribute("CurrentEquipped"),o:GetAttribute("Slot1"),o:GetAttribute("Slot2"),o:GetAttribute("Slot3"),o:GetAttribute("Slot5"),o:GetAttribute("HasDefuseKit")==true or o:GetAttribute("HasRescueKit")==true,o:GetAttribute("Team");
+local c=U==R.char and J==R.s1 and y==R.s2 and f==R.s3 and k==R.s5 and g==R.kit and Q==R.team;
+if c then
+    if z==R.raw then
+        return;
+    end;
+end;
+R.char=U;
+R.raw=z;
+R.s1=J;
+R.s2=y;
+R.s3=f;
+R.s5=k;
+R.kit=g;
+R.team=Q;
+f=r(z);
+k,g=f and L(f)or nil,f~=nil and f.IsSuppressed==true;
+if c then
+    if n then
+        if k==R.sig then
+            if g==R.sup then
+                return;
+            end;
+            R.sup=g;
+            J,Q=Y(i.RefreshSuppressorState,o,f);
+            if J then
+                if Q then
+                    return;
+                end;
+            end;
+        end;
+    end;
+end;
+R.sig=k;
+R.sup=g;
+R.name=f and f.Name or nil;
+n=true;
+if f then
+    Z(i,o,f,t());
+else
+    Z(i.ClearPlayerCache,o);
+    Z(i.RefreshObjectiveKitHolster,o);
+    Z(i.RefreshBombHolster,o);
+end;
+end;
+local function t(i)local Y,r=o.Character,G.CurrentCamera;
+if Y then
+    if r then
+        if Y:GetAttribute("Dead")==true then
+            return;
+        elseif  o:GetAttribute("IsSpectating")==true then
+            return;
+        end;
+    else
+        return;
+    end;
+else
+    return;
+end;
+local G=r.CameraSubject;
+if r.CameraType~=a then
+    return;
+elseif  typeof(G)~="Instance"then return;
+elseif  not(G:IsDescendantOf(Y))then
+    return;
+end;
+G=i and N(tonumber(S.third_dist)or 10,0.5)or 0.5;
+if o.CameraMaxZoomDistance~=G then
+    o.CameraMaxZoomDistance=G;
+    o.CameraMinZoomDistance=G;
+elseif  o.CameraMinZoomDistance~=G then
+    o.CameraMaxZoomDistance=G;
+    o.CameraMinZoomDistance=G;
+end;
+G=i and M or A;
+if o.CameraMode~=G then
+    o.CameraMode=G;
+end;
+end;
+local function G()local i=type(O)=="table"and rawget(O,"peekCurrentEquippedForMovement")or nil;
+if type(i)~="function"then return"MuzzlePart";
+end;
+local Y,O=pcall(i);
+i=Y and type(O)=="table"and O.Properties or nil;
+if type(i)=="table"then if i.ShootingOptions=="Dual"then return O.ShootingHand=="Left"and"MuzzlePartL"or"MuzzlePartR";
+end;
+end;
+return"MuzzlePart";
+end;
+P.on=function()local i=n and S.third==true;
+return i;
+end;
+P.name=function()if n then
+    if S.third then
+        return R.name;
+    end;
+end;
+return nil;
+end;
+P.model=function()if n then
+    if not(S.third)then
+        return nil;
+    end;
+else
+    return nil;
+end;
+local i=R.char;
+local Y=i and(i:FindFirstChild("WeaponModel"));
+i=Y and(Y:FindFirstChild("Equipped"));
+if i then
+    if i:IsA("Model")then
+        return i;
+    end;
+end;
+return nil;
+end;
+P.muzzle=function(i)local Y=P.model();
+local O=Y and(Y:FindFirstChild("Interactables"));
+if not(O)then
+    return nil;
+end;
+Y=O:FindFirstChild(i or G());
+if Y then
+    if Y:IsA("BasePart")then
+        return Y;
+    end;
+end;
+Y=O:FindFirstChild("MuzzlePart");
+if Y then
+    if Y:IsA("BasePart")then
+        return Y;
+    end;
+end;
+return nil;
+end;
+P.step=function()local G=S.third==true;
+local i=G~=d or G and S.third_dist~=w;
+if i then
+    local Y;
+    Y,d=S.third_dist,G;
+    w=Y;
+    t(G);
+end;
+if not(I)then
+    return;
+end;
+i=G and B()or nil;
+if not i then
+    if n then
+        X();
+    elseif  next(R)~=nil then
+        X();
+    end;
+    return;
+end;
+q(i);
+end;
+h=K.weapon;
+K=type(h)=="table"and b.shared.fields[h]or nil;
+local G,i=K and K.shoot or(type(h)=="table"and rawget(h,"shoot")or nil),j.getups;
+if type(x)=="function"and type(p)=="function"and type(G)=="function"and type(i)=="function"then K,j=pcall(i,G);
+if K and type(j)=="table"then for h,Y in j,nil,nil do
+    if Y==x then
+        b.upvalue(G,h,function(j,h,...)if not(E)then
+            if n then
+                if S.third then
+                    if typeof(j)=="Instance"then if type(h)=="string"then local S=P.muzzle(j.Name);
+                    local Y=S and(S:FindFirstChild(h));
+                    if Y then
+                        pcall(p,Y);
+                    end;
+                end;
+            end;
+        end;
+    end;
+end;
+return x(j,h,...);
+end);
+break;
+end;
+end;
+end;
+end;
+i=type(T)=="table"and T.VFX or nil;
+G=type(i)=="table"and i.CreateCharacterMuzzleFlash or nil;
+if type(G)=="table"then if type(G.Listen)=="function"then K,T=pcall(G.Listen,function(j)if type(j)=="table"then if j.UserId==o.UserId then
+    E=true;
+end;
+end;
+end);
+if K then
+    if type(T)=="function"then b.adopt(T);
+end;
+end;
+end;
+end;
+b.teardown(function()if I then
+    X();
+end;
+if d then
+    d=false;
+    t(false);
+end;
+end);
+return P;
+end;
+    local thirdPerson = D.H()
     local perspectiveUndo = noirHook(cameraController, "setPerspective", function(original, firstPerson, arg, distance, ...)
-        if NOIR_FLAGS.thirdperson and liveCharacter() then
-            return original(false, arg, NOIR_CFG.world.thirdDistance, ...)
-        end
+        if thirdWorld.third then return original(false, arg, thirdWorld.third_dist, ...) end
         return original(firstPerson, arg, distance, ...)
     end)
     if perspectiveUndo then table.insert(undo, perspectiveUndo) end
+    local thirdWasOn = false
     RunService:BindToRenderStep(cameraBinding, Enum.RenderPriority.Camera.Value - 1, function()
-        if not NOIR_FLAGS.thirdperson then restoreCamera() return end
-        local char = liveCharacter()
-        local camera = workspace.CurrentCamera
-        local subject = camera and camera.CameraSubject
-        if not char or not camera or camera.CameraType ~= Enum.CameraType.Custom
-            or typeof(subject) ~= "Instance" or not subject:IsDescendantOf(char) then
-            restoreCamera()
-            return
-        end
-        if not savedCamera then
+        local enabled = NOIR_FLAGS.thirdperson == true
+        if enabled and not thirdWasOn then
             savedCamera = { mode = localPlayer.CameraMode, min = localPlayer.CameraMinZoomDistance,
                 max = localPlayer.CameraMaxZoomDistance }
         end
-        local distance = math.max(0.5, NOIR_CFG.world.thirdDistance)
-        if localPlayer.CameraMode ~= Enum.CameraMode.Classic then localPlayer.CameraMode = Enum.CameraMode.Classic end
-        -- Raising max before min and lowering min before max avoids range clamping.
-        if localPlayer.CameraMaxZoomDistance < distance then localPlayer.CameraMaxZoomDistance = distance end
-        if localPlayer.CameraMinZoomDistance > distance then localPlayer.CameraMinZoomDistance = distance end
-        if localPlayer.CameraMinZoomDistance ~= distance then localPlayer.CameraMinZoomDistance = distance end
-        if localPlayer.CameraMaxZoomDistance ~= distance then localPlayer.CameraMaxZoomDistance = distance end
-        syncWeaponModel(char)
+        thirdWorld.third, thirdWorld.third_dist = enabled, NOIR_CFG.world.thirdDistance
+        thirdPerson.step()
+        if thirdWasOn and not enabled then restoreCamera() end
+        thirdWasOn = enabled
     end)
     local viewmodelBinding = cameraBinding .. "_Viewmodel"
     RunService:BindToRenderStep(viewmodelBinding, Enum.RenderPriority.Camera.Value + 1, function()
         local camera = workspace.CurrentCamera
-        if NOIR_FLAGS.thirdperson and savedCamera and camera then
+        if thirdWorld.third and camera then
             syncViewmodel(camera)
         else
             restoreViewmodel()
@@ -2261,6 +2435,8 @@ do
             heartbeat:Disconnect()
             RunService:UnbindFromRenderStep(cameraBinding)
             RunService:UnbindFromRenderStep(viewmodelBinding)
+            thirdWorld.third = false
+            for index = #thirdCleanup, 1, -1 do pcall(thirdCleanup[index]) end
             restoreCamera()
             for _, name in { "fullbright", "nofog", "time", "exposure" } do release(name) end
             if bloomEffect then bloomEffect:Destroy() end
