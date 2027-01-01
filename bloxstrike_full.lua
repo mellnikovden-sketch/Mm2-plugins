@@ -769,25 +769,52 @@ task.spawn(function()
     end
 
     replace("FlashEffect", "Flash", "noflash", false)
-    local smoke = replace("CreateVoxelSmoke", "Create", "nosmoke", nil)
-    if smoke and type(smoke.DestroyAll) == "function" then
-        NOIR_HOOKS.nosmoke = function(value)
-            if value then pcall(smoke.DestroyAll) end -- clear smokes that are already up
-        end
-    end
 
-    -- the network handler keeps its own reference to Create, so also remove the spawned smoke
-    local smokeLoop = game:GetService("RunService").Heartbeat:Connect(function() -- OK
-        if not NOIR_FLAGS.nosmoke then return end
-        local debris = workspace:FindFirstChild("Debris")
-        if not debris then return end
-        for _, child in debris:GetChildren() do
-            if string.sub(child.Name, 1, 11) == "VoxelSmoke_" then -- OK: name used by shitaro
-                child:Destroy()
+    -- anti smoke from shitaro: hooks Create itself, so references the game already holds are blocked too
+    local found, smoke = pcall(function()
+        return require(ReplicatedStorage.Components.Common.VFXLibary.CreateVoxelSmoke) -- OK: path used by shitaro
+    end)
+    local create = found and type(smoke) == "table" and rawget(smoke, "Create") or nil
+
+    if type(create) ~= "function" then
+        warn("[NoirVision] cannot patch CreateVoxelSmoke:", smoke)
+    else
+        local original
+        local function blocked(...)
+            if NOIR_FLAGS.nosmoke then return nil end
+            return original(...)
+        end
+
+        local hook = hookfunction or replaceclosure
+        if type(hook) == "function" then
+            local good, old = pcall(hook, create, type(newcclosure) == "function" and newcclosure(blocked) or blocked)
+            if good and type(old) == "function" then original = old end
+        end
+
+        if original then
+            table.insert(restore, function()
+                local revert = restorefunction or restorefunc
+                if type(revert) ~= "function" or not pcall(revert, create) then
+                    pcall(hook, create, original)
+                end
+            end)
+        elseif not table.isfrozen(smoke) then -- no hookfunction: swap the module field
+            original = create
+            smoke.Create = blocked
+            table.insert(restore, function()
+                if smoke.Create == blocked then smoke.Create = create end
+            end)
+        else
+            warn("[NoirVision] cannot patch CreateVoxelSmoke: no hookfunction and module is frozen")
+        end
+
+        NOIR_HOOKS.nosmoke = function(value)
+            if value and type(smoke.DestroyAll) == "function" then
+                pcall(smoke.DestroyAll) -- clear smokes that are already up
             end
         end
-    end)
-    table.insert(restore, function() smokeLoop:Disconnect() end)
+        table.insert(restore, function() NOIR_HOOKS.nosmoke = nil end)
+    end
 
     env.NoirVision = {
         unload = function()
