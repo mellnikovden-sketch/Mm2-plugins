@@ -2819,7 +2819,12 @@ do
         local start = camera.CFrame:PointToWorldSpace(Vector3.new(0.6, -0.5, -2)) -- about where the muzzle is
         local body = NOIR_FLAGS.thirdperson and localPlayer.Character
         local root = body and body:FindFirstChild("HumanoidRootPart")
-        if root then start = root.Position + Vector3.new(0, 1, 0) + direction * 2 end
+        local muzzlePart = globals.NoirThird and globals.NoirThird.muzzle()
+        if muzzlePart then
+            start = muzzlePart.Position
+        elseif root then
+            start = root.Position + Vector3.new(0, 1, 0) + direction * 2
+        end
         local length = (finish - start).Magnitude
         if NOIR_FLAGS.tracers and length >= 1 then
             neon(Vector3.new(0.05, 0.05, length), CFrame.lookAt((start + finish) / 2, finish), CONFIG.tracerLife)
@@ -3305,11 +3310,29 @@ do
     end
     local function dress(character)
         if not canDress then return end
+        local function holsters() -- bomb and defuse kit on the body
+            for _, name in { "RefreshBombHolster", "RefreshObjectiveKitHolster" } do
+                local refresh = rawget(models, name)
+                if type(refresh) == "function" then task.spawn(pcall, refresh, localPlayer) end -- OK: used by shitaro
+            end
+        end
         local item = decode(localPlayer:GetAttribute("CurrentEquipped"))
-        if not item then undress() return end
+        if not item then
+            if dressed then
+                undress()
+                holsters()
+            end
+            return
+        end
         -- rebuild only when the item changes, ammo updates the same attribute
-        local key = table.concat({ tostring(item.Identifier), tostring(item.Name), tostring(item.Skin),
-            tostring(item.IsSuppressed) }, "|")
+        local parts = { tostring(item.Identifier), tostring(item.Name), tostring(item.Skin),
+            tostring(item.IsSuppressed), tostring(localPlayer:GetAttribute("HasDefuseKit")),
+            tostring(localPlayer:GetAttribute("Team")) }
+        for _, slot in { 1, 2, 3, 5 } do
+            local stored = decode(localPlayer:GetAttribute("Slot" .. slot))
+            table.insert(parts, tostring(stored and stored.Identifier)) -- ids only: ammo must not rebuild
+        end
+        local key = table.concat(parts, "|")
         if dressed == character and dressedKey == key then return end
         dressed, dressedKey = character, key
         local slots = {}
@@ -3320,12 +3343,21 @@ do
                 warned = true
                 warn("[NoirThird] weapon model:", err)
             end
+            holsters()
         end)
     end
 
-    local applied = false
+    local applied, switched = false, false -- switched resets on death, applied only on restore
+    local function setPerspective(firstPerson)
+        local switch = type(controller) == "table" and controller.setPerspective
+        if type(switch) ~= "function" then return end
+        local good, err = pcall(switch, firstPerson, nil, NOIR_CFG.world.thirdDistance) -- VERIFY: args as in shitaro
+        if not good then warn("[NoirThird] setPerspective:", err) end
+    end
     local function restore()
         undress()
+        setPerspective(true)
+        switched = false
         zoom(0.5, Enum.CameraMode.LockFirstPerson)
         applied = false
     end
@@ -3335,9 +3367,11 @@ do
             local character = body()
             if not character then
                 undress()
+                switched = false -- dead or spectating: switch again after respawn
                 return
             end
-            applied = true
+            if not switched then setPerspective(false) end
+            applied, switched = true, true
             zoom(NOIR_CFG.world.thirdDistance, Enum.CameraMode.Classic)
             dress(character)
         elseif applied and body() then
@@ -3345,8 +3379,52 @@ do
         end
     end)
 
+    -- muzzle of the gun on the third person body
+    local function muzzle(name)
+        local character = NOIR_FLAGS.thirdperson and body()
+        local node = character
+        for _, child in { "WeaponModel", "Equipped", "Interactables" } do
+            node = node and node:FindFirstChild(child)
+        end
+        if not node then return nil end
+        local part = (name and node:FindFirstChild(name)) or node:FindFirstChild("MuzzlePart")
+        return part and part:IsA("BasePart") and part or nil
+    end
+
+    -- shoot() keeps its own reference to the viewmodel flash, so swap that upvalue (as shitaro does)
+    local undoFlash = nil
+    local flashOk, flashErr = pcall(function()
+        local flash = library("Components", "Common", "VFXLibary", "CreateMuzzleFlash", "Camera") -- OK: used by shitaro
+        local emit = library("Components", "Common", "VFXLibary", "CreateMuzzleFlash", "EmitParticles")
+        local weapon = library("Components", "Weapon")
+        local shoot = type(weapon) == "table" and rawget(weapon, "shoot")
+        local getter = getupvalues or debug.getupvalues
+        local setter = setupvalue or debug.setupvalue
+        if type(flash) ~= "function" or type(emit) ~= "function" or type(shoot) ~= "function" then
+            error("flash modules not found")
+        end
+        for index, value in getter(shoot) do
+            if value == flash then
+                setter(shoot, index, function(model, name, ...)
+                    if typeof(model) == "Instance" and type(name) == "string" then
+                        local part = muzzle(model.Name)
+                        local effect = part and part:FindFirstChild(name)
+                        if effect then pcall(emit, effect) end
+                    end
+                    return flash(model, name, ...)
+                end)
+                undoFlash = function() setter(shoot, index, flash) end
+                return
+            end
+        end
+        error("shoot has no flash upvalue")
+    end)
+    if not flashOk then warn("[NoirThird] muzzle flash:", flashErr) end
+
     globals.NoirThird = {
+        muzzle = muzzle,
         unload = function()
+            if undoFlash then pcall(undoFlash) end
             connection:Disconnect()
             if revert then revert() end
             if applied then restore() end
