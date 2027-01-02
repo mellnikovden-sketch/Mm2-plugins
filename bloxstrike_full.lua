@@ -1981,13 +1981,16 @@ do
     end
 
     local restore = {}
-    -- hook a bare-function module (the module itself is the function)
+    -- hook a bare-function module (the module itself is the function); handler(original, ...)
     local function hookFunction(target, handler)
         if type(target) ~= "function" then return nil end
         local hook = hookfunction or replaceclosure
         if type(hook) ~= "function" then return nil end
-        local good, original = pcall(hook, target, type(newcclosure) == "function" and newcclosure(handler) or handler)
-        if good and type(original) == "function" then
+        local original
+        local function wrapped(...) return handler(original, ...) end
+        local good, old = pcall(hook, target, type(newcclosure) == "function" and newcclosure(wrapped) or wrapped)
+        if good and type(old) == "function" then
+            original = old
             return function()
                 local revert = restorefunction or restorefunc
                 if type(revert) ~= "function" or not pcall(revert, target) then pcall(hook, target, original) end
@@ -2028,7 +2031,7 @@ do
     local okProps, weaponProps = pcall(require, ReplicatedStorage.Components.Common.GetWeaponProperties) -- OK: used by shitaro
     if okProps and type(weaponProps) == "function" then
         local revert = hookFunction(weaponProps, function(original, name, ...)
-            if NOIR_FLAGS.skins then
+            if NOIR_FLAGS.skins and type(name) == "string" then
                 local newName = pick(name, "Stock")
                 if newName ~= name then
                     return original(newName, ...)
