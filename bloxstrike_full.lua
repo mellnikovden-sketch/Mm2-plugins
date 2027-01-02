@@ -20,6 +20,7 @@ local NOIR_CFG = {
 		pointScale = 0.7,   -- 0 = part center only, 1 = part edge
 		target = "crosshair", -- "crosshair", "distance" or "health"
 		minDamage = 0,     -- 0 = off; a lethal hit always counts
+		wallMinDamage = 0, -- same, for shots through walls
 		-- hitbox groups that multipoints may use (the preferred bone is always tried)
 		head = true, chest = true, stomach = true, arms = true, legs = true,
 		circleColor = Color3.new(1, 1, 1),
@@ -1132,7 +1133,8 @@ end
 
 -- estimated damage of one hit against the wanted minimum (formula as in shitaro)
 local function dealsEnough(props: any, enemy: any, partName: string, distance: number, wallbang: boolean): boolean
-	if SETTINGS.minDamage <= 0 then
+	local wanted = wallbang and SETTINGS.wallMinDamage or SETTINGS.minDamage
+	if wanted <= 0 then
 		return true
 	end
 	local perPart = props and props.DamagePerPart -- VERIFY: print(weapon.Properties.DamagePerPart)
@@ -1154,7 +1156,7 @@ local function dealsEnough(props: any, enemy: any, partName: string, distance: n
 		damage = reduced
 	end
 	local health = tonumber(owner:GetAttribute("Health")) or tonumber(enemy:GetAttribute("Health")) or 100
-	return damage >= math.min(SETTINGS.minDamage, health)
+	return damage >= math.min(wanted, health)
 end
 
 -- first point of the enemy a bullet can reach: chosen bone first, then the rest
@@ -3161,6 +3163,7 @@ do
     feature(box, "nospread", "no spread")
     feature(box, "autoscope", "auto scope")
     slider(box, "aim.mindmg", "min damage", SETTINGS, "minDamage", 0, 100, 0, " hp")
+    slider(box, "aim.wallmindmg", "wall min damage", SETTINGS, "wallMinDamage", 0, 100, 0, " hp")
 
     box = section(right, "WEAPON")
     slider(box, "aim.interval", "shot interval", NOIR_CFG.autoshoot, "interval", 0.05, 0.5, 2, "s")
