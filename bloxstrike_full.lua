@@ -25,7 +25,7 @@ local NOIR_CFG = {
 		head = true, chest = true, stomach = true, arms = true, legs = true,
 		circleColor = Color3.new(1, 1, 1),
 	},
-	autoshoot = { interval = 0.1, scanInterval = 0.03 },
+	autoshoot = { interval = 0.1, scanInterval = 0.06 }, -- scan: raise it if fps drops
 	trigger = { delay = 0.08, interval = 0.1, maxRange = 500 },
 	esp = { maxDistance = 1500, dangerDistance = 60, scanInterval = 0.2, defaultMaxHealth = 100,
 		color = Color3.new(1, 1, 1) },
@@ -1213,28 +1213,35 @@ end
 
 local function directionToEnemy(origin: Vector3, look: Vector3, range: number, penetration: number, props: any): Vector3?
 	sightParams.FilterDescendantsInstances = game_.rayIgnore()
-	local bestDirection: Vector3? = nil
-	local maxAngle, bestScore = math.rad(SETTINGS.maxAngle), math.huge
+	local maxAngle = math.rad(SETTINGS.maxAngle)
+	local candidates = {}
 	for _, enemy in listEnemies() do
 		local part = enemy:FindFirstChild(SETTINGS.aimPart) or enemy.PrimaryPart
 		if part and part:IsA("BasePart") then
-			local angle = look:Angle(part.Position - origin)
-			local score = angle -- lower wins
-			if SETTINGS.target == "distance" then
-				score = (part.Position - origin).Magnitude
-			elseif SETTINGS.target == "health" then
-				score = tonumber(enemy:GetAttribute("Health")) or math.huge -- VERIFY: print(enemy:GetAttributes())
-				score = math.min(score, 1e6) + angle * 0.01
-			end
-			if angle < maxAngle and score < bestScore then
-				local direction = reachablePoint(enemy, part, origin, range, penetration, props)
-				if direction then
-					bestDirection, bestScore = direction, score
+			local offset = part.Position - origin
+			local angle = look:Angle(offset)
+			-- slack so an edge point of a far away part is not skipped
+			if angle < maxAngle and offset.Magnitude <= range + 5 then
+				local score = angle -- lower wins
+				if SETTINGS.target == "distance" then
+					score = offset.Magnitude
+				elseif SETTINGS.target == "health" then
+					score = tonumber(enemy:GetAttribute("Health")) or math.huge -- VERIFY: print(enemy:GetAttributes())
+					score = math.min(score, 1e6) + angle * 0.01
 				end
+				table.insert(candidates, { enemy = enemy, part = part, score = score })
 			end
 		end
 	end
-	return bestDirection
+	-- best first, stop at the first one a bullet reaches: no rays wasted on the rest
+	table.sort(candidates, function(x, y) return x.score < y.score end)
+	for _, item in candidates do
+		local direction = reachablePoint(item.enemy, item.part, origin, range, penetration, props)
+		if direction then
+			return direction
+		end
+	end
+	return nil
 end
 
 local function lookFrame(direction: Vector3): CFrame
@@ -2624,9 +2631,21 @@ do
     end)
     if not ok then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
 
+    -- full screen layer (top bar and notch included) for the things you drag around
+    local float = Instance.new("ScreenGui")
+    float.Name = "NoirFloat"
+    float.ResetOnSpawn = false
+    float.DisplayOrder = 1101
+    float.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    float.IgnoreGuiInset = true
+    pcall(function() float.ScreenInsets = Enum.ScreenInsets.None end) -- OK
+    float.Parent = gui.Parent
+
     -- keep a dragged element on screen, top-left wins if it does not fit
     local function clampToScreen(target)
-        local screen, at, size = gui.AbsoluteSize, target.AbsolutePosition, target.AbsoluteSize
+        local layer = target:FindFirstAncestorOfClass("ScreenGui") or gui
+        local screen, size = layer.AbsoluteSize, target.AbsoluteSize
+        local at = target.AbsolutePosition - layer.AbsolutePosition -- position inside its own layer
         local dx = math.max(math.min(0, screen.X - (at.X + size.X)), -at.X)
         local dy = math.max(math.min(0, screen.Y - (at.Y + size.Y)), -at.Y)
         if dx ~= 0 or dy ~= 0 then
@@ -2639,6 +2658,15 @@ do
     -- drag "target" by "handle"; a press without movement counts as a click
     local function draggable(id, handle, target, click)
         movable[id] = { target = target, home = target.Position }
+        if handle == target then
+            local grow = make("UIScale", target, { Scale = 1 })
+            handle.InputBegan:Connect(function(input)
+                if pressed(input) then tween(grow, { Scale = 1.12 }, 0.08) end
+            end)
+            handle.InputEnded:Connect(function(input)
+                if pressed(input) then tween(grow, { Scale = 1 }, 0.12) end
+            end)
+        end
         handle.InputBegan:Connect(function(input)
             if pressed(input) then
                 drag = { input = input, target = target, start = input.Position, origin = target.Position,
@@ -2662,29 +2690,68 @@ do
     end
 
     -- floating N button
-    local open = button(gui, {
-        Position = UDim2.new(0, 12, 0.3, 0), Size = UDim2.fromOffset(40, 40), Text = "N",
+    local open = button(float, {
+        Position = UDim2.new(0, 12, 0.3, 0), Size = UDim2.fromOffset(46, 46), Text = "N",
         Font = Enum.Font.Garamond, TextSize = 26, BackgroundColor3 = THEME.bg,
     })
-    round(open, 20)
+    round(open, 23)
     local openStroke = outline(open, ui.accent, 0.35)
+    local ring = round(frame(open, {
+        Position = UDim2.fromOffset(4, 4), Size = UDim2.new(1, -8, 1, -8), BackgroundTransparency = 1,
+    }), 19)
+    local ringStroke = outline(ring, ui.accent, 0.75)
+    painter(function() ringStroke.Color = ui.accent end)
     painter(function() open.TextColor3, openStroke.Color = ui.accent, ui.accent end)
 
     -- status bar
-    local mark = frame(gui, {
-        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 8), Size = UDim2.fromOffset(190, 28),
-        BackgroundColor3 = THEME.bg, BackgroundTransparency = 0.08, Active = true,
+    local mark = round(button(float, {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -70, 0, 10), Size = UDim2.fromOffset(250, 34),
+        BackgroundColor3 = THEME.bg, BackgroundTransparency = 0.05,
+    }), 17)
+    local markStroke = outline(mark, ui.accent, 0.6)
+    local brand = label(mark, {
+        Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0, 40, 1, 0), Text = "Noir",
+        Font = Enum.Font.Garamond, TextSize = 20,
     })
-    round(mark, 8)
-    outline(mark)
-    local dot = round(frame(mark, { Position = UDim2.new(0, 10, 0.5, -3), Size = UDim2.fromOffset(6, 6) }), 3)
-    painter(function() dot.BackgroundColor3 = ui.accent end)
-    local markText = label(mark, {
-        Position = UDim2.fromOffset(24, 0), Size = UDim2.new(1, -30, 1, 0), Text = "NOIR", TextSize = 11,
-    })
+    local divider = frame(mark, { Position = UDim2.fromOffset(58, 9), Size = UDim2.fromOffset(1, 16), BackgroundColor3 = THEME.line })
+    local function stat(x, width)
+        return label(mark, {
+            Position = UDim2.fromOffset(x, 0), Size = UDim2.new(0, width, 1, 0), RichText = true,
+            Font = Enum.Font.GothamBold, TextSize = 14, Text = "",
+        })
+    end
+    local fpsText, pingText = stat(68, 52), stat(182, 60)
+    local graph = {}
+    for index = 1, 12 do
+        graph[index] = frame(mark, {
+            AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromOffset(122 + (index - 1) * 4, 25),
+            Size = UDim2.fromOffset(2, 2),
+        })
+    end
+    painter(function()
+        brand.TextColor3, markStroke.Color = ui.accent, ui.accent
+        for index, bar in graph do
+            bar.BackgroundColor3 = ui.accent
+            bar.BackgroundTransparency = 0.7 - index * 0.055 -- older samples fade out
+        end
+    end)
+
+    local history = {}
+    local function showStats(fps, ping)
+        local unit = '<font size="9" color="#8e8894"> %s</font>'
+        fpsText.Text = fps .. string.format(unit, "fps")
+        local color = ping < 90 and "#7fd48a" or ping < 170 and "#e8b04b" or "#e8685b"
+        pingText.Text = string.format('<font color="%s">%d</font>', color, ping) .. string.format(unit, "ms")
+        table.insert(history, fps)
+        if #history > #graph then table.remove(history, 1) end
+        for index, bar in graph do
+            local sample = history[#history - #graph + index]
+            bar.Size = UDim2.fromOffset(2, sample and math.clamp(sample / 60, 0.1, 1) * 16 or 2)
+        end
+    end
 
     -- keybind list
-    local keys = label(gui, {
+    local keys = label(float, {
         Position = UDim2.new(0, 12, 0.3, 48), Size = UDim2.fromOffset(0, 0), AutomaticSize = Enum.AutomaticSize.XY,
         BackgroundColor3 = THEME.bg, BackgroundTransparency = 0.08, Visible = false, Active = true,
         RichText = true, TextSize = 11, TextYAlignment = Enum.TextYAlignment.Top,
@@ -2907,9 +2974,10 @@ do
     end
 
     -- feature switch with a key: click the chip to bind (Backspace clears), right click switches toggle/hold
+    local touchOnly = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled -- OK
     local function feature(parent, flag, name)
         local line = check(parent, flag, name, function() return NOIR_FLAGS[flag] end,
-            function(v) setFlag(flag, v) end, 46)
+            function(v) setFlag(flag, v) end, not touchOnly and 46 or 0)
         featureNames[flag] = name
         table.insert(featureOrder, flag)
         line.MouseEnter:Connect(function() footer.Text = HINTS[flag] or "" end)
@@ -2920,6 +2988,7 @@ do
             AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -36, 0.5, 0), Size = UDim2.fromOffset(40, 18),
             TextSize = 9, TextTruncate = Enum.TextTruncate.AtEnd,
         }), 4)
+        chip.Visible = not touchOnly
         local waiting = false
         painter(function()
             chip.Text = waiting and "..." or bind.key and ((bind.hold and "H " or "") .. bind.key.Name) or "-"
@@ -3009,7 +3078,7 @@ do
         for index, option in options do
             local item = round(button(strip, {
                 Position = UDim2.new((index - 1) / #options, 2, 0, 2), Size = UDim2.new(1 / #options, -4, 1, -4),
-                Text = option, TextSize = 10, TextTruncate = Enum.TextTruncate.AtEnd,
+                Text = #option <= 2 and string.upper(option) or cap(option), TextSize = 10, TextTruncate = Enum.TextTruncate.AtEnd,
             }), 9)
             item.Activated:Connect(function() target[field] = option repaint() end)
             items[option] = item
@@ -3129,7 +3198,7 @@ do
     end
 
     local function action(parent, name, fn)
-        local b = round(button(parent, { Size = UDim2.new(1, 0, 0, 26), Text = name, TextSize = 11 }, row), 6)
+        local b = round(button(parent, { Size = UDim2.new(1, 0, 0, 28), Text = cap(name), TextSize = 12 }, row), 8)
         hover(b, THEME.field, THEME.hover)
         b.Activated:Connect(fn)
         return b
@@ -3265,6 +3334,7 @@ do
                 TextColor3 = THEME.text, PlaceholderColor3 = THEME.dim, Font = Enum.Font.GothamMedium, TextSize = 11,
                 Text = "", PlaceholderText = placeholder, ClearTextOnFocus = false,
             })
+            round(box, 8)
             box:GetPropertyChangedSignal("Text"):Connect(function() changed(box.Text) end)
             return box
         end
@@ -3327,7 +3397,7 @@ do
             end
         end)
         choice(box, nil, "apply to", draft, "team", { "both", "t", "ct" })
-        textbox(box, "filter skins...", function(text)
+        textbox(box, "Filter skins...", function(text)
             draft.filter = text
             for field in lists do showList(field) end
         end)
@@ -3374,7 +3444,7 @@ do
             setWeapon("gunSkin", name)
         end)
         caption = label(box, { Size = UDim2.new(1, 0, 0, 14), Text = "", TextColor3 = THEME.dim, TextSize = 10 }, row)
-        painter(function() caption.Text = draft.gun or "hold a gun, then tap the button" end)
+        painter(function() caption.Text = draft.gun or "Hold a gun, then tap the button" end)
         skinPicker(box, "gunSkin", "Stock")
         slider(box, nil, "wear", draft, "gunWear", 0, 1, 3, "")
         toggle(box, "gunStat", "stattrak")
@@ -3652,13 +3722,14 @@ do
         local now = os.clock()
         if now - last < 0.5 then return end
         local good, ping = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
-        markText.Text = string.format("NOIR   %d fps   %d ms", math.floor(frames / (now - last) + 0.5), good and math.floor(ping) or 0)
+        showStats(math.floor(frames / (now - last) + 0.5), good and math.floor(ping) or 0)
         frames, last = 0, now
     end))
 
     globals.NoirMenu = {
         unload = function()
             for _, connection in connections do connection:Disconnect() end
+            float:Destroy()
             gui:Destroy()
             for flag in NOIR_FLAGS do NOIR_FLAGS[flag] = false end
             globals.NoirMenu = nil
