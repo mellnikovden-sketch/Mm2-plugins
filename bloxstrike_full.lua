@@ -30,7 +30,11 @@ local NOIR_CFG = {
 	esp = { maxDistance = 1500, dangerDistance = 60, scanInterval = 0.2, defaultMaxHealth = 100,
 		color = Color3.new(1, 1, 1) },
 	reload = { minRounds = 1, cooldown = 0.8 }, -- minRounds 1 = reload on empty magazine
-	world = { fov = 90, hour = 12 },
+	world = { fov = 90, hour = 12, thirdDistance = 10 },
+	visuals = { chamsFill = 0.7, tracerLife = 1.2, tracerColor = Color3.fromRGB(255, 220, 140),
+		size = 6, gap = 4, crossColor = Color3.fromRGB(0, 255, 120), impactLife = 3,
+		pathColor = Color3.fromRGB(120, 200, 255), saturation = 0.3, brightness = 0, contrast = 0.1,
+		bloomPower = 0.6, bloomSize = 24 },
 	buy = { primary = "AK-47", secondary = "none", zeus = false, he = true, flash = true, smoke = true, molotov = true },
 }
 local SETTINGS = NOIR_CFG.aim
@@ -45,6 +49,10 @@ local NOIR_FLAGS = {
     autoscope = false, killsound = false, killeffect = false, hitlog = false, antiaim = false, viewmodel = false, autostrafe = false, edgejump = false, knifebot = false, knifeheavy = false, zeusbot = false, slowwalk = false, hitmarker = false, hitsound = false, autoplant = false, autodefuse = false,
     norecoil = false, nospread = false, fovcircle = false, autobuy = false,
     fov = false, fullbright = false, nofog = false, time = false,
+    jumpbug = false, edgebug = false, pixelsurf = false,
+    skeleton = false, chams = false, espweapon = false, nadezones = false, tracers = false,
+    crosshair = false, speed = false, spectators = false,
+    thirdperson = false, impacts = false, penetration = false, colorfx = false, bloom = false, nadepath = false, nadesfly = false,
 }
 local NOIR_AA = { mode = "back", speed = 720, pitchDown = true } -- speed: deg/s for spin
 local NOIR_VM = { x = 0, y = 0, z = 0 }                          -- studs: right, up, toward camera
@@ -896,6 +904,55 @@ task.spawn(function()
     end
 
     local walkBit = tonumber(require(ReplicatedStorage.MovementV2.Buttons).Walk) -- OK: used by shitaro
+    local duckBit = tonumber(require(ReplicatedStorage.MovementV2.Buttons).Duck) -- OK: used by shitaro
+
+    local floorParams = RaycastParams.new()
+    floorParams.FilterType = Enum.RaycastFilterType.Exclude
+    floorParams.IgnoreWater = true
+    local landing, ducking = false, false
+    local function landingTricks(self, state, input)
+        local root = self.HumanoidRootPart
+        local velocity = state.Velocity
+        if NOIR_ANCHOR.on or typeof(root) ~= "Instance" or typeof(velocity) ~= "Vector3" then return end
+        local ground = state.OnGround == true
+        local buttons = tonumber(input.Buttons) or 0
+        local flat = Vector3.new(velocity.X, 0, velocity.Z)
+        floorParams.FilterDescendantsInstances = { root:FindFirstAncestorOfClass("Model") or root, workspace.CurrentCamera }
+
+        -- jump bug: jump on the landing tick of a fall
+        if NOIR_FLAGS.jumpbug then
+            if ground then
+                if landing then buttons, landing = bit32.bor(buttons, jumpBit), false end
+            elseif velocity.Y < -1 then
+                local reach = math.min(-velocity.Y * 0.05 + 2, 4)
+                landing = workspace:Raycast(root.Position, Vector3.new(0, -reach, 0), floorParams) ~= nil
+            end
+        end
+
+        -- edge bug: duck right before a fast landing so friction eats less speed
+        if NOIR_FLAGS.edgebug and duckBit then
+            if ground then
+                if ducking then buttons, ducking = bit32.band(buttons, bit32.bnot(duckBit)), false end
+            elseif velocity.Y < -4 and flat.Magnitude > 4
+                and workspace:Raycast(root.Position, Vector3.new(0, -2.5, 0), floorParams) then
+                buttons, ducking = bit32.bor(buttons, duckBit), true
+            end
+        end
+        input.Buttons = buttons
+
+        -- pixel surf: while falling, press into a steep wall ahead to slide along it
+        local yaw = tonumber(input.LookYaw)
+        if NOIR_FLAGS.pixelsurf and not ground and yaw and velocity.Y < -2 and flat.Magnitude > 3 then
+            local wall = workspace:Raycast(root.Position, flat.Unit * 2.5, floorParams)
+            if wall and wall.Normal.Y < 0.6 then
+                local wish = Vector3.new(-wall.Normal.X, 0, -wall.Normal.Z)
+                if wish.Magnitude > 0.001 then
+                    local s, c = math.sin(yaw), math.cos(yaw)
+                    input.Move = Vector2.new(c * wish.X - s * wish.Z, s * wish.X + c * wish.Z)
+                end
+            end
+        end
+    end
     local original = character.SampleInput
     local function sample(self, context, ...)
         local input = original(self, context, ...)
@@ -916,6 +973,7 @@ task.spawn(function()
             if NOIR_FLAGS.edgejump and not jump and state.OnGround == true and atEdge(self, state) then
                 input.Buttons = bit32.bor(tonumber(input.Buttons) or 0, jumpBit)
             end
+            landingTricks(self, state, input)
         end
         if NOIR_FLAGS.slowwalk and walkBit then
             input.Buttons = bit32.bor(tonumber(input.Buttons) or 0, walkBit)
@@ -1307,6 +1365,7 @@ local function sendShot(message: any): any
 			message.AimDirection = shot.aim
 		end
 	end
+	if globals.NoirVisuals then pcall(globals.NoirVisuals.tracer, message.AimDirection) end
 	return originalSend(message)
 end
 
@@ -1326,6 +1385,9 @@ globals.bloxStrikeSilentAim = {
 		end
 		if globals.NoirObjective then globals.NoirObjective.unload() end
 		if globals.NoirExtras then globals.NoirExtras.unload() end
+		if globals.NoirVisuals then globals.NoirVisuals.unload() end
+		if globals.NoirGrenades then globals.NoirGrenades.unload() end
+		if globals.NoirThird then globals.NoirThird.unload() end
 		globals.bloxStrikeSilentAim = nil
 	end,
 }
@@ -1364,7 +1426,7 @@ do
 
             if NOIR_FLAGS.autoscope and props.HasScope and not weapon.IsAiming and type(weapon.scope) == "function" then
                 NOIR_WALL.nextShot = now + 0.25 -- let the scope settle, then shoot
-                weapon:scope() -- OK: used by shitaro
+                weapon:scope(true) -- OK: used by shitaro
                 return
             end
 
@@ -2525,6 +2587,775 @@ do
 end
 -- ===== end of Noir Viewmodel =====
 
+-- ===== Noir Visuals: skeleton, chams, enemy weapon, grenade zones, tracers, crosshair, speed, spectators =====
+do
+    -- Stop: getgenv().NoirVisuals.unload()
+    if globals.NoirVisuals then globals.NoirVisuals.unload() end
+
+    local CONFIG = NOIR_CFG.visuals
+    local RunService = game:GetService("RunService")   -- OK
+    local HttpService = game:GetService("HttpService") -- OK
+    local white = Color3.new(1, 1, 1)
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name, gui.ResetOnSpawn, gui.IgnoreGuiInset, gui.DisplayOrder = "NoirVisuals", false, true, 997
+    local ok = pcall(function()
+        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui") -- VERIFY: gethui
+    end)
+    if not ok then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
+
+    local function make(class, parent, props)
+        local obj = Instance.new(class)
+        for key, value in props do obj[key] = value end
+        obj.Parent = parent
+        return obj
+    end
+    local function line(parent)
+        return make("Frame", parent, {
+            AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, BackgroundColor3 = white, Visible = false,
+        })
+    end
+    local function place(frame, from, to, thickness)
+        local delta = to - from
+        frame.Position = UDim2.fromOffset((from.X + to.X) / 2, (from.Y + to.Y) / 2)
+        frame.Size = UDim2.fromOffset(delta.Magnitude, thickness)
+        frame.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+        frame.Visible = true
+    end
+    local function text(parent, props)
+        local label = make("TextLabel", parent, {
+            BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = white,
+            TextStrokeTransparency = 0.3, Visible = false,
+        })
+        for key, value in props do label[key] = value end
+        return label
+    end
+
+    -- ---------- per enemy: skeleton, chams, weapon ----------
+    local BONES = {
+        { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+        { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+        { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+        { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+        { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+    }
+    local entries = {} -- enemy model -> drawings
+
+    local function drop(model)
+        local e = entries[model]
+        if not e then return end
+        e.folder:Destroy()
+        if e.cham then e.cham:Destroy() end
+        entries[model] = nil
+    end
+    local function entry(model)
+        local e = entries[model]
+        if e then return e end
+        local folder = make("Folder", gui, {})
+        e = { folder = folder, bones = {}, weapon = text(folder, { AnchorPoint = Vector2.new(0.5, 0), Size = UDim2.fromOffset(160, 14), TextSize = 11 }) }
+        for index = 1, #BONES do e.bones[index] = line(folder) end
+        entries[model] = e
+        return e
+    end
+
+    local function weaponName(model)
+        local owner = game:GetService("Players"):GetPlayerFromCharacter(model) or model
+        local raw = owner:GetAttribute("CurrentEquipped") -- VERIFY: print(player:GetAttribute("CurrentEquipped"))
+        if type(raw) ~= "string" or raw == "" then return nil end
+        local good, data = pcall(HttpService.JSONDecode, HttpService, raw)
+        if good and type(data) == "table" then return type(data.Name) == "string" and data.Name or nil end
+        return string.sub(raw, 1, 1) ~= "{" and raw or nil
+    end
+
+    local function drawEnemy(model, camera)
+        local e = entry(model)
+        local root = model:FindFirstChild("HumanoidRootPart")
+        local near = root and (root.Position - camera.CFrame.Position).Magnitude <= NOIR_CFG.esp.maxDistance
+
+        if NOIR_FLAGS.chams and near then
+            if not e.cham then
+                e.cham = make("Highlight", gui, { Adornee = model, DepthMode = Enum.HighlightDepthMode.AlwaysOnTop })
+            end
+            e.cham.FillColor, e.cham.OutlineColor = NOIR_CFG.esp.color, white
+            e.cham.FillTransparency, e.cham.OutlineTransparency = CONFIG.chamsFill, 0.2
+        elseif e.cham then
+            e.cham:Destroy()
+            e.cham = nil
+        end
+
+        for index, bone in BONES do
+            local frame = e.bones[index]
+            frame.Visible = false
+            if not (NOIR_FLAGS.skeleton and near) then continue end
+            local a, b = model:FindFirstChild(bone[1]), model:FindFirstChild(bone[2])
+            if not a or not b then continue end
+            local from, to = camera:WorldToViewportPoint(a.Position), camera:WorldToViewportPoint(b.Position)
+            if from.Z <= 0 or to.Z <= 0 then continue end
+            frame.BackgroundColor3 = NOIR_CFG.esp.color
+            place(frame, Vector2.new(from.X, from.Y), Vector2.new(to.X, to.Y), 1)
+        end
+
+        e.weapon.Visible = false
+        if NOIR_FLAGS.espweapon and near then
+            local feet = camera:WorldToViewportPoint(root.Position - Vector3.new(0, 3, 0))
+            local name = feet.Z > 0 and weaponName(model)
+            if name then
+                e.weapon.Text = name
+                e.weapon.Position = UDim2.fromOffset(feet.X, feet.Y + 18) -- under the hp line of the ESP
+                e.weapon.Visible = true
+            end
+        end
+    end
+
+    -- ---------- grenade zones ----------
+    local SEGMENTS = 28
+    local ZONES = { -- folder prefix -> label, lifetime in seconds (nil = unknown)
+        VoxelSmoke_ = { name = "SMOKE", color = Color3.fromRGB(190, 200, 215), life = 18 },
+        VoxelFire_ = { name = "FIRE", color = Color3.fromRGB(255, 130, 50), life = 7 },
+    }
+    local zones = {} -- folder -> zone
+
+    local function dropZone(folder)
+        zones[folder].holder:Destroy()
+        zones[folder] = nil
+    end
+    local function addZone(folder, kind)
+        local holder = make("Folder", gui, {})
+        local zone = { kind = kind, holder = holder, born = os.clock(), lines = {},
+            label = text(holder, { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(120, 16) }) }
+        for index = 1, SEGMENTS do zone.lines[index] = line(holder) end
+        zones[folder] = zone
+    end
+
+    local function measure(folder, zone)
+        local sum, count, floor = Vector3.zero, 0, math.huge
+        local parts = {}
+        for _, part in folder:GetDescendants() do
+            if part:IsA("BasePart") then
+                table.insert(parts, part)
+                sum, count = sum + part.Position, count + 1
+                floor = math.min(floor, part.Position.Y - part.Size.Y / 2)
+            end
+        end
+        if count == 0 then return end
+        local middle = sum / count
+        local radius = 0
+        for _, part in parts do
+            local offset = part.Position - middle
+            radius = math.max(radius, Vector2.new(offset.X, offset.Z).Magnitude + math.max(part.Size.X, part.Size.Z) / 2)
+        end
+        zone.center, zone.radius = Vector3.new(middle.X, floor + 0.2, middle.Z), math.clamp(radius, 6, 24)
+    end
+
+    local function scanZones()
+        for folder in zones do
+            if not folder.Parent then dropZone(folder) end
+        end
+        if not NOIR_FLAGS.nadezones then return end
+        for _, root in { workspace, workspace:FindFirstChild("Debris") } do
+            for _, child in root:GetChildren() do
+                for prefix, kind in ZONES do
+                    if string.sub(child.Name, 1, #prefix) == prefix and not zones[child] then addZone(child, kind) end
+                end
+            end
+        end
+        for folder, zone in zones do measure(folder, zone) end -- the cloud grows for a moment
+    end
+
+    local function drawZones(camera, now)
+        for _, zone in zones do
+            local visible = NOIR_FLAGS.nadezones and zone.center ~= nil
+            local previous, previousOk = nil, false
+            for index = 0, SEGMENTS do
+                local segment = zone.lines[index]
+                if segment then segment.Visible = false end
+                if not visible then continue end
+                local angle = index / SEGMENTS * math.pi * 2
+                local point = camera:WorldToViewportPoint(zone.center + Vector3.new(math.cos(angle), 0, math.sin(angle)) * zone.radius)
+                local at = Vector2.new(point.X, point.Y)
+                if segment and point.Z > 0 and previousOk then
+                    segment.BackgroundColor3 = zone.kind.color
+                    place(segment, previous, at, 2)
+                end
+                previous, previousOk = at, point.Z > 0
+            end
+            zone.label.Visible = false
+            if visible then
+                local point = camera:WorldToViewportPoint(zone.center + Vector3.new(0, 3, 0))
+                if point.Z > 0 then
+                    local left = zone.kind.life - (now - zone.born)
+                    zone.label.Text = left > 0 and string.format("%s %.0fs", zone.kind.name, left) or zone.kind.name
+                    zone.label.TextColor3 = zone.kind.color
+                    zone.label.Position = UDim2.fromOffset(point.X, point.Y)
+                    zone.label.Visible = true
+                end
+            end
+        end
+    end
+
+    -- ---------- tracers: called by the shot packet hook ----------
+    local tracerParams = RaycastParams.new()
+    tracerParams.FilterType = Enum.RaycastFilterType.Exclude
+    local tracers = {}
+    local function tracer(direction)
+        local camera = workspace.CurrentCamera
+        if not (NOIR_FLAGS.tracers or NOIR_FLAGS.impacts) or not camera or typeof(direction) ~= "Vector3"
+            or #tracers > 60 then return end
+        direction = direction.Unit
+        local origin = camera.CFrame.Position
+        tracerParams.FilterDescendantsInstances = { camera, localPlayer.Character }
+        local hit = workspace:Raycast(origin, direction * 600, tracerParams)
+        local finish = hit and hit.Position or origin + direction * 600
+        local function neon(size, frame, life)
+            local part = make("Part", camera, {
+                Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false,
+                Material = Enum.Material.Neon, Color = CONFIG.tracerColor, Size = size, CFrame = frame,
+            })
+            table.insert(tracers, { part = part, born = os.clock(), life = life })
+        end
+        if NOIR_FLAGS.impacts and hit then
+            neon(Vector3.new(0.25, 0.25, 0.25), CFrame.new(hit.Position), CONFIG.impactLife)
+        end
+        local start = camera.CFrame:PointToWorldSpace(Vector3.new(0.6, -0.5, -2)) -- about where the muzzle is
+        local body = NOIR_FLAGS.thirdperson and localPlayer.Character
+        local root = body and body:FindFirstChild("HumanoidRootPart")
+        if root then start = root.Position + Vector3.new(0, 1, 0) + direction * 2 end
+        local length = (finish - start).Magnitude
+        if NOIR_FLAGS.tracers and length >= 1 then
+            neon(Vector3.new(0.05, 0.05, length), CFrame.lookAt((start + finish) / 2, finish), CONFIG.tracerLife)
+        end
+    end
+    local function fadeTracers(now)
+        for index = #tracers, 1, -1 do
+            local item = tracers[index]
+            local age = (now - item.born) / item.life
+            if age >= 1 or not item.part.Parent then
+                item.part:Destroy()
+                table.remove(tracers, index)
+            else
+                item.part.Transparency = age
+            end
+        end
+    end
+
+    -- ---------- screen widgets ----------
+    local cross = {}
+    for index = 1, 4 do
+        cross[index] = line(gui)
+        make("UIStroke", cross[index], { Color = Color3.new(0, 0, 0), Thickness = 1 })
+    end
+    local speed = text(gui, {
+        AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.78, 0), Size = UDim2.fromOffset(160, 22), TextSize = 18,
+    })
+    local spectators = text(gui, {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0.3, 0), Size = UDim2.fromOffset(220, 160),
+        TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Top,
+    })
+
+    local function drawCross(camera)
+        local center = camera.ViewportSize / 2
+        local dirs = { Vector2.new(1, 0), Vector2.new(-1, 0), Vector2.new(0, 1), Vector2.new(0, -1) }
+        for index, dir in dirs do
+            if NOIR_FLAGS.crosshair and CONFIG.size > 0 then
+                cross[index].BackgroundColor3 = CONFIG.crossColor
+                place(cross[index], center + dir * CONFIG.gap, center + dir * (CONFIG.gap + CONFIG.size), 2)
+            else
+                cross[index].Visible = false
+            end
+        end
+    end
+
+    -- from position deltas: the game moves the character itself, physics velocity is not reliable
+    local lastAt, lastTime, shown = nil, 0, 0
+    local function drawSpeed(now)
+        local character = localPlayer.Character
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        speed.Visible = NOIR_FLAGS.speed and root ~= nil
+        if not speed.Visible then
+            lastAt = nil
+            return
+        end
+        if lastAt and now - lastTime < 0.08 then return end
+        if lastAt then
+            local delta = root.Position - lastAt
+            shown = Vector2.new(delta.X, delta.Z).Magnitude / (now - lastTime)
+        end
+        lastAt, lastTime = root.Position, now
+        speed.Text = tostring(math.floor(shown + 0.5))
+    end
+
+    -- same rule as shitaro: the server says how many watch, IsSpectating says who could be them
+    local function listSpectators()
+        local count = tonumber(localPlayer:GetAttribute("Spectators")) or 0
+        spectators.Visible = NOIR_FLAGS.spectators and count > 0
+        if not spectators.Visible then return end
+        local team = localPlayer:GetAttribute("Team")
+        local competitive = workspace:GetAttribute("ServerGamemode") == "Competitive"
+        local names = {}
+        for _, player in game:GetService("Players"):GetPlayers() do
+            if #names >= count then break end
+            if player ~= localPlayer and player:GetAttribute("IsSpectating") == true then
+                local theirs = player:GetAttribute("Team")
+                if not competitive or theirs == "Spectators" or theirs == team then
+                    table.insert(names, player.DisplayName)
+                end
+            end
+        end
+        spectators.Text = "spectators: " .. count .. "\n" .. table.concat(names, "\n")
+    end
+
+    -- dot under the crosshair: green = the gun in hands goes through the wall you look at
+    local pierce = make("Frame", gui, {
+        AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(6, 6), BorderSizePixel = 0, Visible = false,
+    })
+    local inventory = nil
+    pcall(function() inventory = require(ReplicatedStorage.Controllers.InventoryController) end) -- OK
+    local wallParams = RaycastParams.new()
+    wallParams.FilterType = Enum.RaycastFilterType.Exclude
+    wallParams.CollisionGroup = "Bullet"
+    local function never() return false end
+
+    local function checkWall(camera)
+        pierce.Visible = false
+        if not NOIR_FLAGS.penetration or not inventory then return end
+        local weapon = inventory.peekCurrentEquippedForMovement()
+        local props = weapon and weapon.Properties
+        local power = props and tonumber(props.Penetration)
+        if not power or power <= 0 then return end
+        wallParams.FilterDescendantsInstances = game_.rayIgnore()
+        local look = camera.CFrame.LookVector
+        local hit = workspace:Raycast(camera.CFrame.Position, look * (tonumber(props.Range) or 500), wallParams)
+        if not hit or noirIgnored(hit.Instance) then return end
+        local model = hit.Instance:FindFirstAncestorOfClass("Model")
+        if model and model:FindFirstChildOfClass("Humanoid") then return end
+        -- noirPierce only walks walls while auto wall is on; nothing yields in between
+        local wallFlag = NOIR_FLAGS.wall
+        NOIR_FLAGS.wall = true
+        local good, through = pcall(noirPierce, camera.CFrame.Position, look * (hit.Distance + 0.05), wallParams, never, power)
+        NOIR_FLAGS.wall = wallFlag
+        if not good then return end
+        local center = camera.ViewportSize / 2
+        pierce.Position = UDim2.fromOffset(center.X, center.Y + 14)
+        pierce.BackgroundColor3 = through and Color3.fromRGB(80, 230, 110) or Color3.fromRGB(235, 70, 70)
+        pierce.Visible = true
+    end
+
+    -- our own lighting effects, the game's ones stay untouched
+    local Lighting = game:GetService("Lighting") -- OK
+    local grade = make("ColorCorrectionEffect", Lighting, { Name = "NoirGrade", Enabled = false })
+    local bloom = make("BloomEffect", Lighting, { Name = "NoirBloom", Enabled = false, Threshold = 1 })
+    local function effects()
+        grade.Enabled, bloom.Enabled = NOIR_FLAGS.colorfx, NOIR_FLAGS.bloom
+        grade.Saturation, grade.Brightness, grade.Contrast = CONFIG.saturation, CONFIG.brightness, CONFIG.contrast
+        bloom.Intensity, bloom.Size = CONFIG.bloomPower, CONFIG.bloomSize
+    end
+
+    local nextScan, warned = 0, false
+    local connection = RunService.RenderStepped:Connect(function()
+        local camera = workspace.CurrentCamera
+        if not camera then return end
+        local now = os.clock()
+        local good, err = pcall(function()
+            local wanted = NOIR_FLAGS.skeleton or NOIR_FLAGS.chams or NOIR_FLAGS.espweapon
+            local seen = {}
+            if wanted then
+                for _, model in listEnemies() do
+                    seen[model] = true
+                    drawEnemy(model, camera)
+                end
+            end
+            for model in entries do
+                if not seen[model] then drop(model) end
+            end
+            if now >= nextScan then
+                nextScan = now + 0.25
+                scanZones()
+                listSpectators()
+            end
+            drawZones(camera, now)
+            fadeTracers(now)
+            drawCross(camera)
+            checkWall(camera)
+            effects()
+            drawSpeed(now)
+        end)
+        if not good and not warned then
+            warned = true
+            warn("[NoirVisuals]", err)
+        end
+    end)
+
+    globals.NoirVisuals = {
+        tracer = tracer,
+        unload = function()
+            connection:Disconnect()
+            for _, item in tracers do item.part:Destroy() end
+            grade:Destroy()
+            bloom:Destroy()
+            gui:Destroy()
+            globals.NoirVisuals = nil
+        end,
+    }
+end
+-- ===== end of Noir Visuals =====
+
+-- ===== Noir Grenades: throw prediction and markers on flying grenades =====
+do
+    -- Stop: getgenv().NoirGrenades.unload()
+    if globals.NoirGrenades then globals.NoirGrenades.unload() end
+
+    local CONFIG = NOIR_CFG.visuals
+    local RunService = game:GetService("RunService")               -- OK
+    local UserInputService = game:GetService("UserInputService")   -- OK
+    local CollectionService = game:GetService("CollectionService") -- OK
+
+    -- defaults of the game's grenade physics (values taken from shitaro)
+    local PHYSICS = {
+        ["HE Grenade"] = { radius = 0.4975, fuse = 1.6 },
+        Flashbang = { radius = 0.614, fuse = 1.5 },
+        ["Smoke Grenade"] = { radius = 0.5661, fuse = 0 },
+        ["Decoy Grenade"] = { radius = 0.614, fuse = 1.5 },
+        ["Incendiary Grenade"] = { radius = 0.5661, fuse = 2.4 },
+        Molotov = { radius = 0.921, fuse = 2.4 },
+    }
+
+    local function library(...)
+        local node = ReplicatedStorage
+        for _, part in { ... } do
+            node = node:WaitForChild(part, 5)
+            if not node then return nil end
+        end
+        local good, value = pcall(require, node)
+        return good and value or nil
+    end
+    local simulator = library("Shared", "GrenadeSimulator")                    -- OK: used by shitaro
+    local velocityOf = library("Components", "Common", "GetCharacterVelocity") -- OK: used by shitaro
+    local inventory = library("Controllers", "InventoryController")            -- OK
+    if type(simulator) ~= "table" or type(simulator.step) ~= "function" then
+        warn("[NoirGrenades] simulator not found, no trajectory")
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name, gui.ResetOnSpawn, gui.IgnoreGuiInset, gui.DisplayOrder = "NoirGrenades", false, true, 996
+    local ok = pcall(function()
+        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui") -- VERIFY: gethui
+    end)
+    if not ok then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
+
+    local function make(class, props)
+        local obj = Instance.new(class)
+        for key, value in props do obj[key] = value end
+        obj.Parent = gui
+        return obj
+    end
+    local function newLine()
+        return make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, Visible = false })
+    end
+    local function newDot(size)
+        return make("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(size, size), BorderSizePixel = 0,
+            Rotation = 45, Visible = false,
+        })
+    end
+    local function newText()
+        return make("TextLabel", {
+            AnchorPoint = Vector2.new(0.5, 1), Size = UDim2.fromOffset(140, 14), BackgroundTransparency = 1,
+            Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Color3.new(1, 1, 1),
+            TextStrokeTransparency = 0.3, Visible = false,
+        })
+    end
+    -- reuse pools: the path changes every frame, instances do not
+    local function take(pool, index, create)
+        pool[index] = pool[index] or create()
+        return pool[index]
+    end
+    local function hideFrom(pool, index)
+        for i = index, #pool do pool[i].Visible = false end
+    end
+
+    local segments, bounces, flying = {}, {}, {}
+    local finishDot, finishText = newDot(9), newText()
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.RespectCanCollide = false
+    params.IgnoreWater = true
+
+    local function heldGrenade()
+        local weapon = inventory and inventory.peekCurrentEquippedForMovement()
+        if not weapon or weapon.IsDestroyed or weapon.IsEquipped == false then return nil end
+        local props = weapon.Properties
+        if not props or props.Class ~= "Grenade" or not PHYSICS[weapon.Name] then return nil end
+        return weapon
+    end
+
+    local function simulate()
+        if type(simulator) ~= "table" then return nil end
+        local weapon = heldGrenade()
+        local camera, character = workspace.CurrentCamera, localPlayer.Character
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if not weapon or not camera or not root or localPlayer:GetAttribute("Dead") == true then return nil end
+
+        -- right button = short throw
+        local mode = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) and "Near" or "Far"
+        local scale = math.max(0.01, (tonumber(weapon.Properties.Range) or 60) / 40)
+        if localPlayer:GetAttribute("IsCrouching") == true then scale *= 0.8 end
+        local first, second = simulator.calculateThrowParameters(root.Position, camera.CFrame.LookVector, mode, scale)
+        if typeof(first) ~= "Vector3" or typeof(second) ~= "Vector3" then return nil end
+
+        local velocity = root.AssemblyLinearVelocity
+        if velocityOf then
+            local good, value = pcall(velocityOf, character)
+            if good and typeof(value) == "Vector3" then velocity = value end
+        end
+        local data = PHYSICS[weapon.Name]
+        local fire = weapon.Name == "Molotov" or weapon.Name == "Incendiary Grenade"
+        local fuse = data.fuse > 0 and data.fuse or nil
+        local state = simulator.createInitialState(first, second, mode, velocity, scale, workspace:GetServerTimeNow())
+        local config = simulator.createConfig(data.radius, scale, mode == "Near", fuse, fire and 0.1 or nil, fire or nil)
+        config.restitution, config.maxBounces = 0.4, 20
+
+        local ignore = { camera, character }
+        local debris = workspace:FindFirstChild("Debris")
+        if debris then table.insert(ignore, debris) end
+        params.FilterDescendantsInstances = ignore
+        local team = localPlayer:GetAttribute("Team")
+        pcall(function()
+            params.CollisionGroup = team == "Terrorists" and "TGrenade"
+                or team == "Counter-Terrorists" and "CTGrenade" or "Default"
+        end)
+
+        local constants = simulator.Constants or {}
+        local step = tonumber(constants.FIXED_TIMESTEP) or 1 / 128
+        local limit = math.floor((tonumber(constants.MAX_SIMULATION_TIME) or 10) / step)
+        local every = math.max(1, math.floor(0.0625 / step + 0.5))
+        local path = { points = { state.position }, bounces = {}, time = 0 }
+        for tick = 1, limit do
+            local newState, event = simulator.step(state, config, params, fuse)
+            state, path.time = newState, tick * step
+            local bounced = event and event.type == "bounce"
+            if bounced then table.insert(path.bounces, event.position) end
+            if bounced or tick % every == 0 then table.insert(path.points, state.position) end
+            if (event and not bounced) or state.isAtRest then break end
+        end
+        table.insert(path.points, state.position)
+        return path
+    end
+
+    local function project(camera, world)
+        local point = camera:WorldToViewportPoint(world)
+        return Vector2.new(point.X, point.Y), point.Z > 0
+    end
+
+    local function drawPath(camera, path)
+        local used, dots = 0, 0
+        finishDot.Visible, finishText.Visible = false, false
+        if path then
+            local previous, visible = project(camera, path.points[1])
+            for index = 2, #path.points do
+                local at, front = project(camera, path.points[index])
+                if visible and front then
+                    used += 1
+                    local segment = take(segments, used, newLine)
+                    local delta = at - previous
+                    segment.Position = UDim2.fromOffset((at.X + previous.X) / 2, (at.Y + previous.Y) / 2)
+                    segment.Size = UDim2.fromOffset(delta.Magnitude + 1, 2)
+                    segment.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+                    segment.BackgroundColor3, segment.Visible = CONFIG.pathColor, true
+                end
+                previous, visible = at, front
+            end
+            for _, position in path.bounces do
+                local at, front = project(camera, position)
+                if front then
+                    dots += 1
+                    local dot = take(bounces, dots, function() return newDot(5) end)
+                    dot.Position = UDim2.fromOffset(at.X, at.Y)
+                    dot.BackgroundColor3, dot.Visible = Color3.new(1, 1, 1), true
+                end
+            end
+            local at, front = project(camera, path.points[#path.points])
+            if front then
+                finishDot.Position, finishText.Position = UDim2.fromOffset(at.X, at.Y), UDim2.fromOffset(at.X, at.Y - 8)
+                finishDot.BackgroundColor3, finishDot.Visible = CONFIG.pathColor, true
+                finishText.Text = string.format("%.1fs", path.time)
+                finishText.Visible = true
+            end
+        end
+        hideFrom(segments, used + 1)
+        hideFrom(bounces, dots + 1)
+    end
+
+    local function drawFlying(camera)
+        local used = 0
+        if NOIR_FLAGS.nadesfly then
+            for _, nade in CollectionService:GetTagged("Grenade") do -- OK: tag used by shitaro
+                if not nade:IsDescendantOf(workspace) then continue end
+                local position = nade:IsA("BasePart") and nade.Position or nade:IsA("Model") and nade:GetPivot().Position
+                if not position then continue end
+                local at, front = project(camera, position)
+                if not front then continue end
+                used += 1
+                local label = take(flying, used, newText)
+                label.Position = UDim2.fromOffset(at.X, at.Y - 6)
+                label.TextColor3 = CONFIG.pathColor
+                label.Text = string.format("◆ NADE %dm", math.floor((position - camera.CFrame.Position).Magnitude * 0.28))
+                label.Visible = true
+            end
+        end
+        hideFrom(flying, used + 1)
+    end
+
+    local path, nextSimulation, warned = nil, 0, false
+    local connection = RunService.RenderStepped:Connect(function()
+        local camera = workspace.CurrentCamera
+        if not camera then return end
+        local good, err = pcall(function()
+            local now = os.clock()
+            if not NOIR_FLAGS.nadepath then
+                path = nil
+            elseif now >= nextSimulation then
+                nextSimulation = now + 0.05
+                path = simulate()
+            end
+            drawPath(camera, path)
+            drawFlying(camera)
+        end)
+        if not good then
+            path, nextSimulation = nil, os.clock() + 1
+            if not warned then
+                warned = true
+                warn("[NoirGrenades]", err)
+            end
+        end
+    end)
+
+    globals.NoirGrenades = {
+        unload = function()
+            connection:Disconnect()
+            gui:Destroy()
+            globals.NoirGrenades = nil
+        end,
+    }
+end
+-- ===== end of Noir Grenades =====
+
+-- ===== Noir Third Person: camera behind you (logic from shitaro) =====
+do
+    -- Stop: getgenv().NoirThird.unload()
+    if globals.NoirThird then globals.NoirThird.unload() end
+
+    local RunService = game:GetService("RunService")   -- OK
+    local HttpService = game:GetService("HttpService") -- OK
+
+    local function library(...)
+        local node = ReplicatedStorage
+        for _, part in { ... } do
+            node = node:WaitForChild(part, 5)
+            if not node then return nil end
+        end
+        local good, value = pcall(require, node)
+        return good and value or nil
+    end
+    local controller = library("Controllers", "CameraController") -- OK
+    -- draws the gun on a third person body
+    local models = library("Controllers", "Observers", "Players", "Components", "CreateWeaponModel") -- OK: used by shitaro
+    local canDress = type(models) == "table" and type(rawget(models, "ClearPlayerCache")) == "function"
+
+    -- the game switches perspective itself (respawn, round start): keep it in third person
+    local revert = noirHook(controller, "setPerspective", function(original, ...)
+        if NOIR_FLAGS.thirdperson then
+            local _, extra = ...
+            return original(false, extra, NOIR_CFG.world.thirdDistance)
+        end
+        return original(...)
+    end)
+    if not revert then warn("[NoirThird] cannot hook setPerspective") end
+
+    -- alive, not spectating, camera still on our own body
+    local function body()
+        local character, camera = localPlayer.Character, workspace.CurrentCamera
+        if not character or not camera or camera.CameraType ~= Enum.CameraType.Custom then return nil end
+        if character:GetAttribute("Dead") == true or localPlayer:GetAttribute("Dead") == true
+            or localPlayer:GetAttribute("IsSpectating") == true then return nil end
+        local subject = camera.CameraSubject
+        if typeof(subject) ~= "Instance" or not subject:IsDescendantOf(character) then return nil end
+        return character
+    end
+
+    local function zoom(distance, mode)
+        if localPlayer.CameraMaxZoomDistance ~= distance or localPlayer.CameraMinZoomDistance ~= distance then
+            localPlayer.CameraMaxZoomDistance = distance
+            localPlayer.CameraMinZoomDistance = distance
+        end
+        if localPlayer.CameraMode ~= mode then localPlayer.CameraMode = mode end
+    end
+
+    local function decode(raw)
+        if type(raw) ~= "string" or raw == "" then return nil end
+        local good, data = pcall(HttpService.JSONDecode, HttpService, raw)
+        return good and type(data) == "table" and data or nil
+    end
+
+    local dressed, dressedKey, warned = nil, nil, false
+    local function undress()
+        if not dressed then return end
+        dressed, dressedKey = nil, nil
+        pcall(models.ClearPlayerCache, localPlayer)
+    end
+    local function dress(character)
+        if not canDress then return end
+        local item = decode(localPlayer:GetAttribute("CurrentEquipped"))
+        if not item then undress() return end
+        -- rebuild only when the item changes, ammo updates the same attribute
+        local key = table.concat({ tostring(item.Identifier), tostring(item.Name), tostring(item.Skin),
+            tostring(item.IsSuppressed) }, "|")
+        if dressed == character and dressedKey == key then return end
+        dressed, dressedKey = character, key
+        local slots = {}
+        for index = 1, 3 do slots[index] = decode(localPlayer:GetAttribute("Slot" .. index)) end
+        task.spawn(function()
+            local good, err = pcall(models, localPlayer, item, slots)
+            if not good and not warned then
+                warned = true
+                warn("[NoirThird] weapon model:", err)
+            end
+        end)
+    end
+
+    local applied = false
+    local function restore()
+        undress()
+        zoom(0.5, Enum.CameraMode.LockFirstPerson)
+        applied = false
+    end
+
+    local connection = RunService.Heartbeat:Connect(function()
+        if NOIR_FLAGS.thirdperson then
+            local character = body()
+            if not character then
+                undress()
+                return
+            end
+            applied = true
+            zoom(NOIR_CFG.world.thirdDistance, Enum.CameraMode.Classic)
+            dress(character)
+        elseif applied and body() then
+            restore()
+        end
+    end)
+
+    globals.NoirThird = {
+        unload = function()
+            connection:Disconnect()
+            if revert then revert() end
+            if applied then restore() end
+            globals.NoirThird = nil
+        end,
+    }
+end
+-- ===== end of Noir Third Person =====
+
 -- ===== Noir Menu: Insert (or the N button) opens it; window, button, bar and key list are draggable =====
 do
     -- Stop: getgenv().NoirMenu.unload()
@@ -3278,7 +4109,31 @@ do
     slider(box, "esp.distance", "max distance", NOIR_CFG.esp, "maxDistance", 100, 3000, 0, " st")
     slider(box, "esp.danger", "danger distance", NOIR_CFG.esp, "dangerDistance", 0, 200, 0, " st")
     colorPicker(box, "esp.color", "esp color", NOIR_CFG.esp, "color")
+    box = section(left, "ENEMY MODEL")
+    feature(box, "skeleton", "skeleton")
+    feature(box, "chams", "chams")
+    slider(box, "vis.chamsfill", "chams transparency", NOIR_CFG.visuals, "chamsFill", 0, 1, 2, "")
+    feature(box, "espweapon", "weapon name")
+
+    box = section(left, "SCREEN")
+    feature(box, "crosshair", "crosshair")
+    slider(box, "vis.size", "length", NOIR_CFG.visuals, "size", 1, 20, 0, " px")
+    slider(box, "vis.gap", "gap", NOIR_CFG.visuals, "gap", 0, 20, 0, " px")
+    colorPicker(box, "vis.crosscolor", "crosshair color", NOIR_CFG.visuals, "crossColor")
+    feature(box, "speed", "speed meter")
+    feature(box, "spectators", "spectator list")
+    feature(box, "penetration", "wallbang indicator")
+
     box = section(right, "WORLD")
+    feature(box, "nadezones", "grenade zones")
+    feature(box, "tracers", "bullet tracers")
+    colorPicker(box, "vis.tracercolor", "tracer color", NOIR_CFG.visuals, "tracerColor")
+    slider(box, "vis.tracerlife", "tracer life", NOIR_CFG.visuals, "tracerLife", 0.2, 4, 1, "s")
+    feature(box, "impacts", "bullet impacts")
+    slider(box, "vis.impactlife", "impact life", NOIR_CFG.visuals, "impactLife", 0.5, 10, 1, "s")
+    feature(box, "nadepath", "grenade trajectory")
+    feature(box, "nadesfly", "flying grenades")
+    colorPicker(box, "vis.pathcolor", "grenade color", NOIR_CFG.visuals, "pathColor")
     feature(box, "bomb", "bomb esp")
     feature(box, "noflash", "anti flash")
     feature(box, "nosmoke", "anti smoke")
@@ -3293,17 +4148,31 @@ do
     box = section(left, "CAMERA")
     feature(box, "fov", "custom fov")
     slider(box, "world.fov", "fov", NOIR_CFG.world, "fov", 70, 120, 0, " deg")
+    feature(box, "thirdperson", "third person")
+    slider(box, "world.third", "distance", NOIR_CFG.world, "thirdDistance", 5, 30, 0, " st")
     box = section(right, "LIGHTING")
     feature(box, "fullbright", "fullbright")
     feature(box, "nofog", "no fog")
     feature(box, "time", "time of day")
     slider(box, "world.hour", "hour", NOIR_CFG.world, "hour", 0, 24, 1, "h")
 
+    box = section(left, "EFFECTS")
+    feature(box, "colorfx", "color correction")
+    slider(box, "fx.saturation", "saturation", NOIR_CFG.visuals, "saturation", -1, 2, 2, "")
+    slider(box, "fx.brightness", "brightness", NOIR_CFG.visuals, "brightness", -0.5, 0.5, 2, "")
+    slider(box, "fx.contrast", "contrast", NOIR_CFG.visuals, "contrast", -0.5, 1, 2, "")
+    feature(box, "bloom", "bloom")
+    slider(box, "fx.bloom", "intensity", NOIR_CFG.visuals, "bloomPower", 0, 2, 2, "")
+    slider(box, "fx.bloomsize", "size", NOIR_CFG.visuals, "bloomSize", 0, 56, 0, "")
+
     left, right = tab("misc")
     box = section(left, "MOVEMENT")
     feature(box, "bhop", "bhop")
     feature(box, "autostrafe", "auto strafe")
     feature(box, "edgejump", "edge jump")
+    feature(box, "jumpbug", "jump bug")
+    feature(box, "edgebug", "edge bug")
+    feature(box, "pixelsurf", "pixel surf")
     box = section(left, "WEAPON")
     feature(box, "reload", "auto reload")
     slider(box, "reload.min", "reload below", NOIR_CFG.reload, "minRounds", 1, 10, 0)
@@ -3560,7 +4429,7 @@ do
     end)
 
     local function unloadAll()
-        for _, name in { "NoirMenu", "NoirExtras", "NoirESP", "NoirBomb", "NoirTrigger", "NoirBhop", "NoirVision", "NoirReload", "NoirSkins", "NoirHits", "NoirMelee", "NoirViewmodel" } do
+        for _, name in { "NoirMenu", "NoirExtras", "NoirESP", "NoirBomb", "NoirTrigger", "NoirBhop", "NoirVision", "NoirReload", "NoirSkins", "NoirHits", "NoirMelee", "NoirViewmodel", "NoirVisuals", "NoirGrenades", "NoirThird" } do
             if globals[name] then pcall(globals[name].unload) end
         end
         if globals.bloxStrikeSilentAim then pcall(globals.bloxStrikeSilentAim.stop) end
