@@ -42,7 +42,7 @@ local NOIR_FLAGS = {
     silent = false, autoshoot = false, wall = false, trigger = false,
     esp = false, bomb = false, noflash = false, nosmoke = false,
     bhop = false, reload = false, skins = false,
-    autoscope = false, hitlog = false, antiaim = false, viewmodel = false, autostrafe = false, edgejump = false, knifebot = false, knifeheavy = false, zeusbot = false, slowwalk = false, hitmarker = false, hitsound = false, autoplant = false, autodefuse = false,
+    autoscope = false, killsound = false, killeffect = false, hitlog = false, antiaim = false, viewmodel = false, autostrafe = false, edgejump = false, knifebot = false, knifeheavy = false, zeusbot = false, slowwalk = false, hitmarker = false, hitsound = false, autoplant = false, autodefuse = false,
     norecoil = false, nospread = false, fovcircle = false, autobuy = false,
     fov = false, fullbright = false, nofog = false, time = false,
 }
@@ -2294,6 +2294,21 @@ do
     sound.SoundId = "rbxasset://sounds/electronicpingshort.wav" -- VERIFY: sound:Play() in console
     sound.Volume, sound.Parent = 0.8, gui
 
+    -- kill feedback: the same ping pitched down, and a short warm flash of the whole screen
+    local killSound = sound:Clone()
+    killSound.PlaybackSpeed, killSound.Volume, killSound.Parent = 0.55, 1, gui
+    local flash = Instance.new("ColorCorrectionEffect")
+    flash.Name, flash.Enabled, flash.Parent = "NoirKill", false, game:GetService("Lighting") -- OK
+    local TweenService = game:GetService("TweenService") -- OK
+    local fade = TweenService:Create(flash, TweenInfo.new(0.5, Enum.EasingStyle.Quad),
+        { Brightness = 0, Saturation = 0, TintColor = Color3.new(1, 1, 1) })
+    local function killFlash()
+        fade:Cancel()
+        flash.Brightness, flash.Saturation, flash.TintColor = 0.12, 0.3, Color3.fromRGB(255, 226, 170)
+        flash.Enabled = true
+        fade:Play()
+    end
+
     local health = setmetatable({}, { __mode = "k" })
     local lastSequence, shotAt, hideAt = nil, -1, 0
     local inventory = nil
@@ -2333,6 +2348,9 @@ do
         if NOIR_FLAGS.hitlog then
             addLine(string.format("hit %s -%d (%d left)", model.Name, math.floor(before - value + 0.5), math.max(value, 0)))
         end
+        local killed = value <= 0
+        if killed and NOIR_FLAGS.killsound then killSound:Play() end
+        if killed and NOIR_FLAGS.killeffect then killFlash() end
         if NOIR_FLAGS.hitsound then sound:Play() end
         if NOIR_FLAGS.hitmarker then
             marker.Visible, hideAt = true, now + 0.2
@@ -2342,7 +2360,8 @@ do
     local connection = RunService.Heartbeat:Connect(function()
         local now = os.clock()
         if marker.Visible and now >= hideAt then marker.Visible = false end
-        if not (NOIR_FLAGS.hitmarker or NOIR_FLAGS.hitsound or NOIR_FLAGS.hitlog) then return end
+        if not (NOIR_FLAGS.hitmarker or NOIR_FLAGS.hitsound or NOIR_FLAGS.hitlog
+            or NOIR_FLAGS.killsound or NOIR_FLAGS.killeffect) then return end
         pcall(function()
             local weapon = inventory and inventory.peekCurrentEquippedForMovement()
             local sequence = weapon and weapon.ShotSeq
@@ -2364,6 +2383,7 @@ do
     globals.NoirHits = {
         unload = function()
             connection:Disconnect()
+            flash:Destroy()
             gui:Destroy()
             globals.NoirHits = nil
         end,
@@ -3310,6 +3330,8 @@ do
     feature(box, "hitmarker", "hit marker")
     feature(box, "hitsound", "hit sound")
     feature(box, "hitlog", "hit log")
+    feature(box, "killsound", "kill sound")
+    feature(box, "killeffect", "kill effect")
 
     box = section(right, "MELEE")
     feature(box, "knifebot", "knife bot")
