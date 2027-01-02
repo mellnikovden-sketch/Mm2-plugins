@@ -1940,9 +1940,7 @@ end
 
 -- ===== Noir Skin Engine: the full skinchanger from BloxStrike.lua (schema, hooks, paint, inventory) =====
 do
-    -- The ported Skin Engine runs in its own scope; acquire RunService here.
-    local RunService = game:GetService("RunService")
-    -- Stop: getgenv().NoirSkins.unload()
+    local RunService = game:GetService("RunService")\n    -- Stop: getgenv().NoirSkins.unload()
     if globals.NoirSkins then pcall(globals.NoirSkins.unload) end
 
     -- safe require by child path
@@ -3144,7 +3142,7 @@ do
     local searchBox = round(make("TextBox", window, {
         AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -44, 0, 10), Size = UDim2.fromOffset(180, 24),
         BackgroundColor3 = THEME.card, BorderSizePixel = 0, TextColor3 = THEME.text, PlaceholderColor3 = THEME.dim,
-        Font = Enum.Font.GothamMedium, TextSize = 11, Text = "", PlaceholderText = "search...", ClearTextOnFocus = false,
+        Font = Enum.Font.GothamMedium, TextSize = 11, Text = "", PlaceholderText = "Search...", ClearTextOnFocus = false,
     }), 7)
     outline(searchBox)
     local close = round(button(window, {
@@ -3796,7 +3794,33 @@ do
             if value then applyEngine() end
         end
         if engine.Enabled then NOIR_FLAGS.skins = true end
-        choice(box, nil, "category", draft, "category", { "Knives", "Gloves", "Weapons" })
+        -- Screenshot-matched category segmented control.
+        local categoryBar = round(frame(box, {
+            Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = THEME.field,
+        }, row), 14)
+        local categoryButtons = {}
+        local categoryNames = { "Weapons", "Knives", "Gloves" }
+        local function setCategory(value)
+            draft.category = value
+            repaint()
+        end
+        for index, categoryName in ipairs(categoryNames) do
+            local categoryButton = round(button(categoryBar, {
+                Position = UDim2.new((index - 1) / 3, 2, 0, 2),
+                Size = UDim2.new(1 / 3, -4, 1, -4),
+                Text = categoryName, TextSize = 10,
+            }), 12)
+            categoryButton.Activated:Connect(function() setCategory(categoryName) end)
+            categoryButtons[categoryName] = categoryButton
+        end
+        painter(function()
+            for categoryName, categoryButton in pairs(categoryButtons) do
+                local selected = draft.category == categoryName
+                categoryButton.BackgroundColor3 = selected and ui.accent or THEME.field
+                categoryButton.BackgroundTransparency = selected and 0 or 1
+                categoryButton.TextColor3 = selected and onAccent() or THEME.dim
+            end
+        end)
         local statusLine = label(box, { Size = UDim2.new(1, 0, 0, 14), Text = "", TextColor3 = THEME.dim, TextSize = 10 }, row)
         painter(function()
             statusLine.Text = tostring(engine.Status or "off") .. " · " .. tostring(engine.SchemaStatus or "")
@@ -3941,7 +3965,7 @@ do
                 .. tostring(engine.DebugSel ~= "" and engine.DebugSel or "nothing applied yet")
         end)
 
-        box = section(right, "FINISH (KNIFE)")
+        box = section(right, "FINISH & ACCESSORIES")
         local finishHolder = blank(box, 0)
         list(finishHolder, 5)
         painter(function() finishHolder.Visible = kind() == "knife" end)
