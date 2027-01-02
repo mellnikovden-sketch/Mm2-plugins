@@ -1940,7 +1940,8 @@ end
 
 -- ===== Noir Skin Engine: the full skinchanger from BloxStrike.lua (schema, hooks, paint, inventory) =====
 do
-    local RunService = game:GetService("RunService")\n    -- Stop: getgenv().NoirSkins.unload()
+    local RunService = game:GetService("RunService")
+-- Stop: getgenv().NoirSkins.unload()
     if globals.NoirSkins then pcall(globals.NoirSkins.unload) end
 
     -- safe require by child path
