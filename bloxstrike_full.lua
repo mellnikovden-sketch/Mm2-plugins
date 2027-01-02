@@ -3343,21 +3343,12 @@ do
                 warned = true
                 warn("[NoirThird] weapon model:", err)
             end
-            holsters()
         end)
     end
 
-    local applied, switched = false, false -- switched resets on death, applied only on restore
-    local function setPerspective(firstPerson)
-        local switch = type(controller) == "table" and controller.setPerspective
-        if type(switch) ~= "function" then return end
-        local good, err = pcall(switch, firstPerson, nil, NOIR_CFG.world.thirdDistance) -- VERIFY: args as in shitaro
-        if not good then warn("[NoirThird] setPerspective:", err) end
-    end
+    local applied = false
     local function restore()
         undress()
-        setPerspective(true)
-        switched = false
         zoom(0.5, Enum.CameraMode.LockFirstPerson)
         applied = false
     end
@@ -3367,11 +3358,9 @@ do
             local character = body()
             if not character then
                 undress()
-                switched = false -- dead or spectating: switch again after respawn
                 return
             end
-            if not switched then setPerspective(false) end
-            applied, switched = true, true
+            applied = true
             zoom(NOIR_CFG.world.thirdDistance, Enum.CameraMode.Classic)
             dress(character)
         elseif applied and body() then
@@ -3393,6 +3382,14 @@ do
 
     -- shoot() keeps its own reference to the viewmodel flash, so swap that upvalue (as shitaro does)
     local undoFlash = nil
+    local serverFlash = false -- the server sends our own flash: then do not add a second one
+    pcall(function()
+        local remotes = library("Database", "Security", "Remotes") -- OK
+        local event = remotes.VFX.CreateCharacterMuzzleFlash       -- OK: used by shitaro
+        event.Listen(function(data)
+            if type(data) == "table" and data.UserId == localPlayer.UserId then serverFlash = true end
+        end)
+    end)
     local flashOk, flashErr = pcall(function()
         local flash = library("Components", "Common", "VFXLibary", "CreateMuzzleFlash", "Camera") -- OK: used by shitaro
         local emit = library("Components", "Common", "VFXLibary", "CreateMuzzleFlash", "EmitParticles")
@@ -3406,7 +3403,7 @@ do
         for index, value in getter(shoot) do
             if value == flash then
                 setter(shoot, index, function(model, name, ...)
-                    if typeof(model) == "Instance" and type(name) == "string" then
+                    if not serverFlash and typeof(model) == "Instance" and type(name) == "string" then
                         local part = muzzle(model.Name)
                         local effect = part and part:FindFirstChild(name)
                         if effect then pcall(emit, effect) end
