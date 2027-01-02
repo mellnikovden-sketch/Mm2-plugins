@@ -1877,11 +1877,11 @@ do
         fullbright = "flat bright lighting, no shadows", nofog = "removes fog and haze", time = "local time of day",
     }
     local THEME = {
-        bg = Color3.fromRGB(13, 13, 17), side = Color3.fromRGB(17, 17, 22), card = Color3.fromRGB(22, 22, 28),
-        field = Color3.fromRGB(31, 31, 39), hover = Color3.fromRGB(40, 40, 50), line = Color3.fromRGB(44, 44, 55),
-        text = Color3.fromRGB(232, 232, 240), dim = Color3.fromRGB(132, 132, 148),
+        bg = Color3.fromRGB(11, 11, 12), side = Color3.fromRGB(15, 15, 17), card = Color3.fromRGB(17, 17, 19),
+        field = Color3.fromRGB(28, 28, 31), hover = Color3.fromRGB(40, 40, 44), line = Color3.fromRGB(38, 38, 42),
+        text = Color3.fromRGB(236, 236, 240), dim = Color3.fromRGB(140, 140, 148),
     }
-    local ui = { key = Enum.KeyCode.Insert, accent = Color3.new(1, 1, 1), watermark = true, scale = "auto",
+    local ui = { key = Enum.KeyCode.Insert, accent = Color3.fromRGB(255, 58, 74), watermark = true, scale = "auto",
         keylist = true, toasts = true }
 
     local connections, painters = {}, {}
@@ -2099,9 +2099,13 @@ do
         Position = UDim2.fromOffset(8, 53), Size = UDim2.new(0, 108, 1, -85), BackgroundTransparency = 1,
     })
     list(side, 4)
+    round(make("ImageLabel", window, {
+        Position = UDim2.new(0, 10, 1, -28), Size = UDim2.fromOffset(22, 22), BackgroundColor3 = THEME.field,
+        BorderSizePixel = 0, Image = "rbxthumb://type=AvatarHeadShot&id=" .. localPlayer.UserId .. "&w=48&h=48",
+    }), 11)
     label(window, {
-        Position = UDim2.new(0, 14, 1, -24), Size = UDim2.fromOffset(104, 16), Text = localPlayer.DisplayName,
-        TextColor3 = THEME.dim, TextSize = 10, TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.new(0, 38, 1, -25), Size = UDim2.fromOffset(82, 16), Text = localPlayer.DisplayName,
+        TextSize = 10, TextTruncate = Enum.TextTruncate.AtEnd,
     })
     local footer = label(window, {
         Position = UDim2.new(0, 126, 1, -24), Size = UDim2.new(1, -136, 0, 16), Text = "", TextColor3 = THEME.dim, TextSize = 10,
@@ -2161,8 +2165,10 @@ do
         pad(box, 10, 9, 10)
         list(box, 6)
         label(box, {
-            Size = UDim2.new(1, 0, 0, 14), Text = name, TextColor3 = THEME.dim, Font = Enum.Font.GothamBold, TextSize = 10,
+            Size = UDim2.new(1, 0, 0, 16), Text = string.upper(name), TextColor3 = THEME.dim,
+            Font = Enum.Font.GothamBold, TextSize = 10,
         }, row)
+        row("Frame", box, { Size = UDim2.new(1, 0, 0, 1), BorderSizePixel = 0, BackgroundColor3 = THEME.line })
         return box
     end
 
@@ -2328,7 +2334,44 @@ do
     end
 
     -- dropdown that unfolds inside its section; refresh(options) swaps the list
+    local function segmented(parent, id, name, target, field, options)
+        local line = blank(parent, 40)
+        label(line, { Size = UDim2.new(1, 0, 0, 14), Text = name })
+        local strip = round(frame(line, {
+            Position = UDim2.fromOffset(0, 17), Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = THEME.field,
+        }), 11)
+        local items = {}
+        for index, option in options do
+            local item = round(button(strip, {
+                Position = UDim2.new((index - 1) / #options, 2, 0, 2), Size = UDim2.new(1 / #options, -4, 1, -4),
+                Text = option, TextSize = 10, TextTruncate = Enum.TextTruncate.AtEnd,
+            }), 9)
+            item.Activated:Connect(function() target[field] = option repaint() end)
+            items[option] = item
+        end
+        painter(function()
+            for option, item in items do
+                local on = option == target[field]
+                item.BackgroundColor3 = ui.accent
+                item.BackgroundTransparency = on and 0 or 1
+                item.TextColor3 = on and onAccent() or THEME.dim
+            end
+        end)
+        if id then
+            controls[id] = {
+                get = function() return target[field] end,
+                set = function(v)
+                    if table.find(options, v) then target[field] = v repaint() end
+                end,
+            }
+        end
+        register(line, name, parent)
+    end
+
     local function choice(parent, id, name, target, field, options)
+        if #options >= 2 and #options <= 3 then
+            return segmented(parent, id, name, target, field, options)
+        end
         local holder = blank(parent, 0)
         list(holder, 3)
         local head, caption = fieldHead(holder, name)
@@ -2615,6 +2658,16 @@ do
         pcall(function() refreshList(savedNames()) end)
     end
     action(box, "save", function() run("saved", save) end)
+    local quickSave = round(button(window, {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -230, 0, 10), Size = UDim2.fromOffset(64, 24),
+        Text = "Save", Font = Enum.Font.GothamBold, TextSize = 11,
+    }), 7)
+    painter(function() quickSave.BackgroundColor3, quickSave.TextColor3 = ui.accent, onAccent() end)
+    quickSave.Activated:Connect(function()
+        run("saved", save)
+        quickSave.Text = (hasFiles and clean(nameBox.Text) ~= "") and "Saved" or "Failed"
+        task.delay(1.2, function() quickSave.Text = "Save" end)
+    end)
     action(box, "load", function() run("loaded", load) end)
     action(box, "autoload this", function()
         run("autoload:", function(name)
