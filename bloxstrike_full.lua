@@ -2791,7 +2791,7 @@ do
 
     -- ---------- widgets ----------
     local pages, current = {}, nil
-    local function select(name)
+    local function showTab(name)
         if current == name then return end
         current = name
         repaint()
@@ -2826,7 +2826,7 @@ do
             tabButton.TextColor3 = active and ui.accent or THEME.dim
             tabButton.BackgroundColor3 = active and THEME.card or THEME.side
         end)
-        tabButton.Activated:Connect(function() select(name) end)
+        tabButton.Activated:Connect(function() showTab(name) end)
         return columns[1], columns[2]
     end
 
@@ -3340,10 +3340,11 @@ do
             end,
         })
         local refreshModel = choice(box, nil, "item", modelProxy, "item", MODELS.knife)
+        local EMPTY = {} -- stable identity: the weapons category picks its gun with "detect held"
         local modelList = nil
         painter(function()
             local kind = CATEGORIES[draft.category] or "knife"
-            local want = MODELS[kind] or {} -- guns are picked with "detect held", not from a list
+            local want = MODELS[kind] or EMPTY
             if want ~= modelList then
                 modelList = want
                 refreshModel(modelList)
@@ -3735,7 +3736,7 @@ do
         for box in sectionTab do box.Visible = query == "" or shown[box] == true end
         if query ~= "" and not hits[current] then
             for _, name in tabOrder do
-                if hits[name] then select(name) break end
+                if hits[name] then showTab(name) break end
             end
         end
     end)
