@@ -54,7 +54,11 @@ local NOIR_FLAGS = {
     crosshair = false, speed = false, spectators = false,
     thirdperson = false, impacts = false, penetration = false, colorfx = false, bloom = false, nadepath = false, nadesfly = false,
 }
-local NOIR_AA = { mode = "back", speed = 720, pitchDown = true } -- speed: deg/s for spin
+local NOIR_AA = { -- same options and defaults as shitaro
+    yaw = "backward", jitter = 45, spinRate = 25, pitch = "off",
+    airSpin = false, airRate = 30, airPitch = "off",
+    manualLeft = false, manualRight = false, auto = false, angle = 90,
+}
 local NOIR_VM = { x = 0, y = 0, z = 0 }                          -- studs: right, up, toward camera
 local NOIR_HOOKS = {} -- flag name -> function(value), runs on toggle
 
@@ -812,25 +816,175 @@ task.spawn(function()
         input.Move = Vector2.new(c * wish.X - s * wish.Z, s * wish.X + c * wish.Z)
     end
 
-    -- fake yaw for others, Move is rotated back so walking is unchanged (yaw in radians)
-    local jitterSide = 1
-    local function antiAim(input, move)
-        local real = tonumber(input.LookYaw)
-        if not real then return end
-        local offset = math.pi
-        if NOIR_AA.mode == "spin" then
-            offset = (os.clock() * math.rad(NOIR_AA.speed)) % (2 * math.pi)
-        elseif NOIR_AA.mode == "jitter" then
-            jitterSide = -jitterSide
-            offset = math.pi + jitterSide * math.rad(45)
+    -- anti aim, ported from shitaro. yaw in radians, atan2(x, z) of a target = facing away from it
+    local Players = game:GetService("Players") -- OK
+    local pose = nil
+    pcall(function() pose = require(ReplicatedStorage.Components.Common.CharacterPose) end) -- OK: used by shitaro
+    local spun, lastYaw, pausedUntil, paused = 0, nil, 0, false
+    local side = { value = 0, nextCheck = 0, lockedUntil = 0 }
+    local joints, jointsOwner = nil, nil
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    local function clear(from, to)
+        rayParams.FilterDescendantsInstances = { workspace:FindFirstChild("Characters"), workspace.CurrentCamera }
+        return workspace:Raycast(from, to - from, rayParams) == nil -- OK
+    end
+
+    local function relax() -- give the body its normal pitch back
+        if joints and pose then pcall(pose.applyVerticalLook, joints, 0, 0) end
+    end
+    local function applyPitch(character, value)
+        if not pose or not character then return end
+        if jointsOwner ~= character then
+            relax()
+            local good, result = pcall(pose.getJoints, character) -- OK: used by shitaro
+            joints = good and type(result) == "table" and result or nil
+            jointsOwner = joints and character or nil
         end
-        local fake = (real + offset + math.pi) % (2 * math.pi) - math.pi
-        local s, c = math.sin(real), math.cos(real)
-        local world = Vector3.new(c, 0, -s) * move.X + Vector3.new(s, 0, c) * move.Y
-        s, c = math.sin(fake), math.cos(fake)
-        input.Move = Vector2.new(c * world.X - s * world.Z, s * world.X + c * world.Z)
-        input.LookYaw = fake
-        if NOIR_AA.pitchDown then input.VerticalLook = -0.98 end
+        if joints then pcall(pose.applyVerticalLook, joints, value, 0) end
+    end
+
+    -- nearest enemy, a visible one wins over a hidden one
+    local function threat(from)
+        local me = Players.LocalPlayer
+        local myTeam = me:GetAttribute("Team")
+        local deathmatch = workspace:GetAttribute("Gamemode") == "Deathmatch"
+        local bestRoot, bestHead, bestSeen, bestDistance = nil, nil, false, math.huge
+        local function consider(model, owner)
+            if not model or owner == me or model:GetAttribute("Dead") == true then return end
+            local team = owner:GetAttribute("Team")
+            if not deathmatch and (not myTeam or not team or team == myTeam) then return end
+            local root = model:FindFirstChild("HumanoidRootPart")
+            if not root or not model:IsDescendantOf(workspace) then return end
+            local head = model:FindFirstChild("Head")
+            local headPosition = head and head.Position or root.Position + Vector3.new(0, 1.8, 0)
+            local distance = (root.Position - from).Magnitude
+            local seen = clear(from, headPosition)
+            if (seen and not bestSeen) or (seen == bestSeen and distance < bestDistance) then
+                bestRoot, bestHead, bestSeen, bestDistance = root.Position, headPosition, seen, distance
+            end
+        end
+        for _, player in Players:GetPlayers() do consider(player.Character, player) end
+        local characters = workspace:FindFirstChild("Characters")
+        if characters then
+            for _, model in characters:GetDescendants() do
+                if model:IsA("Model") and model:GetAttribute("Bot") == true then consider(model, model) end
+            end
+        end
+        return bestRoot, bestHead
+    end
+
+    -- auto manual: which side has cover (1 or -1), nil if neither
+    local function probe(head, right, enemyHead)
+        if enemyHead then
+            for _, width in { 2, 4.5 } do
+                local first = clear(enemyHead, head - right * width)
+                if first ~= clear(enemyHead, head + right * width) then return first and 1 or -1 end
+                if width == 2 and first then return 0 end
+            end
+        end
+        local wallLeft = not clear(head, head - right * 3.5)
+        if wallLeft ~= not clear(head, head + right * 3.5) then return wallLeft and -1 or 1 end
+        return nil
+    end
+    local function autoSide(character, root, yaw, enemyHead)
+        local now = os.clock()
+        if now < side.nextCheck then return side.value end
+        side.nextCheck = now + 0.05
+        local head = character and character:FindFirstChild("Head")
+        local position = Vector3.new(root.Position.X, head and head.Position.Y or root.Position.Y + 1.8, root.Position.Z)
+        local found = probe(position, Vector3.new(-math.cos(yaw), 0, math.sin(yaw)), enemyHead)
+        if found and found ~= side.value and (side.value == 0 or now >= side.lockedUntil) then
+            side.value, side.lockedUntil = found, now + 0.25
+        end
+        return side.value
+    end
+
+    -- no fake angles while a grenade is thrown
+    local unguard = {}
+    pcall(function()
+        local function guard(module, key, delay, onlyTrue)
+            local original = type(module) == "table" and rawget(module, key)
+            if type(original) ~= "function" or table.isfrozen(module) then return end
+            module[key] = function(...)
+                if not onlyTrue and NOIR_FLAGS.antiaim then pausedUntil = os.clock() + delay end
+                local results = table.pack(original(...))
+                if onlyTrue and results[1] == true and NOIR_FLAGS.antiaim then pausedUntil = os.clock() + delay end
+                return table.unpack(results, 1, results.n)
+            end
+            local replacement = module[key]
+            table.insert(unguard, function()
+                if module[key] == replacement then module[key] = original end
+            end)
+        end
+        guard(require(ReplicatedStorage.Components.Grenade), "Throw", 1.25, false)
+        guard(require(ReplicatedStorage.Controllers.InventoryController), "PredictGrenadeThrow", 0.35, true)
+    end)
+
+    local function antiAim(self, input)
+        local me = Players.LocalPlayer
+        if os.clock() < pausedUntil or me:GetAttribute("IsDefusingBomb") == true
+            or me:GetAttribute("IsLocallyDefusingBomb") == true then
+            if not paused then
+                paused = true
+                relax()
+            end
+            return
+        end
+        paused = false
+
+        local real, pitch = tonumber(input.LookYaw) or 0, tonumber(input.VerticalLook) or 0
+        local state = self.MovementState
+        local inAir = type(state) == "table" and state.OnGround == false and NOIR_AA.airSpin
+        local pitchMode = inAir and NOIR_AA.airPitch or NOIR_AA.pitch
+        local yaw
+        if inAir then
+            spun += math.rad(NOIR_AA.airRate)
+            yaw = real + spun
+        else
+            if lastYaw ~= NOIR_AA.yaw then spun, lastYaw = 0, NOIR_AA.yaw end
+            local mode = NOIR_AA.yaw
+            local manual = NOIR_AA.manualLeft and -1 or NOIR_AA.manualRight and 1 or 0
+            local away = real + math.pi
+            local root = self.HumanoidRootPart
+            if root and (manual ~= 0 or NOIR_AA.auto or mode == "backward" or mode == "jitter") then
+                local enemy, enemyHead = threat(root.Position)
+                if enemy then
+                    local offset = enemy - root.Position
+                    away = math.atan2(offset.X, offset.Z)
+                end
+                if manual == 0 and NOIR_AA.auto then
+                    manual = autoSide(self.Character, root, away, enemyHead)
+                end
+            end
+            if manual ~= 0 then
+                yaw = away + math.rad(NOIR_AA.angle) * (pitchMode == "up" and -manual or manual)
+            elseif mode == "spin" then
+                spun += math.rad(NOIR_AA.spinRate)
+                yaw = real + spun
+            elseif mode == "backward" then
+                yaw = away
+            elseif mode == "jitter" then
+                yaw = away + math.rad((math.random() * 2 - 1) * NOIR_AA.jitter)
+            else
+                yaw = real
+            end
+        end
+        if pitchMode == "down" then pitch = -1
+        elseif pitchMode == "up" then pitch = 1
+        elseif pitchMode == "jitter" then pitch = math.random() * 2 - 1
+        end
+        pitch = math.clamp(pitch, -1, 1)
+
+        input.LookYaw, input.VerticalLook = yaw, pitch
+        -- rotate Move by the fake offset so walking stays where the camera points
+        local delta = yaw - real
+        if typeof(input.Move) == "Vector2" and math.abs(delta) > 1e-6 then
+            local c, s, move = math.cos(delta), math.sin(delta), input.Move
+            input.Move = Vector2.new(move.X * c - move.Y * s, move.X * s + move.Y * c)
+        end
+        if pitchMode ~= "off" then applyPitch(self.Character, pitch) end
     end
 
     -- true when the floor ends where the player will be a few ticks from now
@@ -979,7 +1133,10 @@ task.spawn(function()
             input.Buttons = bit32.bor(tonumber(input.Buttons) or 0, walkBit)
         end
         if NOIR_FLAGS.antiaim then
-            antiAim(input, typeof(input.Move) == "Vector2" and input.Move or move) -- VERIFY: watch a second account
+            antiAim(self, input) -- VERIFY: watch a second account
+        elseif jointsOwner then
+            relax()
+            joints, jointsOwner = nil, nil
         end
         anchor(self, state, input, move, jump)
         return input
@@ -990,6 +1147,8 @@ task.spawn(function()
     env.NoirBhop = {
         unload = function()
             if character.SampleInput == sample then character.SampleInput = original end
+            for _, undo in unguard do undo() end
+            relax()
             NOIR_ANCHOR.hooked = false
             NOIR_ANCHOR.release()
             env.NoirBhop = nil
@@ -3277,15 +3436,16 @@ do
     end)
     if not revert then warn("[NoirThird] cannot hook setPerspective") end
 
-    -- alive, not spectating, camera still on our own body
-    local function body()
-        local character, camera = localPlayer.Character, workspace.CurrentCamera
-        if not character or not camera or camera.CameraType ~= Enum.CameraType.Custom then return nil end
-        if character:GetAttribute("Dead") == true or localPlayer:GetAttribute("Dead") == true
-            or localPlayer:GetAttribute("IsSpectating") == true then return nil end
-        local subject = camera.CameraSubject
-        if typeof(subject) ~= "Instance" or not subject:IsDescendantOf(character) then return nil end
-        return character
+    local resolver = library("Components", "Common", "CharacterResolver") -- OK: used by shitaro
+    local function avatar()
+        local character = nil
+        if type(resolver) == "table" and type(resolver.getPlayerCharacter) == "function" then
+            local good, found = pcall(resolver.getPlayerCharacter, localPlayer)
+            if good and typeof(found) == "Instance" then character = found end
+        end
+        character = character or localPlayer.Character
+        if character and character.Parent and character:GetAttribute("Dead") ~= true then return character end
+        return nil
     end
 
     local function zoom(distance, mode)
@@ -3302,7 +3462,7 @@ do
         return good and type(data) == "table" and data or nil
     end
 
-    local dressed, dressedKey, warned = nil, nil, false
+    local dressed, dressedKey, dressedSuppressed, warned = nil, nil, false, false
     local function undress()
         if not dressed then return end
         dressed, dressedKey = nil, nil
@@ -3326,15 +3486,25 @@ do
         end
         -- rebuild only when the item changes, ammo updates the same attribute
         local parts = { tostring(item.Identifier), tostring(item.Name), tostring(item.Skin),
-            tostring(item.IsSuppressed), tostring(localPlayer:GetAttribute("HasDefuseKit")),
+            tostring(item.Float), tostring(item.StatTrack), tostring(item.NameTag),
+            tostring(localPlayer:GetAttribute("HasDefuseKit")),
             tostring(localPlayer:GetAttribute("Team")) }
         for _, slot in { 1, 2, 3, 5 } do
             local stored = decode(localPlayer:GetAttribute("Slot" .. slot))
             table.insert(parts, tostring(stored and stored.Identifier)) -- ids only: ammo must not rebuild
         end
         local key = table.concat(parts, "|")
-        if dressed == character and dressedKey == key then return end
-        dressed, dressedKey = character, key
+        local suppressed = item.IsSuppressed == true
+        if dressed == character and dressedKey == key then
+            if suppressed == dressedSuppressed then return end
+            dressedSuppressed = suppressed
+            local refresh = rawget(models, "RefreshSuppressorState")
+            if type(refresh) == "function" then
+                local good, done = pcall(refresh, localPlayer, item) -- OK: used by shitaro
+                if good and done then return end
+            end
+        end
+        dressed, dressedKey, dressedSuppressed = character, key, suppressed
         local slots = {}
         for index = 1, 3 do slots[index] = decode(localPlayer:GetAttribute("Slot" .. index)) end
         task.spawn(function()
@@ -3346,36 +3516,52 @@ do
         end)
     end
 
-    local applied = false
-    local function restore()
-        undress()
-        zoom(0.5, Enum.CameraMode.LockFirstPerson)
-        applied = false
+    local shownOn, shownDistance = false, nil
+    local function camera(on) -- only while alive and looking at our own body
+        local character, view = localPlayer.Character, workspace.CurrentCamera
+        if not character or not view or character:GetAttribute("Dead") == true
+            or localPlayer:GetAttribute("IsSpectating") == true or view.CameraType ~= Enum.CameraType.Custom then return end
+        local subject = view.CameraSubject
+        if typeof(subject) ~= "Instance" or not subject:IsDescendantOf(character) then return end
+        if on then
+            zoom(math.max(tonumber(NOIR_CFG.world.thirdDistance) or 10, 0.5), Enum.CameraMode.Classic)
+        else
+            zoom(0.5, Enum.CameraMode.LockFirstPerson)
+        end
     end
 
     local connection = RunService.Heartbeat:Connect(function()
-        if NOIR_FLAGS.thirdperson then
-            local character = body()
-            if not character then
-                undress()
-                return
-            end
-            applied = true
-            zoom(NOIR_CFG.world.thirdDistance, Enum.CameraMode.Classic)
+        local on = NOIR_FLAGS.thirdperson == true
+        local distance = NOIR_CFG.world.thirdDistance
+        if on ~= shownOn or (on and distance ~= shownDistance) then
+            shownOn, shownDistance = on, distance
+            camera(on)
+        end
+        local character = on and avatar() or nil
+        if character then
             dress(character)
-        elseif applied and body() then
-            restore()
+        else
+            undress()
         end
     end)
 
     -- muzzle of the gun on the third person body
     local function muzzle(name)
-        local character = NOIR_FLAGS.thirdperson and body()
-        local node = character
+        if not NOIR_FLAGS.thirdperson or not dressed then return nil end
+        local node = dressed
         for _, child in { "WeaponModel", "Equipped", "Interactables" } do
             node = node and node:FindFirstChild(child)
         end
         if not node then return nil end
+        if not name then
+            local good, weapon = pcall(function()
+                return require(ReplicatedStorage.Controllers.InventoryController).peekCurrentEquippedForMovement()
+            end)
+            local properties = good and type(weapon) == "table" and weapon.Properties
+            if properties and properties.ShootingOptions == "Dual" then
+                name = weapon.ShootingHand == "Left" and "MuzzlePartL" or "MuzzlePartR"
+            end
+        end
         local part = (name and node:FindFirstChild(name)) or node:FindFirstChild("MuzzlePart")
         return part and part:IsA("BasePart") and part or nil
     end
@@ -3418,13 +3604,37 @@ do
     end)
     if not flashOk then warn("[NoirThird] muzzle flash:", flashErr) end
 
+    local undoTracer = nil
+    local tracerOk, tracerErr = pcall(function()
+        local trace = library("Components", "Common", "VFXLibary", "CreateTracer") -- OK: used by shitaro
+        local weapon = library("Components", "Weapon")
+        local shoot = type(weapon) == "table" and rawget(weapon, "shoot")
+        local getter = getupvalues or debug.getupvalues
+        local setter = setupvalue or debug.setupvalue
+        if type(trace) ~= "function" or type(shoot) ~= "function" then error("tracer module not found") end
+        for index, value in getter(shoot) do
+            if value == trace then
+                setter(shoot, index, function(first, origin, ...)
+                    local part = muzzle()
+                    return trace(first, part and part.Position or origin, ...)
+                end)
+                undoTracer = function() setter(shoot, index, trace) end
+                return
+            end
+        end
+        error("shoot has no tracer upvalue")
+    end)
+    if not tracerOk then warn("[NoirThird] tracer:", tracerErr) end
+
     globals.NoirThird = {
         muzzle = muzzle,
         unload = function()
             if undoFlash then pcall(undoFlash) end
+            if undoTracer then pcall(undoTracer) end
             connection:Disconnect()
             if revert then revert() end
-            if applied then restore() end
+            undress()
+            if shownOn then camera(false) end
             globals.NoirThird = nil
         end,
     }
@@ -4165,10 +4375,25 @@ do
 
     box = section(right, "ANTI AIM")
     feature(box, "antiaim", "anti aim")
-    choice(box, "aa.mode", "yaw", NOIR_AA, "mode", { "back", "spin", "jitter" })
-    slider(box, "aa.speed", "spin speed", NOIR_AA, "speed", 90, 1440, 0, " deg/s")
-    check(box, "aa.pitch", "pitch down", function() return NOIR_AA.pitchDown end,
-        function(v) NOIR_AA.pitchDown = v repaint() end)
+    local pitches = { "off", "down", "up", "jitter" }
+    local function aaCheck(id, name, key, other)
+        check(box, id, name, function() return NOIR_AA[key] end, function(v)
+            NOIR_AA[key] = v
+            if v and other then NOIR_AA[other] = false end
+            repaint()
+        end)
+    end
+    choice(box, "aa.yaw", "yaw", NOIR_AA, "yaw", { "backward", "spin", "jitter", "off" })
+    slider(box, "aa.jitter", "jitter", NOIR_AA, "jitter", 0, 180, 0, " deg")
+    slider(box, "aa.spinrate", "spin speed", NOIR_AA, "spinRate", 1, 90, 0, "")
+    choice(box, "aa.pitchmode", "pitch", NOIR_AA, "pitch", pitches)
+    aaCheck("aa.airspin", "spin in air", "airSpin")
+    slider(box, "aa.airrate", "air spin speed", NOIR_AA, "airRate", 0, 90, 0, "")
+    choice(box, "aa.airpitch", "air pitch", NOIR_AA, "airPitch", pitches)
+    aaCheck("aa.manleft", "manual left", "manualLeft", "manualRight")
+    aaCheck("aa.manright", "manual right", "manualRight", "manualLeft")
+    aaCheck("aa.auto", "auto manual", "auto")
+    slider(box, "aa.angle", "manual angle", NOIR_AA, "angle", 0, 180, 0, " deg")
 
     left, right = tab("trigger")
     box = section(left, "TRIGGER BOT")
