@@ -1102,14 +1102,33 @@ local HITBOXES = {
 	{ "legs", { "LeftUpperLeg", "RightUpperLeg", "LeftLowerLeg", "RightLowerLeg" } },
 }
 
--- DamagePerPart is keyed by body group, not by part name (map as in shitaro)
+-- DamagePerPart is keyed by these groups, not by part names
 local DAMAGE_KEY = {
-	Head = "Head", UpperTorso = "Torso", LowerTorso = "Torso", Torso = "Torso",
+	Head = "Head", UpperTorso = "Torso", LowerTorso = "Torso", HumanoidRootPart = "Torso",
 	LeftUpperArm = "Arms", RightUpperArm = "Arms", LeftLowerArm = "Arms", RightLowerArm = "Arms",
 	LeftHand = "Arms", RightHand = "Arms",
 	LeftUpperLeg = "Legs", RightUpperLeg = "Legs", LeftLowerLeg = "Legs", RightLowerLeg = "Legs",
 	LeftFoot = "Legs", RightFoot = "Legs",
 }
+
+-- armor points and helmet; the "Armor" attribute is a number or a JSON string { Health, Type, Helmet }
+local function armorOf(owner: any, enemy: any): (number, boolean)
+	local raw = owner:GetAttribute("Armor")
+	local helmet = (owner:GetAttribute("Helmet") or owner:GetAttribute("HasHelmet")) == true
+	local points = tonumber(raw) or 0
+	if type(raw) == "string" and not tonumber(raw) then
+		local good, data = pcall(function() return game:GetService("HttpService"):JSONDecode(raw) end) -- OK
+		if good and type(data) == "table" then
+			points = tonumber(data.Health) or 0
+			helmet = helmet or data.Helmet == true
+				or string.find(string.lower(tostring(data.Type or "")), "helmet", 1, true) ~= nil
+		end
+	end
+	if points <= 0 then
+		points = tonumber(enemy:GetAttribute("Armor")) or 0
+	end
+	return points, helmet
+end
 
 -- estimated damage of one hit against the wanted minimum (formula as in shitaro)
 local function dealsEnough(props: any, enemy: any, partName: string, distance: number, wallbang: boolean): boolean
@@ -1126,8 +1145,7 @@ local function dealsEnough(props: any, enemy: any, partName: string, distance: n
 	if wallbang then
 		damage *= tonumber(props.WallbangMultiplier) or 1
 	end
-	local armor = tonumber(owner:GetAttribute("Armor")) or tonumber(enemy:GetAttribute("Armor")) or 0
-	local helmet = owner:GetAttribute("Helmet") or owner:GetAttribute("HasHelmet")
+	local armor, helmet = armorOf(owner, enemy)
 	if armor > 0 and (partName ~= "Head" or helmet) then
 		local reduced = damage * math.clamp(tonumber(props.ArmorPenetration) or 1, 0, 1)
 		if (damage - reduced) * 0.5 > armor then
@@ -1981,136 +1999,110 @@ do
     end
 
     local restore = {}
-    -- hook a bare-function module (the module itself is the function); handler(original, ...)
-    local function hookFunction(target, handler)
-        if type(target) ~= "function" then return nil end
-        local hook = hookfunction or replaceclosure
-        if type(hook) ~= "function" then return nil end
-        local original
-        local function wrapped(...) return handler(original, ...) end
-        local good, old = pcall(hook, target, type(newcclosure) == "function" and newcclosure(wrapped) or wrapped)
-        if good and type(old) == "function" then
-            original = old
-            return function()
-                local revert = restorefunction or restorefunc
-                if type(revert) ~= "function" or not pcall(revert, target) then pcall(hook, target, original) end
-            end
-        end
-        return nil
-    end
-
-    -- full inventory ids of the stock knife/glove slots (as in shitaro)
-    local SLOT_IDS = {
-        ["T Knife_Stock"] = { "knife", "t" }, ["CT Knife_Stock"] = { "knife", "ct" },
-        ["T Glove_Stock"] = { "glove", "t" }, ["CT Glove_Stock"] = { "glove", "ct" },
-    }
-
+    local stats = { hooks = 0, calls = 0, swapped = "-", inventory = "waiting" }
     local ok, skins = pcall(require, ReplicatedStorage.Database.Components.Libraries.Skins) -- OK: used by shitaro
-    if ok and type(skins) == "table" then
-        -- hookfunction detour, NOT a field swap: the game keeps direct references to these (like shitaro)
+    if ok and type(skins) == "table" and not table.isfrozen(skins) then
         for _, key in { "GetCameraModel", "GetCharacterModel", "GetWorldModel", "GetBaseWeaponModel",
             "GetMagazine", "GetItemIconImage", "GetSkinInformation", "GetGloves" } do
-            local revert = noirHook(skins, key, function(original, name, skin, ...)
-                if NOIR_FLAGS.skins then
-                    local newName, newSkin = pick(name, skin)
-                    return original(newName, newSkin, ...)
+            local original = skins[key]
+            if type(original) == "function" then
+                local function replacement(name, skin, ...)
+                    stats.calls += 1
+                    if NOIR_FLAGS.skins then
+                        local newName, newSkin = pick(name, skin)
+                        if newName ~= name or newSkin ~= skin then
+                            stats.swapped = tostring(newName) .. " / " .. tostring(newSkin)
+                        end
+                        return original(newName, newSkin, ...)
+                    end
+                    return original(name, skin, ...)
                 end
-                return original(name, skin, ...)
-            end)
-            if revert then
-                table.insert(restore, revert)
-            else
-                warn("[NoirSkins] cannot hook", key)
+                skins[key] = replacement
+                stats.hooks += 1
+                table.insert(restore, function()
+                    if skins[key] == replacement then skins[key] = original end
+                end)
             end
         end
     else
-        warn("[NoirSkins] skin library not found:", skins)
+        warn("[NoirSkins] skin library not found or frozen:", skins)
     end
 
-    -- weapon properties follow the replaced model (shitaro detours the whole function module)
-    local okProps, weaponProps = pcall(require, ReplicatedStorage.Components.Common.GetWeaponProperties) -- OK: used by shitaro
-    if okProps and type(weaponProps) == "function" then
-        local revert = hookFunction(weaponProps, function(original, name, ...)
-            if NOIR_FLAGS.skins and type(name) == "string" then
-                local newName = pick(name, "Stock")
-                if newName ~= name then
-                    return original(newName, ...)
-                end
-            end
-            return original(name, ...)
+    -- the three things shitaro patches besides the model getters
+    local revision = 0 -- bumps on every apply so cached viewmodels are rebuilt
+    local extra = { cache = "no", props = "no", info = "no" }
+
+    local function hookModule(label, getModule, handler) -- module that returns a function
+        local good, target = pcall(getModule)
+        if not good or type(target) ~= "function" or type(hookfunction) ~= "function" then return end
+        local original
+        local function wrapped(...) return handler(original, ...) end
+        local hooked, old = pcall(hookfunction, target,
+            type(newcclosure) == "function" and newcclosure(wrapped) or wrapped) -- VERIFY: print(type(hookfunction))
+        if not hooked or type(old) ~= "function" then return end
+        original = old
+        extra[label] = "ok"
+        table.insert(restore, function()
+            if type(restorefunction) == "function" then pcall(restorefunction, target)
+            else pcall(hookfunction, target, original) end
         end)
-        if revert then table.insert(restore, revert) end
     end
 
-    -- skin resolution receives a cloned entry with our model/skin/wear (as in shitaro)
-    local okInfo, skinInfo = pcall(require, ReplicatedStorage.Components.Common.GetResolvedSkinInformation) -- OK: used by shitaro
-    if okInfo and type(skinInfo) == "function" then
-        local revert = hookFunction(skinInfo, function(original, entry, ...)
-            if NOIR_FLAGS.skins and type(entry) == "table" then
-                local slot = SLOT_IDS[entry._id]
-                if slot then
-                    local item = config[slot[1]][slot[2]]
-                    if item.name ~= "Stock" then
-                        local clone = table.clone(entry)
-                        clone.Name = item.name
-                        clone.Skin = item.skin ~= "Stock" and item.skin or entry.Skin
-                        clone.Float = tonumber(item.wear) or entry.Float
-                        if slot[1] == "knife" then clone.StatTrack = item.stat == true end
-                        return original(clone, ...)
-                    end
-                end
-            end
-            return original(entry, ...)
-        end)
-        if revert then table.insert(restore, revert) end
-    end
+    -- a new knife model needs its own properties and animations
+    hookModule("props", function()
+        return require(ReplicatedStorage.Components.Common.GetWeaponProperties) -- OK: used by shitaro
+    end, function(original, name, ...)
+        local slot = SLOTS[name]
+        if NOIR_FLAGS.skins and slot and slot[2] == "knife" then
+            local item = config[slot[1]].knife
+            if item.name ~= "Stock" then return original(item.name, ...) end
+        end
+        return original(name, ...)
+    end)
 
-    -- bust the viewmodel cache: its build key gets our signature, so a config change rebuilds in place
-    local getups = getupvalues or (debug and debug.getupvalues)
-    local infoName = debug and debug.info or nil
-    local function lookSignature()
-        if not NOIR_FLAGS.skins then return nil end
-        local set = config[mySide()]
-        local knife, glove = set.knife, set.glove
-        local a = knife.name ~= "Stock"
-            and "knife/" .. knife.name .. "/" .. tostring(knife.skin) .. "/" .. tostring(knife.wear) .. "/" .. tostring(knife.stat)
-            or nil
-        local b = glove.name ~= "Stock" and "glove/" .. glove.name .. "/" .. tostring(glove.skin) .. "/" .. tostring(glove.wear) or nil
-        return a, b
-    end
-    local function bustCache()
-        if not (getups and infoName) then return end
-        local okVm, viewmodel = pcall(require, ReplicatedStorage.Classes.WeaponComponent.Classes.Viewmodel) -- OK: used by shitaro
-        if not okVm or type(viewmodel) ~= "table" then return end
-        local setup = setupvalue or (debug and debug.setupvalue)
-        if not setup then return end
-        for _, key in { "claim", "new" } do
-            local target = rawget(viewmodel, key)
-            if type(target) == "function" then
-                local good, upvalues = pcall(getups, target)
-                if good and type(upvalues) == "table" then
-                    for index, value in upvalues do
-                        if type(value) == "function" then
-                            local named, name = pcall(infoName, value, "n")
-                            if named and name == "getCarryOverKey" then
-                                setup(target, index, function(caller, a, b, ...)
-                                    local result = value(caller, a, b, ...)
-                                    if type(result) == "string" then
-                                        local knife, glove = lookSignature()
-                                        if knife or glove then
-                                            result = result .. "|" .. tostring(knife) .. "|" .. tostring(glove)
-                                        end
-                                    end
-                                    return result
-                                end)
-                            end
-                        end
-                    end
-                end
+    hookModule("info", function()
+        return require(ReplicatedStorage.Components.Common.GetResolvedSkinInformation) -- OK: used by shitaro
+    end, function(original, entry, ...)
+        if NOIR_FLAGS.skins and type(entry) == "table" then
+            local slot = SLOTS[(string.gsub(tostring(entry._id), "_Stock$", ""))]
+            local item = slot and config[slot[1]][slot[2]]
+            if item and item.name ~= "Stock" then
+                local copy = table.clone(entry)
+                copy.Name, copy.Skin, copy.Float = item.name, orKeep(item.skin, entry.Skin), item.wear
+                return original(copy, ...)
             end
         end
-    end
-    pcall(bustCache)
+        return original(entry, ...)
+    end)
+
+    -- the game reuses stashed viewmodels by a key: make the key include our skin
+    local good, err = pcall(function()
+        local viewmodel = require(ReplicatedStorage.Classes.WeaponComponent.Classes.Viewmodel) -- OK
+        local getter = getupvalues or debug.getupvalues
+        local setter = setupvalue or debug.setupvalue
+        local wrapper, carry = nil, nil
+        for _, method in { "claim", "new" } do
+            local fn = rawget(viewmodel, method)
+            if type(fn) ~= "function" then continue end
+            for index, value in getter(fn) do
+                if type(value) ~= "function" or debug.info(value, "n") ~= "getCarryOverKey" then continue end
+                carry = carry or value
+                wrapper = wrapper or function(first, second, ...)
+                    local key = carry(first, second, ...)
+                    if type(key) == "string" and NOIR_FLAGS.skins then
+                        local weapon = type(first) == "table" and first.ViewmodelCameraWeapon or second
+                        local name, skin = pick(weapon, "Stock")
+                        return key .. "|noir" .. revision .. "/" .. tostring(name) .. "/" .. tostring(skin)
+                    end
+                    return key
+                end
+                setter(fn, index, wrapper)
+                extra.cache = "ok"
+                table.insert(restore, function() pcall(setter, fn, index, value) end)
+            end
+        end
+    end)
+    if not good then warn("[NoirSkins] viewmodel cache:", err) end
 
     -- wear, StatTrak and name tag live in the inventory entries
     local originals = setmetatable({}, { __mode = "k" })
@@ -2125,14 +2117,14 @@ do
     local function put(entry, values)
         if not originals[entry] then
             originals[entry] = { Name = entry.Name, Skin = entry.Skin, Float = entry.Float,
-                StatTrack = entry.StatTrack, NameTag = entry.NameTag, Charm = entry.Charm, Stickers = entry.Stickers }
+                StatTrack = entry.StatTrack, NameTag = entry.NameTag }
         end
         for key, value in values do entry[key] = value end
     end
     local function reset(entry)
         local old = originals[entry]
         if not old then return end
-        for _, key in { "Name", "Skin", "Float", "StatTrack", "NameTag", "Charm", "Stickers" } do entry[key] = old[key] end
+        for _, key in { "Name", "Skin", "Float", "StatTrack", "NameTag" } do entry[key] = old[key] end
         originals[entry] = nil
     end
 
@@ -2159,8 +2151,6 @@ do
                     Float = item.wear,
                     StatTrack = item.stat == true,
                     NameTag = (item.tag and item.tag ~= "") and item.tag or false,
-                    Charm = false,       -- charms/stickers cannot follow a replaced model (as in shitaro)
-                    Stickers = {},
                 })
             else
                 reset(entry)
@@ -2173,6 +2163,7 @@ do
         if os.clock() < nextApply then return end
         nextApply = os.clock() + 0.5
         local good, err = pcall(applyInventory)
+        stats.inventory = good and "ok" or "error"
         if not good and not warned then
             warned = true
             warn("[NoirSkins] wear/StatTrak/name tag unavailable:", err)
@@ -2211,7 +2202,6 @@ do
 
     -- repaint the weapon already in hands, so a new skin shows without respawn
     local function refresh()
-        pcall(bustCache) -- config changed: append the signature to the viewmodel cache key
         local camera = workspace.CurrentCamera
         local name = held()
         if not camera or not name or not ok or type(skins.GetCameraModel) ~= "function" then return end
@@ -2242,8 +2232,15 @@ do
         end
     end
 
+    print("[NoirSkins] v3 loaded, hooks:", stats.hooks, "cache:", extra.cache, "props:", extra.props, "info:", extra.info)
+
     globals.NoirSkins = {
+        status = function()
+            return string.format("v3 hooks %d, calls %d, inv %s\ncache %s, props %s, info %s\nlast: %s",
+                stats.hooks, stats.calls, stats.inventory, extra.cache, extra.props, extra.info, stats.swapped)
+        end,
         refresh = function()
+            revision += 1
             local good, err = pcall(refresh)
             if not good then warn("[NoirSkins]", err) end
         end,
@@ -2281,7 +2278,7 @@ do
     local marker = Instance.new("TextLabel")
     marker.AnchorPoint, marker.Position = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5)
     marker.Size, marker.BackgroundTransparency = UDim2.fromOffset(40, 40), 1
-    marker.Font, marker.TextSize, marker.Text = Enum.Font.GothamBold, 26, "×"
+    marker.Font, marker.TextSize, marker.Text = Enum.Font.Code, 26, "×"
     marker.TextColor3, marker.Visible, marker.Parent = Color3.new(1, 1, 1), false, gui
 
     local sound = Instance.new("Sound")
@@ -2295,7 +2292,7 @@ do
 
     local feed = Instance.new("TextLabel")
     feed.Position, feed.Size = UDim2.new(0, 12, 0.62, 0), UDim2.fromOffset(240, 80)
-    feed.BackgroundTransparency, feed.Font, feed.TextSize, feed.Text = 1, Enum.Font.GothamMedium, 12, ""
+    feed.BackgroundTransparency, feed.Font, feed.TextSize, feed.Text = 1, Enum.Font.Code, 12, ""
     feed.TextColor3, feed.TextStrokeTransparency = Color3.new(1, 1, 1), 0.4
     feed.TextXAlignment, feed.TextYAlignment = Enum.TextXAlignment.Left, Enum.TextYAlignment.Top
     feed.Parent = gui
@@ -2526,23 +2523,13 @@ do
         autobuy = "buys your list when the buy window opens",
         fov = "camera field of view, scope zoom untouched",
         fullbright = "flat bright lighting, no shadows", nofog = "removes fog and haze", time = "local time of day",
-        autoscope = "scopes before auto shoot fires",
-        skins = "knife, glove and gun skins, client side only",
-        antiaim = "fake yaw for other players, walking stays normal",
-        viewmodel = "moves the gun and arms in view",
-        autostrafe = "air strafes toward your keys while holding jump",
-        edgejump = "jumps at ledges instead of falling",
-        slowwalk = "uses the walk key for quiet movement",
-        hitmarker = "cross flash on hit", hitsound = "sound on hit", hitlog = "hit feed on the left",
-        knifebot = "swings the knife at the nearest enemy", knifeheavy = "uses the heavy swing",
-        zeusbot = "fires the zeus at the nearest enemy",
     }
     local THEME = {
-        bg = Color3.fromRGB(10, 10, 12), side = Color3.fromRGB(13, 13, 16), card = Color3.fromRGB(17, 17, 21),
-        field = Color3.fromRGB(26, 26, 31), hover = Color3.fromRGB(38, 38, 45), line = Color3.fromRGB(34, 34, 40),
-        text = Color3.fromRGB(235, 235, 240), dim = Color3.fromRGB(130, 130, 142),
+        bg = Color3.fromRGB(20, 19, 22), side = Color3.fromRGB(14, 13, 16), card = Color3.fromRGB(29, 28, 32),
+        field = Color3.fromRGB(45, 43, 49), hover = Color3.fromRGB(60, 57, 65), line = Color3.fromRGB(52, 49, 57),
+        text = Color3.fromRGB(238, 232, 218), dim = Color3.fromRGB(142, 136, 148),
     }
-    local ui = { key = Enum.KeyCode.Insert, accent = Color3.fromRGB(255, 59, 78), watermark = true, scale = "auto",
+    local ui = { key = Enum.KeyCode.Insert, accent = Color3.fromRGB(232, 176, 75), watermark = true, scale = "auto",
         keylist = true, toasts = true }
 
     local connections, painters = {}, {}
@@ -2554,6 +2541,7 @@ do
     local featureNames, featureOrder = {}, {}
 
     local function painter(fn) table.insert(painters, fn) fn() end
+    local function cap(text) return (string.gsub(text, "^%l", string.upper)) end
     local function repaint() for _, fn in painters do fn() end end
     local function onAccent() -- readable color on top of the accent
         local c = ui.accent
@@ -2673,10 +2661,10 @@ do
 
     -- floating N button
     local open = button(gui, {
-        Position = UDim2.new(0, 12, 0.3, 0), Size = UDim2.fromOffset(38, 38), Text = "N",
-        Font = Enum.Font.GothamBlack, TextSize = 17, BackgroundColor3 = THEME.bg,
+        Position = UDim2.new(0, 12, 0.3, 0), Size = UDim2.fromOffset(40, 40), Text = "N",
+        Font = Enum.Font.Garamond, TextSize = 26, BackgroundColor3 = THEME.bg,
     })
-    round(open, 10)
+    round(open, 20)
     local openStroke = outline(open, ui.accent, 0.35)
     painter(function() open.TextColor3, openStroke.Color = ui.accent, ui.accent end)
 
@@ -2714,15 +2702,15 @@ do
     -- ---------- window ----------
     local window = frame(gui, {
         AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-        Size = UDim2.fromOffset(640, 432), BackgroundColor3 = THEME.bg, Visible = false, Active = true,
+        Size = UDim2.fromOffset(580, 410), BackgroundColor3 = THEME.bg, Visible = false, Active = true,
     })
     round(window, 12)
-    outline(window)
+    outline(window, THEME.line)
     -- fit the area the gui really gets (the top bar inset makes it shorter than the viewport)
     local function fitScale()
         local area = gui.AbsoluteSize
         if area.X <= 0 or area.Y <= 0 then return 1 end
-        return math.clamp(math.min(area.X / 660, area.Y / 450), 0.4, 1)
+        return math.clamp(math.min(area.X / 600, area.Y / 425), 0.4, 1)
     end
     local autoScale = fitScale()
     local scale = make("UIScale", window, { Scale = autoScale })
@@ -2736,62 +2724,65 @@ do
     -- Modal button frees the mouse in first person while the menu is open
     make("TextButton", window, { Modal = true, Size = UDim2.fromOffset(0, 0), Text = "", BackgroundTransparency = 1 })
 
-    local header = make("Frame", window, { Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, Active = true })
-    local logo = round(label(header, {
-        Position = UDim2.fromOffset(12, 9), Size = UDim2.fromOffset(26, 26), Text = "N", BackgroundTransparency = 0,
-        Font = Enum.Font.GothamBlack, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Center,
-    }), 7)
-    painter(function() logo.BackgroundColor3, logo.TextColor3 = ui.accent, onAccent() end)
-    label(header, { Position = UDim2.fromOffset(47, 8), Size = UDim2.fromOffset(100, 15), Text = "NOIR", Font = Enum.Font.GothamBlack, TextSize = 14 })
-    label(header, { Position = UDim2.fromOffset(47, 24), Size = UDim2.fromOffset(100, 12), Text = "bloxstrike", TextColor3 = THEME.dim, TextSize = 10 })
+    local sidebar = round(frame(window, { Size = UDim2.new(0, 118, 1, 0), BackgroundColor3 = THEME.side }), 14)
+    frame(window, { Position = UDim2.fromOffset(104, 0), Size = UDim2.new(0, 14, 1, 0), BackgroundColor3 = THEME.side })
+
+    local header = make("Frame", window, { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1, Active = true })
+    label(header, {
+        Position = UDim2.fromOffset(16, 10), Size = UDim2.fromOffset(90, 28), Text = "Noir",
+        Font = Enum.Font.Garamond, TextSize = 30,
+    })
+    local lamp = round(frame(header, { Position = UDim2.fromOffset(17, 40), Size = UDim2.fromOffset(26, 2) }), 1)
+    painter(function() lamp.BackgroundColor3 = ui.accent end)
+
+    -- venetian blinds: light through slats, the one decoration
+    for index = 0, 5 do
+        local slat = frame(header, {
+            Position = UDim2.fromOffset(126, 8 + index * 6), Size = UDim2.new(1, -140, 0, 2),
+            BackgroundTransparency = 0.72 + index * 0.045,
+        })
+        make("UIGradient", slat, {
+            Transparency = NumberSequence.new({
+                NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.55, 0.85), NumberSequenceKeypoint.new(1, 1),
+            }),
+        })
+        painter(function() slat.BackgroundColor3 = ui.accent end)
+    end
+    local title = label(header, {
+        Position = UDim2.fromOffset(130, 10), Size = UDim2.fromOffset(150, 28), Text = "",
+        Font = Enum.Font.Garamond, TextSize = 24, ZIndex = 2,
+    })
 
     local searchBox = round(make("TextBox", window, {
-        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -44, 0, 10), Size = UDim2.fromOffset(180, 24),
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -46, 0, 10), Size = UDim2.fromOffset(150, 28),
         BackgroundColor3 = THEME.card, BorderSizePixel = 0, TextColor3 = THEME.text, PlaceholderColor3 = THEME.dim,
-        Font = Enum.Font.GothamMedium, TextSize = 11, Text = "", PlaceholderText = "search...", ClearTextOnFocus = false,
-    }), 7)
-    outline(searchBox)
+        Font = Enum.Font.GothamMedium, TextSize = 12, Text = "", PlaceholderText = "Search", ClearTextOnFocus = false,
+    }), 14)
     local close = round(button(window, {
-        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 10), Size = UDim2.fromOffset(28, 24),
-        Text = "×", TextSize = 17, TextColor3 = THEME.dim, BackgroundColor3 = THEME.card,
-    }), 7)
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 10), Size = UDim2.fromOffset(28, 28),
+        Text = "×", TextSize = 18, TextColor3 = THEME.dim, BackgroundColor3 = THEME.card,
+    }), 14)
     hover(close, THEME.card, THEME.hover)
 
-    local stripe = frame(window, { Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = Color3.new(1, 1, 1) })
-    local stripeFade = make("UIGradient", stripe, {
-        Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 0.9), NumberSequenceKeypoint.new(0.5, 0.2), NumberSequenceKeypoint.new(1, 0.9),
-        }),
-    })
-    painter(function() stripeFade.Color = ColorSequence.new(ui.accent) end)
-
-    -- vertical tab sidebar (blisshub style)
     local side = make("Frame", window, {
-        Position = UDim2.fromOffset(8, 52), Size = UDim2.new(0, 128, 1, -98), BackgroundColor3 = THEME.side,
+        Position = UDim2.fromOffset(8, 56), Size = UDim2.new(0, 102, 1, -96), BackgroundTransparency = 1,
     })
-    round(side, 10)
-    outline(side, THEME.line)
-    pad(side, 6, 6, 6)
-    list(side, 3)
-    label(side, {
-        Size = UDim2.new(1, 0, 0, 12), Text = "TABS", TextColor3 = THEME.dim,
-        Font = Enum.Font.GothamBold, TextSize = 9,
-    }, row)
+    list(side, 2)
     round(make("ImageLabel", window, {
-        Position = UDim2.new(0, 10, 1, -28), Size = UDim2.fromOffset(22, 22), BackgroundColor3 = THEME.field,
+        Position = UDim2.new(0, 10, 1, -34), Size = UDim2.fromOffset(26, 26), BackgroundColor3 = THEME.field,
         BorderSizePixel = 0, Image = "rbxthumb://type=AvatarHeadShot&id=" .. localPlayer.UserId .. "&w=48&h=48",
-    }), 11)
+    }), 13)
     label(window, {
-        Position = UDim2.new(0, 38, 1, -25), Size = UDim2.fromOffset(82, 16), Text = localPlayer.DisplayName,
-        TextSize = 10, TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.new(0, 41, 1, -29), Size = UDim2.fromOffset(70, 16), Text = localPlayer.DisplayName,
+        TextSize = 10, TextColor3 = THEME.dim, TextTruncate = Enum.TextTruncate.AtEnd,
     })
     local footer = label(window, {
-        Position = UDim2.new(0, 126, 1, -23), Size = UDim2.new(1, -136, 0, 16), Text = "", TextColor3 = THEME.dim, TextSize = 10,
+        Position = UDim2.new(0, 128, 1, -20), Size = UDim2.new(1, -136, 0, 16), Text = "", TextColor3 = THEME.dim, TextSize = 10,
     })
 
     -- ---------- widgets ----------
     local pages, current = {}, nil
-    local function showTab(name)
+    local function select(name)
         if current == name then return end
         current = name
         repaint()
@@ -2800,14 +2791,12 @@ do
         building = name
         table.insert(tabOrder, name)
         local tabButton = round(button(side, {
-            Size = UDim2.new(1, 0, 0, 30), Text = "      " .. name, BackgroundColor3 = THEME.card,
-            TextXAlignment = Enum.TextXAlignment.Left,
+            Size = UDim2.new(1, 0, 0, 32), Text = "     " .. cap(name), BackgroundColor3 = THEME.card,
+            TextXAlignment = Enum.TextXAlignment.Left, TextSize = 13,
         }, row), 8)
-        local edge = round(frame(tabButton, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -3, 0.5, 0),
-            Size = UDim2.fromOffset(3, 14) }), 2)
-        painter(function() edge.BackgroundColor3 = ui.accent end)
+        local edge = round(frame(tabButton, { Position = UDim2.new(0, 7, 0.5, -3), Size = UDim2.fromOffset(6, 6) }), 3)
         local page = make("ScrollingFrame", window, {
-            Position = UDim2.fromOffset(144, 52), Size = UDim2.new(1, -152, 1, -84), BackgroundTransparency = 1,
+            Position = UDim2.fromOffset(126, 52), Size = UDim2.new(1, -134, 1, -74), BackgroundTransparency = 1,
             BorderSizePixel = 0, ScrollBarThickness = 2, ScrollBarImageColor3 = THEME.dim, CanvasSize = UDim2.new(),
             AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false,
         })
@@ -2823,10 +2812,12 @@ do
         painter(function()
             local active = current == name
             page.Visible, edge.Visible = active, active
-            tabButton.TextColor3 = active and ui.accent or THEME.dim
-            tabButton.BackgroundColor3 = active and THEME.card or THEME.side
+            if active then title.Text = cap(name) end
+            edge.BackgroundColor3 = ui.accent
+            tabButton.TextColor3 = active and THEME.text or THEME.dim
+            tabButton.BackgroundTransparency = active and 0 or 1
         end)
-        tabButton.Activated:Connect(function() showTab(name) end)
+        tabButton.Activated:Connect(function() select(name) end)
         return columns[1], columns[2]
     end
 
@@ -2834,18 +2825,13 @@ do
         local box = round(frame(column, {
             Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
         }, row), 10)
-        outline(box)
         sectionTab[box] = building
         pad(box, 10, 8, 10)
         list(box, 5)
-        local head = row("Frame", box, { Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1 })
-        local gem = round(frame(head, { Position = UDim2.fromOffset(0, 6), Size = UDim2.fromOffset(5, 5) }), 2)
-        painter(function() gem.BackgroundColor3 = ui.accent end)
-        label(head, {
-            Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -12, 1, 0), Text = string.upper(name),
-            TextColor3 = THEME.dim, Font = Enum.Font.GothamBold, TextSize = 10,
-        })
-        row("Frame", box, { Size = UDim2.new(1, 0, 0, 1), BorderSizePixel = 0, BackgroundColor3 = THEME.line })
+        label(box, {
+            Size = UDim2.new(1, 0, 0, 20), Text = cap(string.lower(name)),
+            Font = Enum.Font.Garamond, TextSize = 18,
+        }, row)
         return box
     end
 
@@ -2860,18 +2846,15 @@ do
         })
     end
 
-    -- labelled switch (ios style pill)
+    -- labelled switch
     local function check(parent, id, name, get, set, reserve)
-        local line = blank(parent, 20)
+        local line = blank(parent, 26)
         local hit = button(line, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
-        local text = label(hit, { Size = UDim2.new(1, -(44 + (reserve or 0)), 1, 0), Text = name, TextTruncate = Enum.TextTruncate.AtEnd })
+        local text = label(hit, { Size = UDim2.new(1, -(36 + (reserve or 0)), 1, 0), Text = cap(name), TextTruncate = Enum.TextTruncate.AtEnd })
         local pill = round(frame(hit, {
-            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -1, 0.5, 0), Size = UDim2.fromOffset(34, 18),
-            BackgroundColor3 = THEME.field,
-        }), 9)
-        local knob = round(frame(pill, {
-            Position = UDim2.fromOffset(2, 2), Size = UDim2.fromOffset(14, 14), BackgroundColor3 = THEME.dim,
-        }), 7)
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.fromScale(1, 0.5), Size = UDim2.fromOffset(30, 16),
+        }), 8)
+        local knob = round(frame(pill, { Position = UDim2.fromOffset(2, 2), Size = UDim2.fromOffset(12, 12) }), 6)
         local shown = nil
         painter(function()
             local on = get() == true
@@ -2880,7 +2863,10 @@ do
             shown = state
             text.TextColor3 = on and THEME.text or THEME.dim
             tween(pill, { BackgroundColor3 = on and ui.accent or THEME.field })
-            tween(knob, { Position = UDim2.fromOffset(on and 18 or 2, 2), BackgroundColor3 = on and onAccent() or THEME.dim })
+            tween(knob, {
+                Position = UDim2.fromOffset(on and 16 or 2, 2),
+                BackgroundColor3 = on and THEME.bg or THEME.dim,
+            })
         end)
         hit.Activated:Connect(function() set(not get()) end)
         controls[id] = { get = get, set = function(v) if type(v) == "boolean" then set(v) end end }
@@ -2929,9 +2915,9 @@ do
         local bind = { key = nil, hold = false }
         binds[flag] = bind
         local chip = round(button(line, {
-            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -42, 0.5, 0), Size = UDim2.fromOffset(40, 16),
-            TextSize = 9, TextTruncate = Enum.TextTruncate.AtEnd, BackgroundColor3 = THEME.field,
-        }), 5)
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -36, 0.5, 0), Size = UDim2.fromOffset(40, 18),
+            TextSize = 9, TextTruncate = Enum.TextTruncate.AtEnd,
+        }), 4)
         local waiting = false
         painter(function()
             chip.Text = waiting and "..." or bind.key and ((bind.hold and "H " or "") .. bind.key.Name) or "-"
@@ -2961,21 +2947,21 @@ do
 
     -- gradient: optional function returning a ColorSequence painted on the track (color picker)
     local function slider(parent, id, name, target, field, min, max, decimals, suffix, changed, gradient)
-        local line = blank(parent, 28)
-        label(line, { Size = UDim2.new(0.65, 0, 0, 16), Text = name })
+        local line = blank(parent, 36)
+        label(line, { Size = UDim2.new(0.65, 0, 0, 16), Text = cap(name) })
         local value = label(line, {
             Position = UDim2.fromScale(0.65, 0), Size = UDim2.new(0.35, 0, 0, 16),
             TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = THEME.dim, TextSize = 11,
         })
-        local hit = button(line, { Position = UDim2.fromOffset(0, 18), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1 })
+        local hit = button(line, { Position = UDim2.fromOffset(0, 18), Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1 })
         local track = round(frame(hit, {
             Position = UDim2.new(0, 5, 0.5, -2), Size = UDim2.new(1, -10, 0, 5),
             BackgroundColor3 = gradient and Color3.new(1, 1, 1) or THEME.field,
         }), 3)
         local fill = round(frame(track, { BackgroundTransparency = gradient and 1 or 0 }), 3)
         round(frame(fill, {
-            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(1, 0.5), Size = UDim2.fromOffset(4, 11),
-            BackgroundColor3 = Color3.new(1, 1, 1),
+            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(1, 0.5), Size = UDim2.fromOffset(14, 14),
+            BackgroundColor3 = THEME.text,
         }), 6)
         local colors = gradient and make("UIGradient", track, {})
         local format = "%." .. decimals .. "f" -- suffix goes after the number: a raw "%" inside the format string is a conversion specifier and throws "missing argument #3"
@@ -3005,7 +2991,7 @@ do
 
     local function fieldHead(holder, text)
         local head = round(button(holder, { Size = UDim2.new(1, 0, 0, 24) }, row), 6)
-        local caption = label(head, { Position = UDim2.fromOffset(9, 0), Size = UDim2.new(1, -40, 1, 0), Text = text, TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd })
+        local caption = label(head, { Position = UDim2.fromOffset(9, 0), Size = UDim2.new(1, -40, 1, 0), Text = cap(text), TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd })
         hover(head, THEME.field, THEME.hover)
         return head, caption
     end
@@ -3013,7 +2999,7 @@ do
     -- dropdown that unfolds inside its section; refresh(options) swaps the list
     local function segmented(parent, id, name, target, field, options)
         local line = blank(parent, 40)
-        label(line, { Size = UDim2.new(1, 0, 0, 14), Text = name })
+        label(line, { Size = UDim2.new(1, 0, 0, 14), Text = cap(name) })
         local strip = round(frame(line, {
             Position = UDim2.fromOffset(0, 17), Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = THEME.field,
         }), 11)
@@ -3061,7 +3047,7 @@ do
         list(drop, 2)
         local items = {}
         painter(function()
-            caption.Text = name .. ":  " .. tostring(target[field] or "-")
+            caption.Text = cap(name) .. ":  " .. tostring(target[field] or "-")
             arrow.Text = drop.Visible and "▲" or "▼"
             for option, item in items do
                 item.TextColor3 = option == target[field] and ui.accent or THEME.dim
@@ -3264,45 +3250,61 @@ do
     do
         local api = globals.NoirSkins
         local cfg = api.config
-        local draft = { team = "both", category = "Knives",
+        local draft = { team = "both", filter = "",
             knife = "Stock", knifeSkin = "Stock", knifeWear = 0, knifeStat = false, knifeTag = "",
             glove = "Stock", gloveSkin = "Stock", gloveWear = 0,
             gun = nil, gunSkin = "Stock", gunWear = 0, gunStat = false, gunTag = "" }
-        local images = { knifeSkin = {}, gloveSkin = {}, gunSkin = {} }
+        local lists = {} -- draft skin field -> { refresh, names, images, weapon }
 
-        local CATEGORIES = { Knives = "knife", Gloves = "glove", Weapons = "gun" }
-        local MODELS = {
-            knife = { "Stock", "Butterfly Knife", "Karambit", "M9 Bayonet", "Flip Knife", "Gut Knife",
-                "Skeleton Knife", "Stiletto Knife", "LightSaber" },
-            glove = { "Stock", "Sports Gloves", "Driver Gloves", "Operator Gloves", "Hand Wraps" },
-        }
-        -- draft fields of the category being edited: kind, model, skin, wear, stat, tag
-        local function fields()
-            local kind = CATEGORIES[draft.category] or "knife"
-            if kind == "glove" then
-                return kind, "glove", "gloveSkin", "gloveWear", nil, nil
-            elseif kind == "gun" then
-                return kind, "gun", "gunSkin", "gunWear", "gunStat", "gunTag"
-            end
-            return kind, "knife", "knifeSkin", "knifeWear", "knifeStat", "knifeTag"
+        local function textbox(parent, placeholder, changed)
+            local box = row("TextBox", parent, {
+                Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = THEME.field, BorderSizePixel = 0,
+                TextColor3 = THEME.text, PlaceholderColor3 = THEME.dim, Font = Enum.Font.GothamMedium, TextSize = 11,
+                Text = "", PlaceholderText = placeholder, ClearTextOnFocus = false,
+            })
+            box:GetPropertyChangedSignal("Text"):Connect(function() changed(box.Text) end)
+            return box
         end
 
-        -- write the active category draft into the chosen team(s), then repaint the viewmodel
-        local function applyActive()
-            local kind = CATEGORIES[draft.category] or "knife"
-            local function write(set)
-                if kind == "gun" then
-                    if draft.gun then
-                        set.guns[draft.gun] = { skin = draft.gunSkin, wear = draft.gunWear,
-                            stat = draft.gunStat == true, tag = draft.gunTag ~= "" and draft.gunTag or false }
-                    end
-                elseif kind == "glove" then
-                    set.glove = { name = draft.glove, skin = draft.gloveSkin, wear = draft.gloveWear }
-                else
-                    set.knife = { name = draft.knife, skin = draft.knifeSkin, wear = draft.knifeWear,
-                        stat = draft.knifeStat == true, tag = draft.knifeTag ~= "" and draft.knifeTag or false }
+        local function showList(field)
+            local item = lists[field]
+            local shown, query = {}, string.lower(draft.filter)
+            for _, name in item.names do
+                if name == "Stock" or query == "" or string.find(string.lower(name), query, 1, true) then
+                    table.insert(shown, name)
                 end
             end
+            item.refresh(shown)
+        end
+        local function setWeapon(field, weapon)
+            local item = lists[field]
+            item.weapon = weapon
+            item.names, item.images = api.read(weapon)
+            showList(field)
+            repaint()
+        end
+
+        -- dropdown with a preview image under it
+        local function skinPicker(parent, field, weapon)
+            local refresh = choice(parent, nil, "skin", draft, field, {})
+            lists[field] = { refresh = refresh, names = { "Stock" }, images = {}, weapon = weapon }
+            local preview = row("ImageLabel", parent, {
+                Size = UDim2.new(1, 0, 0, 56), BackgroundColor3 = THEME.bg, BorderSizePixel = 0,
+                ScaleType = Enum.ScaleType.Fit,
+            })
+            painter(function()
+                local image = lists[field].images[draft[field]]
+                preview.Image = image or ""
+                preview.Visible = image ~= nil
+            end)
+        end
+        local function toggle(parent, field, name)
+            check(parent, "skins.draft." .. field, name, function() return draft[field] end,
+                function(v) draft[field] = v repaint() end)
+        end
+
+        -- write a section of the draft to the chosen team(s)
+        local function apply(write)
             if draft.team ~= "ct" then write(cfg.t) end
             if draft.team ~= "t" then write(cfg.ct) end
             NOIR_FLAGS.skins = true
@@ -3310,247 +3312,87 @@ do
             task.delay(0.1, api.refresh)
         end
 
-        local function resetDraft()
-            local kind = CATEGORIES[draft.category] or "knife"
-            if kind == "gun" then
-                draft.gun, draft.gunSkin, draft.gunWear, draft.gunStat, draft.gunTag = nil, "Stock", 0, false, ""
-            elseif kind == "glove" then
-                draft.glove, draft.gloveSkin, draft.gloveWear = "Stock", "Stock", 0
-            else
-                draft.knife, draft.knifeSkin, draft.knifeWear, draft.knifeStat, draft.knifeTag = "Stock", "Stock", 0, false, ""
-            end
-            applyActive()
-        end
-
-        -- ---------- left column: setup + catalog ----------
         local box = section(left, "SKIN CHANGER")
         feature(box, "skins", "enable")
-        choice(box, nil, "category", draft, "category", { "Knives", "Weapons", "Gloves" })
-        choice(box, nil, "apply to team", draft, "team", { "both", "ct", "t" })
-        local modelProxy = setmetatable({}, {
-            __index = function(_, key)
-                if key == "item" then return draft[select(2, fields())] end
-                return nil
-            end,
-            __newindex = function(_, key, value)
-                if key == "item" then
-                    draft[select(2, fields())] = value
-                    applyActive()
-                end
-            end,
-        })
-        local refreshModel = choice(box, nil, "item", modelProxy, "item", MODELS.knife)
-        local EMPTY = {} -- stable identity: the weapons category picks its gun with "detect held"
-        local modelList = nil
-        painter(function()
-            local kind = CATEGORIES[draft.category] or "knife"
-            local want = MODELS[kind] or EMPTY
-            if want ~= modelList then
-                modelList = want
-                refreshModel(modelList)
-            end
-        end)
-        action(box, "detect held gun", function()
-            local name = api.held()
-            if name then
-                draft.gun, draft.gunSkin, draft.gunWear, draft.gunStat, draft.gunTag = name, "Stock", 0, false, ""
-                applyActive()
-            end
-        end)
-        action(box, "refresh now", function()
-            task.spawn(function() api.refresh() end)
-        end)
-
-        box = section(left, "SKIN CATALOG")
-        local catalogCard = round(frame(box, { Size = UDim2.new(1, 0, 0, 188), BackgroundColor3 = THEME.bg }, row), 8)
-        outline(catalogCard)
-        pad(catalogCard, 6, 6, 6)
-        local catalogSearch = round(row("TextBox", catalogCard, {
-            Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = THEME.field, BorderSizePixel = 0,
-            TextColor3 = THEME.text, PlaceholderColor3 = THEME.dim, Font = Enum.Font.GothamMedium, TextSize = 11,
-            Text = "", PlaceholderText = "search...", ClearTextOnFocus = false,
-        }), 7)
-        local catalogScroll = make("ScrollingFrame", catalogCard, {
-            Position = UDim2.fromOffset(0, 28), Size = UDim2.new(1, 0, 1, -28), BackgroundTransparency = 1,
-            BorderSizePixel = 0, ScrollBarThickness = 2, ScrollBarImageColor3 = THEME.dim,
-            CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
-        })
-        list(catalogScroll, 2)
-        local catalogItems = {}
-        local function redrawCatalog()
-            for _, item in catalogItems do item:Destroy() end
-            table.clear(catalogItems)
-            local kind, model, skin = fields()
-            local weapon = draft[model] or "Stock"
-            local names = { "Stock" }
-            -- api.read returns TWO values: pcall delivers them as (good, names, images)
-            local good, readNames, readImages = pcall(api.read, weapon)
-            if good and type(readNames) == "table" then
-                names = readNames
-                images[skin] = type(readImages) == "table" and readImages or {}
-            end
-            local query = string.lower(catalogSearch.Text)
-            for _, name in names do
-                if name == "Stock" or query == "" or string.find(string.lower(name), query, 1, true) then
-                    local item = round(button(catalogScroll, {
-                        Size = UDim2.new(1, 0, 0, 24), Text = name == "Stock" and "Default (Original)" or name,
-                        TextXAlignment = Enum.TextXAlignment.Left, TextSize = 11, BackgroundColor3 = THEME.field,
-                    }, row), 6)
-                    hover(item, THEME.field, THEME.hover)
-                    item.Activated:Connect(function()
-                        draft[skin] = name
-                        applyActive()
-                    end)
-                    catalogItems[name] = item
-                end
-            end
-            repaint()
-        end
-        catalogSearch:GetPropertyChangedSignal("Text"):Connect(redrawCatalog)
-        local lastCatalogKey = nil
-        painter(function()
-            local kind, model, skin = fields()
-            local key = draft.category .. "|" .. tostring(draft[model])
-            if key ~= lastCatalogKey then
-                lastCatalogKey = key
-                if draft.category ~= "Weapons" then draft[skin] = "Stock" end
-                redrawCatalog()
-            end
-        end)
-        painter(function()
-            local _, _, skin = fields()
-            local picked = draft[skin]
-            for name, item in catalogItems do
-                local on = name == picked
-                item.BackgroundColor3 = on and ui.accent or THEME.field
-                item.BackgroundTransparency = on and 0.72 or 0
-                item.TextColor3 = on and ui.accent or THEME.dim
-            end
-        end)
-
-        -- ---------- right column: preview + finish ----------
-        box = section(right, "PREVIEW")
-        local previewImage = round(row("ImageLabel", box, {
-            Size = UDim2.new(1, 0, 0, 120), BackgroundColor3 = THEME.bg, BorderSizePixel = 0,
-            ScaleType = Enum.ScaleType.Fit,
-        }, row), 8)
-        local previewTitle = label(box, { Size = UDim2.new(1, 0, 0, 16), Text = "-", TextSize = 11 }, row)
-        local previewInfo = label(box, {
-            Size = UDim2.new(1, 0, 0, 56), Text = "", TextColor3 = THEME.dim, TextSize = 10,
-            TextYAlignment = Enum.TextYAlignment.Top,
+        local info = label(box, {
+            Size = UDim2.new(1, 0, 0, 40), Text = "", TextColor3 = THEME.dim, TextSize = 10,
         }, row)
-        painter(function()
-            local kind, model, skin, wear = fields()
-            local weapon = draft[model]
-            local image = (images[skin] or {})[draft[skin]]
-            previewImage.Image = image or ""
-            previewImage.Visible = image ~= nil
-            local niceSkin = draft[skin] == "Stock" and "Default (Original)" or draft[skin]
-            local niceName = weapon == "Stock" and (kind == "gun" and "no gun held" or "Default") or weapon
-            previewTitle.Text = tostring(niceName) .. " | " .. niceSkin
-            local activeCt, activeT = "-", "-"
-            if kind == "gun" then
-                activeCt = (cfg.ct.guns[weapon] and cfg.ct.guns[weapon].skin or "Stock")
-                activeT = (cfg.t.guns[weapon] and cfg.t.guns[weapon].skin or "Stock")
-            else
-                activeCt, activeT = cfg.ct[kind].skin, cfg.t[kind].skin
-            end
-            local lines = { string.format("float %.3f", draft[wear] or 0) }
-            table.insert(lines, "active ct: " .. (activeCt == "Stock" and "Default" or activeCt))
-            table.insert(lines, "active t: " .. (activeT == "Stock" and "Default" or activeT))
-            previewInfo.Text = table.concat(lines, "\n")
-        end)
-
-        box = section(right, "FINISH")
-        label(box, { Size = UDim2.new(1, 0, 0, 14), Text = "wear preset", TextColor3 = THEME.dim, TextSize = 10 }, row)
-        local PRESETS = { { "FN", 0.001 }, { "MW", 0.10 }, { "FT", 0.25 }, { "WW", 0.41 }, { "BS", 0.70 } }
-        local strip = round(frame(box, { Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = THEME.field }, row), 11)
-        local pills = {}
-        for index, preset in PRESETS do
-            local pill = round(button(strip, {
-                Position = UDim2.new((index - 1) / #PRESETS, 2, 0, 2), Size = UDim2.new(1 / #PRESETS, -4, 1, -4),
-                Text = preset[1], TextSize = 10,
-            }), 9)
-            pill.Activated:Connect(function()
-                draft[select(4, fields())] = preset[2]
-                applyActive()
-            end)
-            pills[preset[1]] = pill
-        end
-        painter(function()
-            local value = draft[select(4, fields())] or 0
-            for _, preset in PRESETS do
-                local near = math.abs(value - preset[2]) <= 0.09
-                pills[preset[1]].BackgroundColor3 = near and ui.accent or THEME.field
-                pills[preset[1]].BackgroundTransparency = near and 0 or 1
-                pills[preset[1]].TextColor3 = near and onAccent() or THEME.dim
+        task.spawn(function()
+            while info.Parent do
+                info.Text = api.status()
+                task.wait(0.5)
             end
         end)
-        local floatProxy = setmetatable({}, {
-            __index = function(_, key)
-                if key == "wear" then return draft[select(4, fields())] end
-                return nil
-            end,
-            __newindex = function(_, key, value)
-                if key == "wear" then
-                    draft[select(4, fields())] = value
-                    applyActive()
-                end
-            end,
-        })
-        slider(box, nil, "float", floatProxy, "wear", 0, 1, 3, "")
-        check(box, "skins.stattrak", "stattrak", function()
-            local stat = select(5, fields())
-            return stat ~= nil and draft[stat] == true
-        end, function(v)
-            local stat = select(5, fields())
-            if stat then
-                draft[stat] = v
-                applyActive()
-            end
+        choice(box, nil, "apply to", draft, "team", { "both", "t", "ct" })
+        textbox(box, "filter skins...", function(text)
+            draft.filter = text
+            for field in lists do showList(field) end
         end)
-        local tagBox = round(row("TextBox", box, {
-            Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = THEME.field, BorderSizePixel = 0,
-            TextColor3 = THEME.text, PlaceholderColor3 = THEME.dim, Font = Enum.Font.GothamMedium, TextSize = 11,
-            Text = "", PlaceholderText = "name tag...", ClearTextOnFocus = false,
-        }), 7)
-        outline(tagBox)
-        tagBox:GetPropertyChangedSignal("Text"):Connect(function()
-            local tag = select(6, fields())
-            if tag then
-                draft[tag] = tagBox.Text
-                applyActive()
-            end
-        end)
-        painter(function()
-            local tag = select(6, fields())
-            tagBox.Visible = tag ~= nil
-            if tag and tagBox.Text ~= draft[tag] and not tagBox:IsFocused() then
-                tagBox.Text = draft[tag]
-            end
-        end)
-        local resetRow = row("Frame", box, { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1 })
-        local resetItem = round(button(resetRow, {
-            Size = UDim2.new(0.5, -3, 1, 0), Text = "reset item", TextSize = 11,
-        }), 7)
-        local resetAll = round(button(resetRow, {
-            Position = UDim2.new(0.5, 3, 0, 0), Size = UDim2.new(0.5, -3, 1, 0), Text = "reset all", TextSize = 11,
-        }), 7)
-        hover(resetItem, THEME.field, THEME.hover)
-        hover(resetAll, THEME.field, THEME.hover)
-        resetItem.Activated:Connect(resetDraft)
-        resetAll.Activated:Connect(function()
+        action(box, "reset all", function()
             for _, side in { "t", "ct" } do
                 local fresh = api.newSet()
                 cfg[side].knife, cfg[side].glove = fresh.knife, fresh.glove
                 table.clear(cfg[side].guns)
             end
-            draft.knife, draft.knifeSkin, draft.knifeWear, draft.knifeStat, draft.knifeTag = "Stock", "Stock", 0, false, ""
-            draft.glove, draft.gloveSkin, draft.gloveWear = "Stock", "Stock", 0
-            draft.gun, draft.gunSkin, draft.gunWear, draft.gunStat, draft.gunTag = nil, "Stock", 0, false, ""
-            NOIR_FLAGS.skins = false
-            repaint()
             task.delay(0.1, api.refresh)
+        end)
+
+        box = section(left, "KNIFE")
+        choice(box, nil, "model", draft, "knife", { "Stock", "Butterfly Knife", "Karambit", "M9 Bayonet",
+            "Flip Knife", "Gut Knife", "Skeleton Knife", "Stiletto Knife", "LightSaber" })
+        skinPicker(box, "knifeSkin", "Stock")
+        slider(box, nil, "wear", draft, "knifeWear", 0, 1, 3, "")
+        toggle(box, "knifeStat", "stattrak")
+        textbox(box, "name tag", function(text) draft.knifeTag = text end)
+        action(box, "apply knife", function()
+            apply(function(set)
+                set.knife = { name = draft.knife, skin = draft.knifeSkin, wear = draft.knifeWear,
+                    stat = draft.knifeStat, tag = draft.knifeTag }
+            end)
+        end)
+
+        box = section(right, "GLOVES")
+        choice(box, nil, "type", draft, "glove",
+            { "Stock", "Sports Gloves", "Driver Gloves", "Operator Gloves", "Hand Wraps" })
+        skinPicker(box, "gloveSkin", "Stock")
+        slider(box, nil, "wear", draft, "gloveWear", 0, 1, 3, "")
+        action(box, "apply gloves", function()
+            apply(function(set)
+                set.glove = { name = draft.glove, skin = draft.gloveSkin, wear = draft.gloveWear }
+            end)
+        end)
+
+        box = section(right, "GUN")
+        local caption
+        action(box, "take held gun", function()
+            local name = api.held()
+            if not name then return end
+            draft.gun, draft.gunSkin = name, "Stock"
+            setWeapon("gunSkin", name)
+        end)
+        caption = label(box, { Size = UDim2.new(1, 0, 0, 14), Text = "", TextColor3 = THEME.dim, TextSize = 10 }, row)
+        painter(function() caption.Text = draft.gun or "hold a gun, then tap the button" end)
+        skinPicker(box, "gunSkin", "Stock")
+        slider(box, nil, "wear", draft, "gunWear", 0, 1, 3, "")
+        toggle(box, "gunStat", "stattrak")
+        textbox(box, "name tag", function(text) draft.gunTag = text end)
+        action(box, "apply gun", function()
+            if not draft.gun then return end
+            apply(function(set)
+                set.guns[draft.gun] = { skin = draft.gunSkin, wear = draft.gunWear,
+                    stat = draft.gunStat, tag = draft.gunTag }
+            end)
+        end)
+
+        -- reload the skin list when the model changes
+        painter(function()
+            for field, model in { knifeSkin = draft.knife, gloveSkin = draft.glove } do
+                if lists[field] and lists[field].weapon ~= model then
+                    draft[field] = "Stock"
+                    lists[field].weapon = model
+                    task.defer(setWeapon, field, model)
+                end
+            end
         end)
 
         controls["skins.data"] = {
@@ -3603,7 +3445,7 @@ do
             if good then ui.key = key repaint() end
         end,
     }
-    colorPicker(box, "ui.accent", "accent", ui, "accent")
+    colorPicker(box, "ui.accent2", "accent", ui, "accent")
     check(box, "ui.watermark", "status bar", function() return ui.watermark end,
         function(v) ui.watermark = v mark.Visible = v repaint() end)
     check(box, "ui.keylist", "keybind list", function() return ui.keylist end,
@@ -3689,8 +3531,8 @@ do
     end
     action(box, "save", function() run("saved", save) end)
     local quickSave = round(button(window, {
-        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -230, 0, 10), Size = UDim2.fromOffset(64, 24),
-        Text = "Save", Font = Enum.Font.GothamBold, TextSize = 11,
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -204, 0, 10), Size = UDim2.fromOffset(60, 28),
+        Text = "Save", Font = Enum.Font.GothamMedium, TextSize = 11,
     }), 7)
     painter(function() quickSave.BackgroundColor3, quickSave.TextColor3 = ui.accent, onAccent() end)
     quickSave.Activated:Connect(function()
@@ -3736,7 +3578,7 @@ do
         for box in sectionTab do box.Visible = query == "" or shown[box] == true end
         if query ~= "" and not hits[current] then
             for _, name in tabOrder do
-                if hits[name] then showTab(name) break end
+                if hits[name] then select(name) break end
             end
         end
     end)
