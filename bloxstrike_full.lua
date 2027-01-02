@@ -40,10 +40,13 @@ local NOIR_WALL = { nextShot = 0 } -- shared by trigger and auto shoot
 local NOIR_FLAGS = {
     silent = false, autoshoot = false, wall = false, trigger = false,
     esp = false, bomb = false, noflash = false, nosmoke = false,
-    bhop = false, reload = false, autoplant = false, autodefuse = false,
+    bhop = false, reload = false, skins = false,
+    autoscope = false, hitlog = false, antiaim = false, viewmodel = false, autostrafe = false, edgejump = false, knifebot = false, knifeheavy = false, zeusbot = false, slowwalk = false, hitmarker = false, hitsound = false, autoplant = false, autodefuse = false,
     norecoil = false, nospread = false, fovcircle = false, autobuy = false,
     fov = false, fullbright = false, nofog = false, time = false,
 }
+local NOIR_AA = { mode = "back", speed = 720, pitchDown = true } -- speed: deg/s for spin
+local NOIR_VM = { x = 0, y = 0, z = 0 }                          -- studs: right, up, toward camera
 local NOIR_HOOKS = {} -- flag name -> function(value), runs on toggle
 
 -- auto defuse asks the input hook to stand still and look at the bomb (command only, camera stays free)
@@ -778,6 +781,63 @@ task.spawn(function()
 
     local function sign(v) return v > 0.1 and 1 or v < -0.1 and -1 or 0 end
 
+    -- air strafe: wish direction perpendicular to velocity, on the side the player wants to go
+    -- yaw is radians around +Y, yaw 0 looks at -Z; Move.X = right, Move.Y = back
+    local strafeSide = 1
+    local function strafe(state, input, move)
+        local velocity = typeof(state.Velocity) == "Vector3" and state.Velocity or Vector3.zero
+        local flat = Vector3.new(velocity.X, 0, velocity.Z)
+        local yaw = tonumber(input.LookYaw)
+        if not yaw or flat.Magnitude < 1 then return end
+        local s, c = math.sin(yaw), math.cos(yaw)
+        local keys = move.Magnitude > 0.1 and move.Unit or Vector2.new(0, -1)
+        local wanted = Vector3.new(c, 0, -s) * keys.X + Vector3.new(s, 0, c) * keys.Y
+        local side = Vector3.new(-flat.Z, 0, flat.X).Unit
+        local towards = side:Dot(wanted)
+        if math.abs(towards) > 0.1 then
+            strafeSide = towards > 0 and 1 or -1
+        else
+            strafeSide = -strafeSide -- already on course: alternate every tick
+        end
+        local wish = side * strafeSide
+        input.Move = Vector2.new(c * wish.X - s * wish.Z, s * wish.X + c * wish.Z)
+    end
+
+    -- fake yaw for others, Move is rotated back so walking is unchanged (yaw in radians)
+    local jitterSide = 1
+    local function antiAim(input, move)
+        local real = tonumber(input.LookYaw)
+        if not real then return end
+        local offset = math.pi
+        if NOIR_AA.mode == "spin" then
+            offset = (os.clock() * math.rad(NOIR_AA.speed)) % (2 * math.pi)
+        elseif NOIR_AA.mode == "jitter" then
+            jitterSide = -jitterSide
+            offset = math.pi + jitterSide * math.rad(45)
+        end
+        local fake = (real + offset + math.pi) % (2 * math.pi) - math.pi
+        local s, c = math.sin(real), math.cos(real)
+        local world = Vector3.new(c, 0, -s) * move.X + Vector3.new(s, 0, c) * move.Y
+        s, c = math.sin(fake), math.cos(fake)
+        input.Move = Vector2.new(c * world.X - s * world.Z, s * world.X + c * world.Z)
+        input.LookYaw = fake
+        if NOIR_AA.pitchDown then input.VerticalLook = -0.98 end
+    end
+
+    -- true when the floor ends where the player will be a few ticks from now
+    local edgeParams = RaycastParams.new()
+    edgeParams.FilterType = Enum.RaycastFilterType.Exclude
+    local function atEdge(self, state)
+        local root = self.HumanoidRootPart
+        local velocity = state.Velocity
+        if typeof(root) ~= "Instance" or typeof(velocity) ~= "Vector3" then return false end
+        local flat = Vector3.new(velocity.X, 0, velocity.Z)
+        if flat.Magnitude < 5 then return false end
+        local characters = workspace:FindFirstChild("Characters")
+        edgeParams.FilterDescendantsInstances = { characters or root.Parent, workspace.CurrentCamera }
+        return workspace:Raycast(root.Position + flat * 0.06, Vector3.new(0, -5, 0), edgeParams) == nil -- OK
+    end
+
     local function eye(self)
         local part = self.CameraPart
         if typeof(part) == "Instance" and part:IsA("BasePart") and part.Parent then return part.Position end
@@ -834,6 +894,7 @@ task.spawn(function()
         a.still = (a.ground and flat.Magnitude <= 0.25) and a.still + 1 or 0
     end
 
+    local walkBit = tonumber(require(ReplicatedStorage.MovementV2.Buttons).Walk) -- OK: used by shitaro
     local original = character.SampleInput
     local function sample(self, context, ...)
         local input = original(self, context, ...)
@@ -846,6 +907,20 @@ task.spawn(function()
             -- press on the ground, release in the air: a fresh press every landing
             input.Buttons = state.OnGround == true and bit32.bor(buttons, jumpBit)
                 or bit32.band(buttons, bit32.bnot(jumpBit))
+        end
+        if type(state) == "table" then
+            if NOIR_FLAGS.autostrafe and jump and state.OnGround ~= true then
+                strafe(state, input, move)
+            end
+            if NOIR_FLAGS.edgejump and not jump and state.OnGround == true and atEdge(self, state) then
+                input.Buttons = bit32.bor(tonumber(input.Buttons) or 0, jumpBit)
+            end
+        end
+        if NOIR_FLAGS.slowwalk and walkBit then
+            input.Buttons = bit32.bor(tonumber(input.Buttons) or 0, walkBit)
+        end
+        if NOIR_FLAGS.antiaim then
+            antiAim(input, typeof(input.Move) == "Vector2" and input.Move or move) -- VERIFY: watch a second account
         end
         anchor(self, state, input, move, jump)
         return input
@@ -1250,6 +1325,12 @@ do
             local target = directionToEnemy(camera.CFrame:PointToWorldSpace(shot.offset), camera.CFrame.LookVector,
                 props.Range or 500, tonumber(props.Penetration) or 0, props)
             if not target then return end
+
+            if NOIR_FLAGS.autoscope and props.HasScope and not weapon.IsAiming and type(weapon.scope) == "function" then
+                NOIR_WALL.nextShot = now + 0.25 -- let the scope settle, then shoot
+                weapon:scope() -- OK: used by shitaro
+                return
+            end
 
             NOIR_WALL.nextShot = now + CONFIG.interval
             weapon:shoot() -- VERIFY: watch your ammo counter drop
@@ -1848,6 +1929,456 @@ do
 end
 -- ===== end of Noir Extras =====
 
+-- ===== Noir Skins: knife, gloves and gun skins per team, client side only =====
+do
+    -- Stop: getgenv().NoirSkins.unload()
+    if globals.NoirSkins then globals.NoirSkins.unload() end
+
+    local RunService = game:GetService("RunService") -- OK
+    local function newSet()
+        return {
+            knife = { name = "Stock", skin = "Stock", wear = 0, stat = false, tag = "" },
+            glove = { name = "Stock", skin = "Stock", wear = 0 },
+            guns = {}, -- weapon name -> { skin, wear, stat, tag }
+        }
+    end
+    local config = { t = newSet(), ct = newSet() }
+
+    local SLOTS = { -- inventory id or stock name -> side, kind
+        ["T Knife"] = { "t", "knife" }, ["CT Knife"] = { "ct", "knife" },
+        ["T Glove"] = { "t", "glove" }, ["CT Glove"] = { "ct", "glove" },
+    }
+    local function mySide()
+        return localPlayer:GetAttribute("Team") == "Terrorists" and "t" or "ct"
+    end
+    local function orKeep(value, fallback)
+        return value ~= "Stock" and value or fallback
+    end
+
+    -- which model and skin should be drawn instead of (name, skin)
+    local function pick(name, skin)
+        local slot = SLOTS[name]
+        if slot then
+            local item = config[slot[1]][slot[2]]
+            if item.name ~= "Stock" then return item.name, orKeep(item.skin, skin) end
+            return name, skin
+        end
+        local set = config[mySide()]
+        if name == set.knife.name then return name, orKeep(set.knife.skin, skin) end
+        if name == set.glove.name then return name, orKeep(set.glove.skin, skin) end
+        local gun = set.guns[name]
+        if gun then return name, orKeep(gun.skin, skin) end
+        return name, skin
+    end
+
+    local restore = {}
+    local ok, skins = pcall(require, ReplicatedStorage.Database.Components.Libraries.Skins) -- OK: used by shitaro
+    if ok and type(skins) == "table" and not table.isfrozen(skins) then
+        for _, key in { "GetCameraModel", "GetCharacterModel", "GetWorldModel", "GetBaseWeaponModel",
+            "GetMagazine", "GetItemIconImage", "GetSkinInformation", "GetGloves" } do
+            local original = skins[key]
+            if type(original) == "function" then
+                local function replacement(name, skin, ...)
+                    if NOIR_FLAGS.skins then
+                        local newName, newSkin = pick(name, skin)
+                        return original(newName, newSkin, ...)
+                    end
+                    return original(name, skin, ...)
+                end
+                skins[key] = replacement
+                table.insert(restore, function()
+                    if skins[key] == replacement then skins[key] = original end
+                end)
+            end
+        end
+    else
+        warn("[NoirSkins] skin library not found or frozen:", skins)
+    end
+
+    -- wear, StatTrak and name tag live in the inventory entries
+    local originals = setmetatable({}, { __mode = "k" })
+    local function inventory()
+        local data = require(ReplicatedStorage.Controllers.DataController) -- OK: used by shitaro
+        local upvalues = getupvalues or debug.getupvalues -- VERIFY: print(type(upvalues))
+        local store = upvalues(data.Get)[1]               -- VERIFY: print(store[game.Players.LocalPlayer])
+        local mine = store and store[localPlayer]
+        return mine and mine.Inventory
+    end
+
+    local function put(entry, values)
+        if not originals[entry] then
+            originals[entry] = { Name = entry.Name, Skin = entry.Skin, Float = entry.Float,
+                StatTrack = entry.StatTrack, NameTag = entry.NameTag }
+        end
+        for key, value in values do entry[key] = value end
+    end
+    local function reset(entry)
+        local old = originals[entry]
+        if not old then return end
+        for _, key in { "Name", "Skin", "Float", "StatTrack", "NameTag" } do entry[key] = old[key] end
+        originals[entry] = nil
+    end
+
+    local function applyInventory()
+        local list = inventory()
+        if type(list) ~= "table" then return end
+        for _, entry in list do
+            local id = string.gsub(tostring(entry._id), "_Stock$", "")
+            local slot = SLOTS[id]
+            local item, model
+            if slot then
+                item = config[slot[1]][slot[2]]
+                model = item.name ~= "Stock" and item.name or nil
+                if not model then item = nil end
+            else
+                local base = originals[entry] and originals[entry].Name or entry.Name
+                item = config[mySide()].guns[base]
+            end
+            if NOIR_FLAGS.skins and item then
+                local base = originals[entry] or entry
+                put(entry, {
+                    Name = model or base.Name,
+                    Skin = orKeep(item.skin, base.Skin),
+                    Float = item.wear,
+                    StatTrack = item.stat == true,
+                    NameTag = (item.tag and item.tag ~= "") and item.tag or false,
+                })
+            else
+                reset(entry)
+            end
+        end
+    end
+
+    local nextApply, warned = 0, false
+    local connection = RunService.Heartbeat:Connect(function()
+        if os.clock() < nextApply then return end
+        nextApply = os.clock() + 0.5
+        local good, err = pcall(applyInventory)
+        if not good and not warned then
+            warned = true
+            warn("[NoirSkins] wear/StatTrak/name tag unavailable:", err)
+        end
+    end)
+
+    -- skin name -> preview image, per weapon
+    local function read(weaponName)
+        local names, images = { "Stock" }, {}
+        if ok and type(skins) == "table" and type(skins.GetAllSkinsForWeapon) == "function" and weaponName ~= "Stock" then
+            local good, all = pcall(skins.GetAllSkinsForWeapon, weaponName) -- OK
+            if good and type(all) == "table" then
+                for _, entry in all do
+                    if type(entry) == "table" and type(entry.skin) == "string" then
+                        local wear = type(entry.wearImages) == "table" and entry.wearImages[1]
+                        images[entry.skin] = (wear and wear.assetId) or entry.imageAssetId
+                        if entry.skin ~= "Stock" and entry.isEnabled then table.insert(names, entry.skin) end
+                    end
+                end
+            end
+        end
+        table.sort(names, function(a, b)
+            if a == "Stock" or b == "Stock" then return a == "Stock" and b ~= "Stock" end
+            return a < b
+        end)
+        return names, images
+    end
+
+    local function held()
+        local good, name = pcall(function()
+            local controller = require(ReplicatedStorage.Controllers.InventoryController) -- OK
+            return controller.peekCurrentEquippedForMovement().Name -- VERIFY: print the value
+        end)
+        return good and type(name) == "string" and name or nil
+    end
+
+    -- repaint the weapon already in hands, so a new skin shows without respawn
+    local function refresh()
+        local camera = workspace.CurrentCamera
+        local name = held()
+        if not camera or not name or not ok or type(skins.GetCameraModel) ~= "function" then return end
+        local newName, skin = pick(name, "Stock")
+        if newName ~= name then return end -- another knife model needs a respawn
+        local set = config[mySide()]
+        local item = (name == set.knife.name or SLOTS[name]) and set.knife or set.guns[name]
+        local good, source = pcall(skins.GetCameraModel, name, skin, item and item.wear or 0)
+        if not good or typeof(source) ~= "Instance" then
+            warn("[NoirSkins] live refresh not supported, model is", typeof(source)) -- VERIFY
+            return
+        end
+        local parts = {}
+        for _, part in source:GetDescendants() do
+            if part:IsA("BasePart") then parts[part.Name] = part end
+        end
+        for _, target in camera:GetDescendants() do
+            local from = target:IsA("BasePart") and parts[target.Name]
+            if from then
+                for _, child in target:GetChildren() do
+                    if child:IsA("SurfaceAppearance") then child:Destroy() end
+                end
+                for _, child in from:GetChildren() do
+                    if child:IsA("SurfaceAppearance") then child:Clone().Parent = target end
+                end
+                if target:IsA("MeshPart") and from:IsA("MeshPart") then target.TextureID = from.TextureID end
+            end
+        end
+    end
+
+    globals.NoirSkins = {
+        refresh = function()
+            local good, err = pcall(refresh)
+            if not good then warn("[NoirSkins]", err) end
+        end,
+        config = config,
+        newSet = newSet,
+        read = read,
+        held = held,
+        unload = function()
+            connection:Disconnect()
+            for _, undo in restore do undo() end
+            local good, list = pcall(inventory)
+            if good and type(list) == "table" then
+                for _, entry in list do reset(entry) end
+            end
+            globals.NoirSkins = nil
+        end,
+    }
+end
+-- ===== end of Noir Skins =====
+
+-- ===== Noir Hits: marker and sound when an enemy loses health right after your shot =====
+do
+    -- Stop: getgenv().NoirHits.unload()
+    if globals.NoirHits then globals.NoirHits.unload() end
+
+    local Players = game:GetService("Players")       -- OK
+    local RunService = game:GetService("RunService") -- OK
+    local gui = Instance.new("ScreenGui")
+    gui.Name, gui.ResetOnSpawn, gui.IgnoreGuiInset = "NoirHits", false, true
+    local ok = pcall(function()
+        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui") -- VERIFY: gethui
+    end)
+    if not ok then gui.Parent = localPlayer:WaitForChild("PlayerGui") end
+
+    local marker = Instance.new("TextLabel")
+    marker.AnchorPoint, marker.Position = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5)
+    marker.Size, marker.BackgroundTransparency = UDim2.fromOffset(40, 40), 1
+    marker.Font, marker.TextSize, marker.Text = Enum.Font.Code, 26, "×"
+    marker.TextColor3, marker.Visible, marker.Parent = Color3.new(1, 1, 1), false, gui
+
+    local sound = Instance.new("Sound")
+    sound.SoundId = "rbxasset://sounds/electronicpingshort.wav" -- VERIFY: sound:Play() in console
+    sound.Volume, sound.Parent = 0.8, gui
+
+    local health = setmetatable({}, { __mode = "k" })
+    local lastSequence, shotAt, hideAt = nil, -1, 0
+    local inventory = nil
+    pcall(function() inventory = require(ReplicatedStorage.Controllers.InventoryController) end) -- OK
+
+    local feed = Instance.new("TextLabel")
+    feed.Position, feed.Size = UDim2.new(0, 12, 0.62, 0), UDim2.fromOffset(240, 80)
+    feed.BackgroundTransparency, feed.Font, feed.TextSize, feed.Text = 1, Enum.Font.Code, 12, ""
+    feed.TextColor3, feed.TextStrokeTransparency = Color3.new(1, 1, 1), 0.4
+    feed.TextXAlignment, feed.TextYAlignment = Enum.TextXAlignment.Left, Enum.TextYAlignment.Top
+    feed.Parent = gui
+    local lines = {}
+
+    local function addLine(text)
+        local entry = { text = text }
+        table.insert(lines, entry)
+        if #lines > 5 then table.remove(lines, 1) end
+        local function redraw()
+            local out = {}
+            for _, line in lines do table.insert(out, line.text) end
+            feed.Text = table.concat(out, "\n")
+        end
+        redraw()
+        task.delay(4, function()
+            local index = table.find(lines, entry)
+            if index then table.remove(lines, index) redraw() end
+        end)
+    end
+
+    local function check(model, owner, now)
+        local value = tonumber(owner:GetAttribute("Health"))
+        local before = health[model]
+        health[model] = value
+        if not value or not before or value >= before or now - shotAt > 0.5 then return end
+        if owner:GetAttribute("Team") == localPlayer:GetAttribute("Team")
+            and workspace:GetAttribute("Gamemode") ~= "Deathmatch" then return end
+        if NOIR_FLAGS.hitlog then
+            addLine(string.format("hit %s -%d (%d left)", model.Name, math.floor(before - value + 0.5), math.max(value, 0)))
+        end
+        if NOIR_FLAGS.hitsound then sound:Play() end
+        if NOIR_FLAGS.hitmarker then
+            marker.Visible, hideAt = true, now + 0.2
+        end
+    end
+
+    local connection = RunService.Heartbeat:Connect(function()
+        local now = os.clock()
+        if marker.Visible and now >= hideAt then marker.Visible = false end
+        if not (NOIR_FLAGS.hitmarker or NOIR_FLAGS.hitsound or NOIR_FLAGS.hitlog) then return end
+        pcall(function()
+            local weapon = inventory and inventory.peekCurrentEquippedForMovement()
+            local sequence = weapon and weapon.ShotSeq
+            if sequence ~= lastSequence then
+                lastSequence, shotAt = sequence, now
+            end
+            for _, player in Players:GetPlayers() do
+                if player ~= localPlayer then check(player, player, now) end
+            end
+            local characters = workspace:FindFirstChild("Characters")
+            if characters then
+                for _, model in characters:GetDescendants() do
+                    if model:IsA("Model") and model:GetAttribute("Bot") == true then check(model, model, now) end
+                end
+            end
+        end)
+    end)
+
+    globals.NoirHits = {
+        unload = function()
+            connection:Disconnect()
+            gui:Destroy()
+            globals.NoirHits = nil
+        end,
+    }
+end
+-- ===== end of Noir Hits =====
+
+-- ===== Noir Melee: knife bot and zeus bot =====
+do
+    -- Stop: getgenv().NoirMelee.unload()
+    if globals.NoirMelee then globals.NoirMelee.unload() end
+
+    local Players = game:GetService("Players")       -- OK
+    local RunService = game:GetService("RunService") -- OK
+    local config = { knifeRange = 3.5, zeusRange = 12 } -- studs
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.CollisionGroup = "Bullet"
+
+    local function nearest(origin, range)
+        local myTeam = localPlayer:GetAttribute("Team")
+        local deathmatch = workspace:GetAttribute("Gamemode") == "Deathmatch"
+        local best, bestDistance = nil, range
+        local function consider(model, owner)
+            if not model or owner == localPlayer then return end
+            if owner:GetAttribute("Team") == myTeam and not deathmatch then return end
+            if model:GetAttribute("Dead") == true or (tonumber(owner:GetAttribute("Health")) or 1) <= 0 then return end
+            local part = model:FindFirstChild("UpperTorso") or model.PrimaryPart
+            if not part then return end
+            local distance = (part.Position - origin).Magnitude
+            if distance <= bestDistance then best, bestDistance = part, distance end
+        end
+        for _, player in Players:GetPlayers() do consider(player.Character, player) end
+        local characters = workspace:FindFirstChild("Characters")
+        if characters then
+            for _, model in characters:GetDescendants() do
+                if model:IsA("Model") and model:GetAttribute("Bot") == true then consider(model, model) end
+            end
+        end
+        return best
+    end
+
+    local ok, inventory, rayIgnore = pcall(function()
+        return require(ReplicatedStorage.Controllers.InventoryController), -- OK
+            require(ReplicatedStorage.Components.Common.GetRayIgnore)     -- OK
+    end)
+    local nextSwing = 0
+
+    local function step()
+        local now = os.clock()
+        if now < nextSwing or localPlayer:GetAttribute("Dead") == true then return end
+        local weapon = inventory.peekCurrentEquippedForMovement()
+        local props = weapon and weapon.Properties
+        if not props or weapon.IsDestroyed or weapon.IsShooting or type(weapon.shoot) ~= "function" then return end
+
+        local knife = NOIR_FLAGS.knifebot and props.Class == "Melee"
+        local zeus = NOIR_FLAGS.zeusbot and weapon.Name == "Zeus x27" and (tonumber(weapon.Rounds) or 1) > 0
+        if not knife and not zeus then return end
+
+        local camera = workspace.CurrentCamera
+        if not camera then return end
+        local origin = camera.CFrame.Position
+        local target = nearest(origin, knife and config.knifeRange + 1.5 or config.zeusRange)
+        if not target then return end
+
+        params.FilterDescendantsInstances = rayIgnore()
+        local hit = workspace:Raycast(origin, target.Position - origin, params) -- OK
+        if hit and not hit.Instance:IsDescendantOf(target.Parent) then return end
+
+        nextSwing = now + (knife and NOIR_FLAGS.knifeheavy and 1.1 or 0.5)
+        -- turn the camera for the swing only, then put it back
+        local old = camera.CFrame
+        camera.CFrame = CFrame.lookAt(origin, target.Position)
+        local good, err
+        if knife and NOIR_FLAGS.knifeheavy then
+            good, err = pcall(weapon.shoot, weapon, "Secondary") -- OK: used by shitaro
+        else
+            good, err = pcall(weapon.shoot, weapon)
+        end
+        camera.CFrame = old
+        if not good then error(err) end
+    end
+
+    local connection = nil
+    if ok then
+        connection = RunService.Heartbeat:Connect(function()
+            if not (NOIR_FLAGS.knifebot or NOIR_FLAGS.zeusbot) then return end
+            local good, err = pcall(step)
+            if not good then
+                nextSwing = os.clock() + 1
+                warn("[NoirMelee]", err)
+            end
+        end)
+    else
+        warn("[NoirMelee] modules not found:", inventory)
+    end
+
+    globals.NoirMelee = {
+        config = config,
+        unload = function()
+            if connection then connection:Disconnect() end
+            globals.NoirMelee = nil
+        end,
+    }
+end
+-- ===== end of Noir Melee =====
+
+-- ===== Noir Viewmodel: moves the gun and arms in view =====
+do
+    -- Stop: getgenv().NoirViewmodel.unload()
+    if globals.NoirViewmodel then globals.NoirViewmodel.unload() end
+
+    local RunService = game:GetService("RunService") -- OK
+    local applied = setmetatable({}, { __mode = "k" }) -- model -> pivot we set last
+
+    RunService:BindToRenderStep("NoirViewmodel", Enum.RenderPriority.Last.Value + 1, function() -- OK
+        local camera = workspace.CurrentCamera
+        if not camera or not NOIR_FLAGS.viewmodel then return end
+        local offset = CFrame.new(NOIR_VM.x, NOIR_VM.y, NOIR_VM.z)
+        for _, model in camera:GetChildren() do
+            if model:IsA("Model") then
+                local pivot = model:GetPivot()
+                -- unchanged since our last write means the game did not move it: do not stack the offset
+                if pivot ~= applied[model] then
+                    local moved = camera.CFrame * offset * camera.CFrame:ToObjectSpace(pivot)
+                    model:PivotTo(moved)
+                    applied[model] = model:GetPivot()
+                end
+            end
+        end
+    end)
+
+    globals.NoirViewmodel = {
+        unload = function()
+            RunService:UnbindFromRenderStep("NoirViewmodel")
+            globals.NoirViewmodel = nil
+        end,
+    }
+end
+-- ===== end of Noir Viewmodel =====
+
 -- ===== Noir Menu: Insert (or the N button) opens it; window, button, bar and key list are draggable =====
 do
     -- Stop: getgenv().NoirMenu.unload()
@@ -1877,11 +2408,11 @@ do
         fullbright = "flat bright lighting, no shadows", nofog = "removes fog and haze", time = "local time of day",
     }
     local THEME = {
-        bg = Color3.fromRGB(11, 11, 12), side = Color3.fromRGB(15, 15, 17), card = Color3.fromRGB(17, 17, 19),
-        field = Color3.fromRGB(28, 28, 31), hover = Color3.fromRGB(40, 40, 44), line = Color3.fromRGB(38, 38, 42),
-        text = Color3.fromRGB(236, 236, 240), dim = Color3.fromRGB(140, 140, 148),
+        bg = Color3.fromRGB(8, 8, 8), side = Color3.fromRGB(8, 8, 8), card = Color3.fromRGB(12, 12, 12),
+        field = Color3.fromRGB(24, 24, 24), hover = Color3.fromRGB(38, 38, 38), line = Color3.fromRGB(58, 58, 58),
+        text = Color3.fromRGB(240, 240, 240), dim = Color3.fromRGB(120, 120, 120),
     }
-    local ui = { key = Enum.KeyCode.Insert, accent = Color3.fromRGB(255, 58, 74), watermark = true, scale = "auto",
+    local ui = { key = Enum.KeyCode.Insert, accent = Color3.new(1, 1, 1), watermark = true, scale = "auto",
         keylist = true, toasts = true }
 
     local connections, painters = {}, {}
@@ -1913,8 +2444,7 @@ do
         return make(class, parent, props)
     end
     local function round(parent, radius)
-        make("UICorner", parent, { CornerRadius = UDim.new(0, radius or 6) })
-        return parent
+        return parent -- square corners, same look as the ESP
     end
     local function outline(parent, color, transparency)
         return make("UIStroke", parent, {
@@ -1937,7 +2467,7 @@ do
     end
     local function label(parent, props, class)
         local t = (class or make)("TextLabel", parent, {
-            BackgroundTransparency = 1, BorderSizePixel = 0, Font = Enum.Font.GothamMedium, TextSize = 12,
+            BackgroundTransparency = 1, BorderSizePixel = 0, Font = Enum.Font.Code, TextSize = 12,
             TextColor3 = THEME.text, TextXAlignment = Enum.TextXAlignment.Left,
         })
         for key, value in props do t[key] = value end
@@ -1946,7 +2476,7 @@ do
     local function button(parent, props, class)
         local b = (class or make)("TextButton", parent, {
             BorderSizePixel = 0, AutoButtonColor = false, BackgroundColor3 = THEME.field,
-            Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = THEME.text, Text = "",
+            Font = Enum.Font.Code, TextSize = 12, TextColor3 = THEME.text, Text = "",
         })
         for key, value in props do b[key] = value end
         return b
@@ -2013,7 +2543,7 @@ do
     -- floating N button
     local open = button(gui, {
         Position = UDim2.new(0, 12, 0.3, 0), Size = UDim2.fromOffset(38, 38), Text = "N",
-        Font = Enum.Font.GothamBlack, TextSize = 17, BackgroundColor3 = THEME.bg,
+        Font = Enum.Font.Code, TextSize = 17, BackgroundColor3 = THEME.bg,
     })
     round(open, 10)
     local openStroke = outline(open, ui.accent, 0.35)
@@ -2057,28 +2587,37 @@ do
     })
     round(window, 12)
     outline(window)
-    local view = workspace.CurrentCamera.ViewportSize
-    local autoScale = math.clamp(math.min(view.X / 620, view.Y / 450), 0.5, 1)
+    -- fit the area the gui really gets (the top bar inset makes it shorter than the viewport)
+    local function fitScale()
+        local area = gui.AbsoluteSize
+        if area.X <= 0 or area.Y <= 0 then return 1 end
+        return math.clamp(math.min(area.X / 600, area.Y / 425), 0.4, 1)
+    end
+    local autoScale = fitScale()
     local scale = make("UIScale", window, { Scale = autoScale })
     local function targetScale()
         return ui.scale == "auto" and autoScale or tonumber((string.sub(ui.scale, 1, -2))) or 1
     end
+    table.insert(connections, gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() -- OK
+        autoScale = fitScale()
+        scale.Scale = targetScale()
+    end))
     -- Modal button frees the mouse in first person while the menu is open
     make("TextButton", window, { Modal = true, Size = UDim2.fromOffset(0, 0), Text = "", BackgroundTransparency = 1 })
 
     local header = make("Frame", window, { Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, Active = true })
     local logo = round(label(header, {
         Position = UDim2.fromOffset(12, 9), Size = UDim2.fromOffset(26, 26), Text = "N", BackgroundTransparency = 0,
-        Font = Enum.Font.GothamBlack, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Center,
+        Font = Enum.Font.Code, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Center,
     }), 7)
     painter(function() logo.BackgroundColor3, logo.TextColor3 = ui.accent, onAccent() end)
-    label(header, { Position = UDim2.fromOffset(47, 8), Size = UDim2.fromOffset(100, 15), Text = "NOIR", Font = Enum.Font.GothamBlack, TextSize = 14 })
+    label(header, { Position = UDim2.fromOffset(47, 8), Size = UDim2.fromOffset(100, 15), Text = "NOIR", Font = Enum.Font.Code, TextSize = 14 })
     label(header, { Position = UDim2.fromOffset(47, 24), Size = UDim2.fromOffset(100, 12), Text = "bloxstrike", TextColor3 = THEME.dim, TextSize = 10 })
 
     local searchBox = round(make("TextBox", window, {
         AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -44, 0, 10), Size = UDim2.fromOffset(180, 24),
         BackgroundColor3 = THEME.card, BorderSizePixel = 0, TextColor3 = THEME.text, PlaceholderColor3 = THEME.dim,
-        Font = Enum.Font.GothamMedium, TextSize = 11, Text = "", PlaceholderText = "search...", ClearTextOnFocus = false,
+        Font = Enum.Font.Code, TextSize = 11, Text = "", PlaceholderText = "search...", ClearTextOnFocus = false,
     }), 7)
     outline(searchBox)
     local close = round(button(window, {
@@ -2096,9 +2635,9 @@ do
     painter(function() stripeFade.Color = ColorSequence.new(ui.accent) end)
 
     local side = make("Frame", window, {
-        Position = UDim2.fromOffset(8, 53), Size = UDim2.new(0, 108, 1, -85), BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(8, 50), Size = UDim2.new(1, -16, 0, 20), BackgroundTransparency = 1,
     })
-    list(side, 4)
+    make("UIListLayout", side, { SortOrder = Enum.SortOrder.LayoutOrder, FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 2) })
     round(make("ImageLabel", window, {
         Position = UDim2.new(0, 10, 1, -28), Size = UDim2.fromOffset(22, 22), BackgroundColor3 = THEME.field,
         BorderSizePixel = 0, Image = "rbxthumb://type=AvatarHeadShot&id=" .. localPlayer.UserId .. "&w=48&h=48",
@@ -2108,7 +2647,7 @@ do
         TextSize = 10, TextTruncate = Enum.TextTruncate.AtEnd,
     })
     local footer = label(window, {
-        Position = UDim2.new(0, 126, 1, -24), Size = UDim2.new(1, -136, 0, 16), Text = "", TextColor3 = THEME.dim, TextSize = 10,
+        Position = UDim2.new(0, 126, 1, -23), Size = UDim2.new(1, -136, 0, 16), Text = "", TextColor3 = THEME.dim, TextSize = 10,
     })
 
     -- ---------- widgets ----------
@@ -2117,22 +2656,16 @@ do
         if current == name then return end
         current = name
         repaint()
-        local page = pages[name]
-        if page then
-            page.Position = UDim2.fromOffset(134, 53)
-            tween(page, { Position = UDim2.fromOffset(124, 53) })
-        end
     end
     local function tab(name)
         building = name
         table.insert(tabOrder, name)
         local tabButton = round(button(side, {
-            Size = UDim2.new(1, 0, 0, 32), Text = "      " .. name, BackgroundColor3 = THEME.card,
-            TextXAlignment = Enum.TextXAlignment.Left,
+            Size = UDim2.new(0, 78, 1, 0), Text = name, BackgroundColor3 = THEME.field,
         }, row), 8)
-        local edge = round(frame(tabButton, { Position = UDim2.new(0, 7, 0.5, -7), Size = UDim2.fromOffset(3, 14) }), 2)
+        local edge = round(frame(tabButton, { Position = UDim2.new(0, 0, 1, -2), Size = UDim2.new(1, 0, 0, 2) }), 2)
         local page = make("ScrollingFrame", window, {
-            Position = UDim2.fromOffset(124, 53), Size = UDim2.new(1, -132, 1, -83), BackgroundTransparency = 1,
+            Position = UDim2.fromOffset(8, 76), Size = UDim2.new(1, -16, 1, -106), BackgroundTransparency = 1,
             BorderSizePixel = 0, ScrollBarThickness = 2, ScrollBarImageColor3 = THEME.dim, CanvasSize = UDim2.new(),
             AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false,
         })
@@ -2162,11 +2695,11 @@ do
         }, row), 9)
         outline(box)
         sectionTab[box] = building
-        pad(box, 10, 9, 10)
-        list(box, 6)
+        pad(box, 8, 6, 8)
+        list(box, 4)
         label(box, {
             Size = UDim2.new(1, 0, 0, 16), Text = string.upper(name), TextColor3 = THEME.dim,
-            Font = Enum.Font.GothamBold, TextSize = 10,
+            Font = Enum.Font.Code, TextSize = 10,
         }, row)
         row("Frame", box, { Size = UDim2.new(1, 0, 0, 1), BorderSizePixel = 0, BackgroundColor3 = THEME.line })
         return box
@@ -2185,13 +2718,14 @@ do
 
     -- labelled switch
     local function check(parent, id, name, get, set, reserve)
-        local line = blank(parent, 22)
+        local line = blank(parent, 18)
         local hit = button(line, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 })
         local text = label(hit, { Size = UDim2.new(1, -(36 + (reserve or 0)), 1, 0), Text = name, TextTruncate = Enum.TextTruncate.AtEnd })
         local pill = round(frame(hit, {
-            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.fromScale(1, 0.5), Size = UDim2.fromOffset(30, 16),
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -1, 0.5, 0), Size = UDim2.fromOffset(12, 12),
         }), 8)
-        local knob = round(frame(pill, { Position = UDim2.fromOffset(2, 2), Size = UDim2.fromOffset(12, 12) }), 6)
+        outline(pill)
+        local knob = frame(pill, { Position = UDim2.fromOffset(2, 2), Size = UDim2.fromOffset(8, 8) })
         local shown = nil
         painter(function()
             local on = get() == true
@@ -2199,11 +2733,9 @@ do
             if state == shown then return end
             shown = state
             text.TextColor3 = on and THEME.text or THEME.dim
-            tween(pill, { BackgroundColor3 = on and ui.accent or THEME.field })
-            tween(knob, {
-                Position = UDim2.fromOffset(on and 16 or 2, 2),
-                BackgroundColor3 = on and onAccent() or THEME.dim,
-            })
+            pill.BackgroundColor3 = THEME.field
+            knob.BackgroundColor3 = ui.accent
+            knob.Visible = on
         end)
         hit.Activated:Connect(function() set(not get()) end)
         controls[id] = { get = get, set = function(v) if type(v) == "boolean" then set(v) end end }
@@ -2252,7 +2784,7 @@ do
         local bind = { key = nil, hold = false }
         binds[flag] = bind
         local chip = round(button(line, {
-            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -36, 0.5, 0), Size = UDim2.fromOffset(42, 16),
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -20, 0.5, 0), Size = UDim2.fromOffset(40, 14),
             TextSize = 9, TextTruncate = Enum.TextTruncate.AtEnd,
         }), 4)
         local waiting = false
@@ -2284,7 +2816,7 @@ do
 
     -- gradient: optional function returning a ColorSequence painted on the track (color picker)
     local function slider(parent, id, name, target, field, min, max, decimals, suffix, changed, gradient)
-        local line = blank(parent, 32)
+        local line = blank(parent, 28)
         label(line, { Size = UDim2.new(0.65, 0, 0, 16), Text = name })
         local value = label(line, {
             Position = UDim2.fromScale(0.65, 0), Size = UDim2.new(0.35, 0, 0, 16),
@@ -2297,7 +2829,7 @@ do
         }), 3)
         local fill = round(frame(track, { BackgroundTransparency = gradient and 1 or 0 }), 3)
         round(frame(fill, {
-            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(1, 0.5), Size = UDim2.fromOffset(11, 11),
+            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(1, 0.5), Size = UDim2.fromOffset(4, 11),
             BackgroundColor3 = Color3.new(1, 1, 1),
         }), 6)
         local colors = gradient and make("UIGradient", track, {})
@@ -2496,10 +3028,18 @@ do
     box = section(left, "ACCURACY")
     feature(box, "norecoil", "no recoil")
     feature(box, "nospread", "no spread")
+    feature(box, "autoscope", "auto scope")
     slider(box, "aim.mindmg", "min damage", SETTINGS, "minDamage", 0, 100, 0, " hp")
 
     box = section(right, "WEAPON")
     slider(box, "aim.interval", "shot interval", NOIR_CFG.autoshoot, "interval", 0.05, 0.5, 2, "s")
+
+    box = section(right, "ANTI AIM")
+    feature(box, "antiaim", "anti aim")
+    choice(box, "aa.mode", "yaw", NOIR_AA, "mode", { "back", "spin", "jitter" })
+    slider(box, "aa.speed", "spin speed", NOIR_AA, "speed", 90, 1440, 0, " deg/s")
+    check(box, "aa.pitch", "pitch down", function() return NOIR_AA.pitchDown end,
+        function(v) NOIR_AA.pitchDown = v repaint() end)
 
     left, right = tab("trigger")
     box = section(left, "TRIGGER BOT")
@@ -2520,6 +3060,12 @@ do
     feature(box, "noflash", "anti flash")
     feature(box, "nosmoke", "anti smoke")
 
+    box = section(right, "VIEWMODEL")
+    feature(box, "viewmodel", "offset")
+    slider(box, "vm.x", "x", NOIR_VM, "x", -2, 2, 1, " st")
+    slider(box, "vm.y", "y", NOIR_VM, "y", -2, 2, 1, " st")
+    slider(box, "vm.z", "z", NOIR_VM, "z", -2, 2, 1, " st")
+
     left, right = tab("world")
     box = section(left, "CAMERA")
     feature(box, "fov", "custom fov")
@@ -2533,6 +3079,8 @@ do
     left, right = tab("misc")
     box = section(left, "MOVEMENT")
     feature(box, "bhop", "bhop")
+    feature(box, "autostrafe", "auto strafe")
+    feature(box, "edgejump", "edge jump")
     box = section(left, "WEAPON")
     feature(box, "reload", "auto reload")
     slider(box, "reload.min", "reload below", NOIR_CFG.reload, "minRounds", 1, 10, 0)
@@ -2552,6 +3100,190 @@ do
     for _, item in { { "he", "HE grenade" }, { "flash", "flashbang" }, { "smoke", "smoke grenade" }, { "molotov", "molotov" }, { "zeus", "zeus" } } do
         local key = item[1]
         check(box, "buy." .. key, item[2], function() return buy[key] end, function(v) buy[key] = v repaint() end)
+    end
+
+    box = section(right, "EXTRA")
+    feature(box, "slowwalk", "slow walk")
+    feature(box, "hitmarker", "hit marker")
+    feature(box, "hitsound", "hit sound")
+    feature(box, "hitlog", "hit log")
+
+    box = section(right, "MELEE")
+    feature(box, "knifebot", "knife bot")
+    feature(box, "knifeheavy", "heavy swing")
+    slider(box, "melee.knife", "knife range", globals.NoirMelee.config, "knifeRange", 2, 5, 1, " st")
+    feature(box, "zeusbot", "zeus bot")
+    slider(box, "melee.zeus", "zeus range", globals.NoirMelee.config, "zeusRange", 5, 13.5, 1, " st")
+
+    left, right = tab("skins")
+    do
+        local api = globals.NoirSkins
+        local cfg = api.config
+        local draft = { team = "both", filter = "",
+            knife = "Stock", knifeSkin = "Stock", knifeWear = 0, knifeStat = false, knifeTag = "",
+            glove = "Stock", gloveSkin = "Stock", gloveWear = 0,
+            gun = nil, gunSkin = "Stock", gunWear = 0, gunStat = false, gunTag = "" }
+        local lists = {} -- draft skin field -> { refresh, names, images, weapon }
+
+        local function textbox(parent, placeholder, changed)
+            local box = row("TextBox", parent, {
+                Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = THEME.field, BorderSizePixel = 0,
+                TextColor3 = THEME.text, PlaceholderColor3 = THEME.dim, Font = Enum.Font.Code, TextSize = 11,
+                Text = "", PlaceholderText = placeholder, ClearTextOnFocus = false,
+            })
+            box:GetPropertyChangedSignal("Text"):Connect(function() changed(box.Text) end)
+            return box
+        end
+
+        local function showList(field)
+            local item = lists[field]
+            local shown, query = {}, string.lower(draft.filter)
+            for _, name in item.names do
+                if name == "Stock" or query == "" or string.find(string.lower(name), query, 1, true) then
+                    table.insert(shown, name)
+                end
+            end
+            item.refresh(shown)
+        end
+        local function setWeapon(field, weapon)
+            local item = lists[field]
+            item.weapon = weapon
+            item.names, item.images = api.read(weapon)
+            showList(field)
+            repaint()
+        end
+
+        -- dropdown with a preview image under it
+        local function skinPicker(parent, field, weapon)
+            local refresh = choice(parent, nil, "skin", draft, field, {})
+            lists[field] = { refresh = refresh, names = { "Stock" }, images = {}, weapon = weapon }
+            local preview = row("ImageLabel", parent, {
+                Size = UDim2.new(1, 0, 0, 56), BackgroundColor3 = THEME.bg, BorderSizePixel = 0,
+                ScaleType = Enum.ScaleType.Fit,
+            })
+            painter(function()
+                local image = lists[field].images[draft[field]]
+                preview.Image = image or ""
+                preview.Visible = image ~= nil
+            end)
+        end
+        local function toggle(parent, field, name)
+            check(parent, "skins.draft." .. field, name, function() return draft[field] end,
+                function(v) draft[field] = v repaint() end)
+        end
+
+        -- write a section of the draft to the chosen team(s)
+        local function apply(write)
+            if draft.team ~= "ct" then write(cfg.t) end
+            if draft.team ~= "t" then write(cfg.ct) end
+            NOIR_FLAGS.skins = true
+            repaint()
+            task.delay(0.1, api.refresh)
+        end
+
+        local box = section(left, "SKIN CHANGER")
+        feature(box, "skins", "enable")
+        choice(box, nil, "apply to", draft, "team", { "both", "t", "ct" })
+        textbox(box, "filter skins...", function(text)
+            draft.filter = text
+            for field in lists do showList(field) end
+        end)
+        action(box, "reset all", function()
+            for _, side in { "t", "ct" } do
+                local fresh = api.newSet()
+                cfg[side].knife, cfg[side].glove = fresh.knife, fresh.glove
+                table.clear(cfg[side].guns)
+            end
+            task.delay(0.1, api.refresh)
+        end)
+
+        box = section(left, "KNIFE")
+        choice(box, nil, "model", draft, "knife", { "Stock", "Butterfly Knife", "Karambit", "M9 Bayonet",
+            "Flip Knife", "Gut Knife", "Skeleton Knife", "Stiletto Knife", "LightSaber" })
+        skinPicker(box, "knifeSkin", "Stock")
+        slider(box, nil, "wear", draft, "knifeWear", 0, 1, 3, "")
+        toggle(box, "knifeStat", "stattrak")
+        textbox(box, "name tag", function(text) draft.knifeTag = text end)
+        action(box, "apply knife", function()
+            apply(function(set)
+                set.knife = { name = draft.knife, skin = draft.knifeSkin, wear = draft.knifeWear,
+                    stat = draft.knifeStat, tag = draft.knifeTag }
+            end)
+        end)
+
+        box = section(right, "GLOVES")
+        choice(box, nil, "type", draft, "glove",
+            { "Stock", "Sports Gloves", "Driver Gloves", "Operator Gloves", "Hand Wraps" })
+        skinPicker(box, "gloveSkin", "Stock")
+        slider(box, nil, "wear", draft, "gloveWear", 0, 1, 3, "")
+        action(box, "apply gloves", function()
+            apply(function(set)
+                set.glove = { name = draft.glove, skin = draft.gloveSkin, wear = draft.gloveWear }
+            end)
+        end)
+
+        box = section(right, "GUN")
+        local caption
+        action(box, "take held gun", function()
+            local name = api.held()
+            if not name then return end
+            draft.gun, draft.gunSkin = name, "Stock"
+            setWeapon("gunSkin", name)
+        end)
+        caption = label(box, { Size = UDim2.new(1, 0, 0, 14), Text = "", TextColor3 = THEME.dim, TextSize = 10 }, row)
+        painter(function() caption.Text = draft.gun or "hold a gun, then tap the button" end)
+        skinPicker(box, "gunSkin", "Stock")
+        slider(box, nil, "wear", draft, "gunWear", 0, 1, 3, "")
+        toggle(box, "gunStat", "stattrak")
+        textbox(box, "name tag", function(text) draft.gunTag = text end)
+        action(box, "apply gun", function()
+            if not draft.gun then return end
+            apply(function(set)
+                set.guns[draft.gun] = { skin = draft.gunSkin, wear = draft.gunWear,
+                    stat = draft.gunStat, tag = draft.gunTag }
+            end)
+        end)
+
+        -- reload the skin list when the model changes
+        painter(function()
+            for field, model in { knifeSkin = draft.knife, gloveSkin = draft.glove } do
+                if lists[field] and lists[field].weapon ~= model then
+                    draft[field] = "Stock"
+                    lists[field].weapon = model
+                    task.defer(setWeapon, field, model)
+                end
+            end
+        end)
+
+        controls["skins.data"] = {
+            get = function() return cfg end,
+            set = function(v)
+                if type(v) ~= "table" then return end
+                for _, side in { "t", "ct" } do
+                    local saved, set = v[side], api.newSet()
+                    if type(saved) == "table" then
+                        for _, kind in { "knife", "glove" } do
+                            if type(saved[kind]) == "table" then
+                                for key, value in saved[kind] do
+                                    if type(value) == type(set[kind][key]) then set[kind][key] = value end
+                                end
+                            end
+                        end
+                        if type(saved.guns) == "table" then
+                            for name, gun in saved.guns do
+                                if type(gun) == "table" and type(gun.skin) == "string" then
+                                    set.guns[name] = { skin = gun.skin, wear = tonumber(gun.wear) or 0,
+                                        stat = gun.stat == true, tag = type(gun.tag) == "string" and gun.tag or "" }
+                                end
+                            end
+                        end
+                    end
+                    cfg[side].knife, cfg[side].glove = set.knife, set.glove
+                    table.clear(cfg[side].guns)
+                    for name, gun in set.guns do cfg[side].guns[name] = gun end
+                end
+            end,
+        }
     end
 
     left, right = tab("settings")
@@ -2593,7 +3325,7 @@ do
     end)
 
     local function unloadAll()
-        for _, name in { "NoirMenu", "NoirExtras", "NoirESP", "NoirBomb", "NoirTrigger", "NoirBhop", "NoirVision", "NoirReload" } do
+        for _, name in { "NoirMenu", "NoirExtras", "NoirESP", "NoirBomb", "NoirTrigger", "NoirBhop", "NoirVision", "NoirReload", "NoirSkins", "NoirHits", "NoirMelee", "NoirViewmodel" } do
             if globals[name] then pcall(globals[name].unload) end
         end
         if globals.bloxStrikeSilentAim then pcall(globals.bloxStrikeSilentAim.stop) end
@@ -2606,7 +3338,7 @@ do
         and type(isfolder) == "function" and type(makefolder) == "function"
     local nameBox = round(row("TextBox", box, {
         Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = THEME.bg, BorderSizePixel = 0, TextColor3 = THEME.text,
-        Font = Enum.Font.GothamMedium, TextSize = 11, Text = "default", PlaceholderText = "config name",
+        Font = Enum.Font.Code, TextSize = 11, Text = "default", PlaceholderText = "config name",
         ClearTextOnFocus = false,
     }), 6)
     outline(nameBox)
@@ -2660,7 +3392,7 @@ do
     action(box, "save", function() run("saved", save) end)
     local quickSave = round(button(window, {
         AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -230, 0, 10), Size = UDim2.fromOffset(64, 24),
-        Text = "Save", Font = Enum.Font.GothamBold, TextSize = 11,
+        Text = "Save", Font = Enum.Font.Code, TextSize = 11,
     }), 7)
     painter(function() quickSave.BackgroundColor3, quickSave.TextColor3 = ui.accent, onAccent() end)
     quickSave.Activated:Connect(function()
