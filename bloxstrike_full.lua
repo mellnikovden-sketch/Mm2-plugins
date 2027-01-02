@@ -1132,8 +1132,25 @@ task.spawn(function()
         if NOIR_FLAGS.slowwalk and walkBit then
             input.Buttons = bit32.bor(tonumber(input.Buttons) or 0, walkBit)
         end
+        -- knife and zeus swing: send the aim with the movement command (as shitaro does)
+        local swing, swinging = NOIR_ANCHOR.swing, false
+        if swing and swing.samples > 0 then
+            if os.clock() <= swing.expires then
+                local real = tonumber(input.LookYaw) or swing.yaw
+                input.LookYaw, input.VerticalLook = swing.yaw, swing.pitch
+                local delta = swing.yaw - real
+                if typeof(input.Move) == "Vector2" and math.abs(delta) > 1e-6 then
+                    local c, s, keys = math.cos(delta), math.sin(delta), input.Move
+                    input.Move = Vector2.new(keys.X * c - keys.Y * s, keys.X * s + keys.Y * c)
+                end
+                swing.samples -= 1
+                swinging = true
+            else
+                swing.samples = 0
+            end
+        end
         if NOIR_FLAGS.antiaim then
-            antiAim(self, input) -- VERIFY: watch a second account
+            if not swinging then antiAim(self, input) end -- VERIFY: watch a second account
         elseif jointsOwner then
             relax()
             joints, jointsOwner = nil, nil
@@ -1514,7 +1531,9 @@ end
 
 local function createBullet(bullet: any, aimingOptions: any, isAiming: any, predicted: any): any
 	local ok, redirected = pcall(redirectBullet, bullet, predicted)
-	return originalCreate(bullet, aimingOptions, isAiming, if ok then redirected else predicted)
+	local packet = originalCreate(bullet, aimingOptions, isAiming, if ok then redirected else predicted)
+	if globals.NoirThird then pcall(globals.NoirThird.shot, packet) end
+	return packet
 end
 
 local function sendShot(message: any): any
@@ -2612,103 +2631,273 @@ do
 end
 -- ===== end of Noir Hits =====
 
--- ===== Noir Melee: knife bot and zeus bot =====
+-- ===== Noir Melee: knife bot and zeus bot (ported from shitaro) =====
 do
     -- Stop: getgenv().NoirMelee.unload()
     if globals.NoirMelee then globals.NoirMelee.unload() end
 
-    local Players = game:GetService("Players")       -- OK
-    local RunService = game:GetService("RunService") -- OK
-    local config = { knifeRange = 3.5, zeusRange = 12 } -- studs
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.CollisionGroup = "Bullet"
+    local function install() -- own function: keeps the chunk under the local limit
+        local Players = game:GetService("Players")       -- OK
+        local RunService = game:GetService("RunService") -- OK
+        local config = { knifeRange = 3.5, zeusRange = 12 } -- studs
 
-    local function nearest(origin, range)
-        local myTeam = localPlayer:GetAttribute("Team")
-        local deathmatch = workspace:GetAttribute("Gamemode") == "Deathmatch"
-        local best, bestDistance = nil, range
-        local function consider(model, owner)
-            if not model or owner == localPlayer then return end
-            if owner:GetAttribute("Team") == myTeam and not deathmatch then return end
-            if model:GetAttribute("Dead") == true or (tonumber(owner:GetAttribute("Health")) or 1) <= 0 then return end
-            local part = model:FindFirstChild("UpperTorso") or model.PrimaryPart
-            if not part then return end
-            local distance = (part.Position - origin).Magnitude
-            if distance <= bestDistance then best, bestDistance = part, distance end
+        -- the server takes the aim of a swing from the movement command: Noir Input writes this in
+        local swing = { samples = 0, expires = 0, yaw = 0, pitch = 0 }
+        NOIR_ANCHOR.swing = swing
+
+        local knifeParams = RaycastParams.new()
+        knifeParams.FilterType = Enum.RaycastFilterType.Exclude
+        knifeParams.IgnoreWater = true
+        local zeusParams = RaycastParams.new()
+        zeusParams.FilterType = Enum.RaycastFilterType.Exclude
+        zeusParams.IgnoreWater = true
+        zeusParams.CollisionGroup = "Bullet"
+
+        local function optional(...)
+            local node = ReplicatedStorage
+            for _, part in { ... } do
+                node = node:WaitForChild(part, 5)
+                if not node then return nil end
+            end
+            local good, value = pcall(require, node)
+            return good and value or nil
         end
-        for _, player in Players:GetPlayers() do consider(player.Character, player) end
-        local characters = workspace:FindFirstChild("Characters")
-        if characters then
-            for _, model in characters:GetDescendants() do
-                if model:IsA("Model") and model:GetAttribute("Bot") == true then consider(model, model) end
+        local inventory = optional("Controllers", "InventoryController")   -- OK
+        local rayIgnore = optional("Components", "Common", "GetRayIgnore") -- OK
+        local timings = optional("Components", "Common", "WeaponTimings")  -- OK: used by shitaro
+        if not inventory then
+            warn("[NoirMelee] InventoryController not found")
+            return
+        end
+
+        -- weapon.shoot must run as a game thread (identity 2)
+        local getIdentity = getthreadidentity or getidentity
+        local setIdentity = setthreadidentity or setidentity
+        local function plain(callback, ...)
+            if type(setIdentity) ~= "function" then return pcall(callback, ...) end
+            local previous = nil
+            if type(getIdentity) == "function" then
+                local good, value = pcall(getIdentity)
+                if good and type(value) == "number" then previous = value end
+            end
+            pcall(setIdentity, 2)
+            local result = table.pack(pcall(callback, ...))
+            if previous then pcall(setIdentity, previous) end
+            return table.unpack(result, 1, result.n)
+        end
+
+        -- fire rate limit
+        local lastShot, lastAny = setmetatable({}, { __mode = "k" }), 0
+        local function interval(properties)
+            local least = 0.05
+            if type(properties) ~= "table" then return least end
+            if type(timings) == "table" and type(timings.MinShotInterval) == "function" then
+                local good, value = pcall(timings.MinShotInterval, properties)
+                if good and type(value) == "number" and value > least and value < math.huge then least = value end
+            end
+            local rate = tonumber(properties.FireRate)
+            if rate and rate > least then least = rate end
+            local modes = properties.FireModes
+            if type(modes) == "table" then
+                for _, name in { "Primary", "Secondary" } do
+                    local mode = modes[name]
+                    local value = type(mode) == "table" and tonumber(mode.FireRate)
+                    if value and value > 0 and value < least then least = value end
+                end
+            end
+            return math.max(least, 0.05)
+        end
+        local function ready(weapon)
+            local last = math.max(lastShot[weapon] or 0, lastAny)
+            return os.clock() - last >= interval(weapon.Properties)
+        end
+
+        -- alive character in the world, or nil
+        local function living(character)
+            if not character or not character:IsDescendantOf(workspace) then return nil end
+            if character:GetAttribute("Dead") ~= false then return nil end
+            local health = character:GetAttribute("Health")
+            if type(health) ~= "number" or health <= 0 then return nil end
+            return character
+        end
+        local function hostile(owner)
+            if owner == localPlayer then return false end
+            if workspace:GetAttribute("Gamemode") == "Deathmatch" then return true end
+            local mine, theirs = localPlayer:GetAttribute("Team"), owner:GetAttribute("Team")
+            if mine ~= "Counter-Terrorists" and mine ~= "Terrorists" then return false end
+            if theirs ~= "Counter-Terrorists" and theirs ~= "Terrorists" then return false end
+            return mine ~= theirs
+        end
+        local function enemies() -- players and bots
+            local list = {}
+            for _, player in Players:GetPlayers() do
+                local character = hostile(player) and living(player.Character)
+                if character then table.insert(list, character) end
+            end
+            local characters = workspace:FindFirstChild("Characters")
+            if characters then
+                for _, model in characters:GetDescendants() do
+                    if model:IsA("Model") and model:GetAttribute("Bot") == true and hostile(model) and living(model) then
+                        table.insert(list, model)
+                    end
+                end
+            end
+            return list
+        end
+
+        local function ignoreList(own, camera, target)
+            local list = {}
+            if own then table.insert(list, own) end
+            if camera then table.insert(list, camera) end
+            local debris = workspace:FindFirstChild("Debris")
+            if debris then table.insert(list, debris) end
+            for _, player in Players:GetPlayers() do
+                local character = player.Character
+                if character and character ~= target then table.insert(list, character) end
+            end
+            return list
+        end
+
+        -- where the shot starts: the head when the camera is away from it (third person)
+        local function eye(camera)
+            local size = camera.ViewportSize
+            local center = camera:ViewportPointToRay(size.X * 0.5, size.Y * 0.5).Origin
+            local character = localPlayer.Character
+            if not character then return center end
+            local part = character:FindFirstChild("CameraPart")
+            if not (part and part:IsA("BasePart")) then part = character:FindFirstChild("Head") end
+            local position = nil
+            if part and part:IsA("BasePart") then
+                position = part.Position
+            else
+                local root = character:FindFirstChild("HumanoidRootPart")
+                if root and root:IsA("BasePart") then position = root.Position + Vector3.new(0, 1.6, 0) end
+            end
+            if position and (position - center).Magnitude > 1 then return position end
+            return center
+        end
+
+        -- look at the target, fire once, look back
+        local function toward(weapon, origin, point, ...)
+            local camera = workspace.CurrentCamera
+            if not camera or (point - origin).Magnitude <= 1e-4 or not ready(weapon) then return end
+            local old, aim = camera.CFrame, CFrame.lookAt(origin, point)
+            local _, yaw = aim:ToEulerAnglesYXZ()
+            swing.yaw, swing.pitch = yaw, math.clamp(aim.LookVector.Y, -1, 1)
+            swing.expires, swing.samples = os.clock() + 0.12, 4
+            camera.CFrame = aim
+            local good, err = plain(weapon.shoot, weapon, ...)
+            camera.CFrame = old
+            if good then
+                lastShot[weapon], lastAny = os.clock(), os.clock()
+            else
+                swing.expires, swing.samples = 0, 0
+                error(err, 0)
             end
         end
-        return best
-    end
 
-    local ok, inventory, rayIgnore = pcall(function()
-        return require(ReplicatedStorage.Controllers.InventoryController), -- OK
-            require(ReplicatedStorage.Components.Common.GetRayIgnore)     -- OK
-    end)
-    local nextSwing = 0
-
-    local function step()
-        local now = os.clock()
-        if now < nextSwing or localPlayer:GetAttribute("Dead") == true then return end
-        local weapon = inventory.peekCurrentEquippedForMovement()
-        local props = weapon and weapon.Properties
-        if not props or weapon.IsDestroyed or weapon.IsShooting or type(weapon.shoot) ~= "function" then return end
-
-        local knife = NOIR_FLAGS.knifebot and props.Class == "Melee"
-        local zeus = NOIR_FLAGS.zeusbot and weapon.Name == "Zeus x27" and (tonumber(weapon.Rounds) or 1) > 0
-        if not knife and not zeus then return end
-
-        local camera = workspace.CurrentCamera
-        if not camera then return end
-        local origin = camera.CFrame.Position
-        local target = nearest(origin, knife and config.knifeRange + 1.5 or config.zeusRange)
-        if not target then return end
-
-        params.FilterDescendantsInstances = rayIgnore()
-        local hit = workspace:Raycast(origin, target.Position - origin, params) -- OK
-        if hit and not hit.Instance:IsDescendantOf(target.Parent) then return end
-
-        nextSwing = now + (knife and NOIR_FLAGS.knifeheavy and 1.1 or 0.5)
-        -- turn the camera for the swing only, then put it back
-        local old = camera.CFrame
-        camera.CFrame = CFrame.lookAt(origin, target.Position)
-        local good, err
-        if knife and NOIR_FLAGS.knifeheavy then
-            good, err = pcall(weapon.shoot, weapon, "Secondary") -- OK: used by shitaro
-        else
-            good, err = pcall(weapon.shoot, weapon)
+        -- true when we are behind the target
+        local function behind(own, target)
+            local mine = own.PrimaryPart or own:FindFirstChild("HumanoidRootPart")
+            local theirs = target.PrimaryPart or target:FindFirstChild("HumanoidRootPart")
+            if not mine or not theirs then return false end
+            local dot = theirs.CFrame.LookVector:Dot((mine.Position - theirs.Position).Unit)
+            return math.deg(math.acos(math.clamp(dot, -1, 1))) > 100
         end
-        camera.CFrame = old
-        if not good then error(err) end
-    end
 
-    local connection = nil
-    if ok then
-        connection = RunService.Heartbeat:Connect(function()
-            if not (NOIR_FLAGS.knifebot or NOIR_FLAGS.zeusbot) then return end
-            local good, err = pcall(step)
+        local function knife(weapon)
+            if weapon.Properties.Class ~= "Melee" or weapon.IsShooting then return end
+            if weapon.WeaponEquippedTick and tick() - weapon.WeaponEquippedTick <= 1 then return end
+            local own = living(localPlayer.Character)
+            if not own or not own.PrimaryPart then return end
+            local head = own:FindFirstChild("Head") or own.PrimaryPart
+
+            local length = tonumber(weapon.Properties.Range) or 3
+            local limit = math.clamp(tonumber(config.knifeRange) or 3.5, 2, 5)
+            local good, ignored = false, nil
+            if type(rayIgnore) == "function" then good, ignored = pcall(rayIgnore) end
+            knifeParams.FilterDescendantsInstances = good and type(ignored) == "table" and ignored
+                or ignoreList(own, workspace.CurrentCamera)
+
+            local best, bestPart, bestDistance = nil, nil, nil
+            for _, target in enemies() do
+                local part = target:FindFirstChild("Head") or target:FindFirstChild("UpperTorso") or target.PrimaryPart
+                if part then
+                    local offset = part.Position - head.Position
+                    local distance = offset.Magnitude
+                    if distance > 0.05 and distance <= limit and (not bestDistance or distance < bestDistance) then
+                        local reach = offset.Unit * length
+                        local hit = workspace:Raycast(head.Position, reach, knifeParams)
+                            or workspace:Spherecast(head.Position, 1.5, reach, knifeParams) -- OK: used by shitaro
+                        if hit and hit.Instance and hit.Instance:IsDescendantOf(target) then
+                            best, bestPart, bestDistance = target, part, distance
+                        end
+                    end
+                end
+            end
+            if not best then return end
+            toward(weapon, head.Position, bestPart.Position,
+                NOIR_FLAGS.knifeheavy == true and behind(own, best)) -- true = heavy stab, only in the back
+        end
+
+        local function zeus(weapon)
+            if weapon.Name ~= "Zeus x27" or weapon.IsShooting or weapon.IsReloading then return end
+            if type(weapon.Rounds) == "number" and weapon.Rounds <= 0 then return end
+            local own = living(localPlayer.Character)
+            local camera = workspace.CurrentCamera
+            if not own or not own.PrimaryPart or not camera then return end
+
+            local range = math.clamp(tonumber(config.zeusRange) or 12, 5, 13.5)
+            local origin = eye(camera)
+            local best, bestDistance = nil, nil
+            for _, target in enemies() do
+                local root = target:FindFirstChild("HumanoidRootPart")
+                if root then
+                    local distance = (root.Position - origin).Magnitude
+                    if distance <= range and (not bestDistance or distance < bestDistance) then
+                        best, bestDistance = target, distance
+                    end
+                end
+            end
+            if not best then return end
+            local part = best:FindFirstChild("Head") or best:FindFirstChild("UpperTorso") or best.PrimaryPart
+            if not part then return end
+            local offset = part.Position - origin
+            if offset.Magnitude < 0.5 or offset.Magnitude > range then return end
+            zeusParams.FilterDescendantsInstances = ignoreList(own, camera, best)
+            local hit = workspace:Raycast(origin, offset, zeusParams) -- OK
+            if hit and hit.Instance and not hit.Instance:IsDescendantOf(best) then return end
+            toward(weapon, origin, part.Position)
+        end
+
+        local pausedUntil = 0
+        local connection = RunService.Heartbeat:Connect(function()
+            if not (NOIR_FLAGS.knifebot or NOIR_FLAGS.zeusbot) or os.clock() < pausedUntil then return end
+            local good, err = pcall(function()
+                local weapon = inventory.peekCurrentEquippedForMovement()
+                if not weapon or weapon.IsDestroyed or not weapon.Properties or type(weapon.shoot) ~= "function" then return end
+                if NOIR_FLAGS.knifebot then knife(weapon) end
+                if NOIR_FLAGS.zeusbot then zeus(weapon) end
+            end)
             if not good then
-                nextSwing = os.clock() + 1
+                pausedUntil = os.clock() + 1
                 warn("[NoirMelee]", err)
             end
         end)
-    else
-        warn("[NoirMelee] modules not found:", inventory)
-    end
 
-    globals.NoirMelee = {
-        config = config,
-        unload = function()
-            if connection then connection:Disconnect() end
-            globals.NoirMelee = nil
-        end,
-    }
+        globals.NoirMelee = {
+            config = config,
+            unload = function()
+                connection:Disconnect()
+                swing.samples = 0
+                globals.NoirMelee = nil
+            end,
+        }
+    end
+    install()
+    -- the menu reads config even when the game modules are missing
+    globals.NoirMelee = globals.NoirMelee
+        or { config = { knifeRange = 3.5, zeusRange = 12 }, unload = function() globals.NoirMelee = nil end }
 end
 -- ===== end of Noir Melee =====
 
@@ -3404,240 +3593,883 @@ do
 end
 -- ===== end of Noir Grenades =====
 
--- ===== Noir Third Person: camera behind you (logic from shitaro) =====
+-- ===== Noir Third Person: shitaro's third person, copied line for line =====
+-- The blocks marked "shitaro" are its own code; the rest only gives them the names they expect.
 do
     -- Stop: getgenv().NoirThird.unload()
     if globals.NoirThird then globals.NoirThird.unload() end
 
-    local RunService = game:GetService("RunService")   -- OK
-    local HttpService = game:GetService("HttpService") -- OK
+    local function install() -- own function: keeps the chunk under the local limit
+        local RunService = game:GetService("RunService")   -- OK
+        local HttpService = game:GetService("HttpService") -- OK
 
-    local function library(...)
-        local node = ReplicatedStorage
-        for _, part in { ... } do
-            node = node:WaitForChild(part, 5)
-            if not node then return nil end
-        end
-        local good, value = pcall(require, node)
-        return good and value or nil
-    end
-    local controller = library("Controllers", "CameraController") -- OK
-    -- draws the gun on a third person body
-    local models = library("Controllers", "Observers", "Players", "Components", "CreateWeaponModel") -- OK: used by shitaro
-    local canDress = type(models) == "table" and type(rawget(models, "ClearPlayerCache")) == "function"
-
-    -- the game switches perspective itself (respawn, round start): keep it in third person
-    local revert = noirHook(controller, "setPerspective", function(original, ...)
-        if NOIR_FLAGS.thirdperson then
-            local _, extra = ...
-            return original(false, extra, NOIR_CFG.world.thirdDistance)
-        end
-        return original(...)
-    end)
-    if not revert then warn("[NoirThird] cannot hook setPerspective") end
-
-    local resolver = library("Components", "Common", "CharacterResolver") -- OK: used by shitaro
-    local function avatar()
-        local character = nil
-        if type(resolver) == "table" and type(resolver.getPlayerCharacter) == "function" then
-            local good, found = pcall(resolver.getPlayerCharacter, localPlayer)
-            if good and typeof(found) == "Instance" then character = found end
-        end
-        character = character or localPlayer.Character
-        if character and character.Parent and character:GetAttribute("Dead") ~= true then return character end
-        return nil
-    end
-
-    local function zoom(distance, mode)
-        if localPlayer.CameraMaxZoomDistance ~= distance or localPlayer.CameraMinZoomDistance ~= distance then
-            localPlayer.CameraMaxZoomDistance = distance
-            localPlayer.CameraMinZoomDistance = distance
-        end
-        if localPlayer.CameraMode ~= mode then localPlayer.CameraMode = mode end
-    end
-
-    local function decode(raw)
-        if type(raw) ~= "string" or raw == "" then return nil end
-        local good, data = pcall(HttpService.JSONDecode, HttpService, raw)
-        return good and type(data) == "table" and data or nil
-    end
-
-    local dressed, dressedKey, dressedSuppressed, warned = nil, nil, false, false
-    local function undress()
-        if not dressed then return end
-        dressed, dressedKey = nil, nil
-        pcall(models.ClearPlayerCache, localPlayer)
-    end
-    local function dress(character)
-        if not canDress then return end
-        local function holsters() -- bomb and defuse kit on the body
-            for _, name in { "RefreshBombHolster", "RefreshObjectiveKitHolster" } do
-                local refresh = rawget(models, name)
-                if type(refresh) == "function" then task.spawn(pcall, refresh, localPlayer) end -- OK: used by shitaro
+        local function library(...)
+            local node = ReplicatedStorage
+            for _, part in { ... } do
+                node = node:WaitForChild(part, 5)
+                if not node then return nil end
             end
+            local good, value = pcall(require, node)
+            return good and value or nil
         end
-        local item = decode(localPlayer:GetAttribute("CurrentEquipped"))
-        if not item then
-            if dressed then
-                undress()
-                holsters()
-            end
-            return
-        end
-        -- rebuild only when the item changes, ammo updates the same attribute
-        local parts = { tostring(item.Identifier), tostring(item.Name), tostring(item.Skin),
-            tostring(item.Float), tostring(item.StatTrack), tostring(item.NameTag),
-            tostring(localPlayer:GetAttribute("HasDefuseKit")),
-            tostring(localPlayer:GetAttribute("Team")) }
-        for _, slot in { 1, 2, 3, 5 } do
-            local stored = decode(localPlayer:GetAttribute("Slot" .. slot))
-            table.insert(parts, tostring(stored and stored.Identifier)) -- ids only: ammo must not rebuild
-        end
-        local key = table.concat(parts, "|")
-        local suppressed = item.IsSuppressed == true
-        if dressed == character and dressedKey == key then
-            if suppressed == dressedSuppressed then return end
-            dressedSuppressed = suppressed
-            local refresh = rawget(models, "RefreshSuppressorState")
-            if type(refresh) == "function" then
-                local good, done = pcall(refresh, localPlayer, item) -- OK: used by shitaro
-                if good and done then return end
-            end
-        end
-        dressed, dressedKey, dressedSuppressed = character, key, suppressed
-        local slots = {}
-        for index = 1, 3 do slots[index] = decode(localPlayer:GetAttribute("Slot" .. index)) end
-        task.spawn(function()
-            local good, err = pcall(models, localPlayer, item, slots)
-            if not good and not warned then
-                warned = true
-                warn("[NoirThird] weapon model:", err)
-            end
-        end)
-    end
 
-    local shownOn, shownDistance = false, nil
-    local function camera(on) -- only while alive and looking at our own body
-        local character, view = localPlayer.Character, workspace.CurrentCamera
-        if not character or not view or character:GetAttribute("Dead") == true
-            or localPlayer:GetAttribute("IsSpectating") == true or view.CameraType ~= Enum.CameraType.Custom then return end
-        local subject = view.CameraSubject
-        if typeof(subject) ~= "Instance" or not subject:IsDescendantOf(character) then return end
-        if on then
-            zoom(math.max(tonumber(NOIR_CFG.world.thirdDistance) or 10, 0.5), Enum.CameraMode.Classic)
-        else
-            zoom(0.5, Enum.CameraMode.LockFirstPerson)
-        end
-    end
+        local modules = {
+            weapon = library("Components", "Weapon"),
+            camera = library("Controllers", "CameraController"),
+            inventory = library("Controllers", "InventoryController"),
+            char_resolver = library("Components", "Common", "CharacterResolver"),
+            remotes = library("Database", "Security", "Remotes"),
+            tracer_fx = library("Components", "Common", "VFXLibary", "CreateTracer"),
+            vm_flash = library("Components", "Common", "VFXLibary", "CreateMuzzleFlash", "Camera"),
+            emit_fx = library("Components", "Common", "VFXLibary", "CreateMuzzleFlash", "EmitParticles"),
+            tp_model = library("Controllers", "Observers", "Players", "Components", "CreateWeaponModel"),
+        }
 
-    local connection = RunService.Heartbeat:Connect(function()
-        local on = NOIR_FLAGS.thirdperson == true
-        local distance = NOIR_CFG.world.thirdDistance
-        if on ~= shownOn or (on and distance ~= shownDistance) then
-            shownOn, shownDistance = on, distance
-            camera(on)
+        -- game modules must run as a game thread (identity 2), not as the executor
+        local getIdentity = getthreadidentity or getidentity
+        local setIdentity = setthreadidentity or setidentity
+        local ownIdentity = nil
+        if type(getIdentity) == "function" then
+            local good, value = pcall(getIdentity)
+            if good and type(value) == "number" then ownIdentity = value end
         end
-        local character = on and avatar() or nil
-        if character then
-            dress(character)
-        else
-            undress()
+        local function plain(callback, ...)
+            if type(setIdentity) ~= "function" then return pcall(callback, ...) end
+            local previous = ownIdentity
+            if type(getIdentity) == "function" then
+                local good, value = pcall(getIdentity)
+                if good and type(value) == "number" then previous = value end
+            end
+            pcall(setIdentity, 2)
+            local result = table.pack(pcall(callback, ...))
+            if previous then pcall(setIdentity, previous) end
+            return table.unpack(result, 1, result.n)
         end
-    end)
 
-    -- muzzle of the gun on the third person body
-    local function muzzle(name)
-        if not NOIR_FLAGS.thirdperson or not dressed then return nil end
-        local node = dressed
-        for _, child in { "WeaponModel", "Equipped", "Interactables" } do
-            node = node and node:FindFirstChild(child)
+        local services = {
+            lp = localPlayer,
+            http = HttpService,
+            workspace = workspace,
+            getups = getupvalues or debug and debug.getupvalues,
+            plain = plain,
+        }
+
+        local settings = setmetatable({}, { __index = function(_, key)
+            if key == "third" then return NOIR_FLAGS.thirdperson == true end
+            if key == "third_dist" then return NOIR_CFG.world.thirdDistance end
+            return nil
+        end })
+
+        -- hooks and their undo, as shitaro keeps them
+        local undo, adopted = {}, {}
+        local supervisor = { shared = { fields = {} } }
+        function supervisor.adopt(item)
+            if item then table.insert(adopted, item) end
+            return item
         end
-        if not node then return nil end
-        if not name then
-            local good, weapon = pcall(function()
-                return require(ReplicatedStorage.Controllers.InventoryController).peekCurrentEquippedForMovement()
+        function supervisor.teardown(callback)
+            table.insert(undo, callback)
+            return callback
+        end
+        function supervisor.upvalue(target, index, value)
+            local getter = getupvalues or debug and debug.getupvalues
+            local setter = setupvalue or debug and debug.setupvalue
+            if type(getter) ~= "function" or type(setter) ~= "function" then return false end
+            local good, list = pcall(getter, target)
+            if not good or type(list) ~= "table" then return false end
+            local previous = list[index]
+            if not pcall(setter, target, index, value) then return false end
+            table.insert(undo, function()
+                local again, current = pcall(getter, target)
+                if again and type(current) == "table" and current[index] == value then
+                    pcall(setter, target, index, previous)
+                end
             end)
-            local properties = good and type(weapon) == "table" and weapon.Properties
-            if properties and properties.ShootingOptions == "Dual" then
-                name = weapon.ShootingHand == "Left" and "MuzzlePartL" or "MuzzlePartR"
+            return true
+        end
+        function supervisor.field(target, key, make)
+            local original = target[key]
+            if original == nil then return nil end
+            local replacement = make(original)
+            local function write(value)
+                local unlocked = false
+                if type(setreadonly) == "function" and type(isreadonly) == "function" then
+                    local good, locked = pcall(isreadonly, target)
+                    if good and locked then unlocked = pcall(setreadonly, target, false) end
+                end
+                local good = pcall(function() target[key] = value end)
+                if unlocked then pcall(setreadonly, target, true) end
+                return good
             end
+            if type(replacement) == "function" and write(replacement) then
+                table.insert(undo, function()
+                    if target[key] == replacement then write(original) end
+                end)
+            end
+            return original
         end
-        local part = (name and node:FindFirstChild(name)) or node:FindFirstChild("MuzzlePart")
-        return part and part:IsA("BasePart") and part or nil
-    end
 
-    -- shoot() keeps its own reference to the viewmodel flash, so swap that upvalue (as shitaro does)
-    local undoFlash = nil
-    local serverFlash = false -- the server sends our own flash: then do not add a second one
-    pcall(function()
-        local remotes = library("Database", "Security", "Remotes") -- OK
-        local event = remotes.VFX.CreateCharacterMuzzleFlash       -- OK: used by shitaro
-        event.Listen(function(data)
-            if type(data) == "table" and data.UserId == localPlayer.UserId then serverFlash = true end
-        end)
-    end)
-    local flashOk, flashErr = pcall(function()
-        local flash = library("Components", "Common", "VFXLibary", "CreateMuzzleFlash", "Camera") -- OK: used by shitaro
-        local emit = library("Components", "Common", "VFXLibary", "CreateMuzzleFlash", "EmitParticles")
-        local weapon = library("Components", "Weapon")
-        local shoot = type(weapon) == "table" and rawget(weapon, "shoot")
-        local getter = getupvalues or debug.getupvalues
-        local setter = setupvalue or debug.setupvalue
-        if type(flash) ~= "function" or type(emit) ~= "function" or type(shoot) ~= "function" then
-            error("flash modules not found")
+        -- ---------- shitaro: third person module ----------
+        local third = (function()
+            local j, h, b, K = services, { world = settings }, supervisor, modules
+local S=h.world;
+local o=j.lp;
+local t=j.http;
+local G=j.workspace;
+local i=K.tp_model;
+local Y=K.char_resolver;
+local O=K.inventory;
+local T,x=K.remotes,K.vm_flash;
+local p=K.emit_fx;
+local A=Enum.CameraMode.LockFirstPerson;
+local M=Enum.CameraMode.Classic;
+local a=Enum.CameraType.Custom;
+local B=table.concat;
+local N=math.max;
+local I,R,n,E,d,w=type(i)=="table"and type(rawget(i,"ClearPlayerCache"))=="function",{},false,false,false;
+local P={};
+local function r(L)if type(L)~="string"then return nil;
+elseif  L==""then return nil;
+end;
+local Z,X=pcall(t.JSONDecode,t,L);
+if Z then
+    if type(X)=="table"then return X;
+end;
+end;
+return nil;
+end;
+local function t(L)if type(L)~="table"then return"";
+end;
+local Z={};
+for X,q in L,nil,nil do
+    local L=type(q)=="table"and q.Position or nil;
+    if type(L)=="table"then Z[X]=tostring(q.Sticker).."@"..tostring(L.Rotation)..","..tostring(L.X)..","..tostring(L.Y);
+else
+    Z[X]=tostring(type(q)=="table"and q.Sticker or q);
+end;
+end;
+return B(Z,";");
+end;
+local function L(Z)return B({tostring(Z.Identifier),tostring(Z.Name),tostring(Z.Skin),tostring(Z.Float),tostring(Z.StatTrack),tostring(Z.NameTag),t(Z.Stickers)},"|");
+end;
+local function t()local B={};
+for Z=1,3,1 do
+    local X=r(o:GetAttribute("Slot"..Z));
+    if X then
+        B[Z]=X;
+    end;
+end;
+return B;
+end;
+local function B()local Z;
+if type(Y)=="table"then if type(Y.getPlayerCharacter)=="function"then local X,q=pcall(Y.getPlayerCharacter,o);
+Z=if X then
+    if typeof(q)=="Instance"then q
+else
+    Z
+else
+    Z;
+else
+end;
+else
+end;
+Z=Z or o.Character;
+if Z then
+    if Z.Parent then
+        if Z:GetAttribute("Dead")~=true then
+            return Z;
+        end;
+    end;
+end;
+return nil;
+end;
+local Y=j.plain;
+local function Z(X,...)task.spawn(Y,X,...);
+end;
+local function X()if n then
+    n=false;
+    Y(i.ClearPlayerCache,o);
+end;
+table.clear(R);
+end;
+local function q(U)local z,J,y,f,k,g,Q=o:GetAttribute("CurrentEquipped"),o:GetAttribute("Slot1"),o:GetAttribute("Slot2"),o:GetAttribute("Slot3"),o:GetAttribute("Slot5"),o:GetAttribute("HasDefuseKit")==true or o:GetAttribute("HasRescueKit")==true,o:GetAttribute("Team");
+local c=U==R.char and J==R.s1 and y==R.s2 and f==R.s3 and k==R.s5 and g==R.kit and Q==R.team;
+if c then
+    if z==R.raw then
+        return;
+    end;
+end;
+R.char=U;
+R.raw=z;
+R.s1=J;
+R.s2=y;
+R.s3=f;
+R.s5=k;
+R.kit=g;
+R.team=Q;
+f=r(z);
+k,g=f and L(f)or nil,f~=nil and f.IsSuppressed==true;
+if c then
+    if n then
+        if k==R.sig then
+            if g==R.sup then
+                return;
+            end;
+            R.sup=g;
+            J,Q=Y(i.RefreshSuppressorState,o,f);
+            if J then
+                if Q then
+                    return;
+                end;
+            end;
+        end;
+    end;
+end;
+R.sig=k;
+R.sup=g;
+R.name=f and f.Name or nil;
+n=true;
+if f then
+    Z(i,o,f,t());
+else
+    Z(i.ClearPlayerCache,o);
+    Z(i.RefreshObjectiveKitHolster,o);
+    Z(i.RefreshBombHolster,o);
+end;
+end;
+local function t(i)local Y,r=o.Character,G.CurrentCamera;
+if Y then
+    if r then
+        if Y:GetAttribute("Dead")==true then
+            return;
+        elseif  o:GetAttribute("IsSpectating")==true then
+            return;
+        end;
+    else
+        return;
+    end;
+else
+    return;
+end;
+local G=r.CameraSubject;
+if r.CameraType~=a then
+    return;
+elseif  typeof(G)~="Instance"then return;
+elseif  not(G:IsDescendantOf(Y))then
+    return;
+end;
+G=i and N(tonumber(S.third_dist)or 10,0.5)or 0.5;
+if o.CameraMaxZoomDistance~=G then
+    o.CameraMaxZoomDistance=G;
+    o.CameraMinZoomDistance=G;
+elseif  o.CameraMinZoomDistance~=G then
+    o.CameraMaxZoomDistance=G;
+    o.CameraMinZoomDistance=G;
+end;
+G=i and M or A;
+if o.CameraMode~=G then
+    o.CameraMode=G;
+end;
+end;
+local function G()local i=type(O)=="table"and rawget(O,"peekCurrentEquippedForMovement")or nil;
+if type(i)~="function"then return"MuzzlePart";
+end;
+local Y,O=pcall(i);
+i=Y and type(O)=="table"and O.Properties or nil;
+if type(i)=="table"then if i.ShootingOptions=="Dual"then return O.ShootingHand=="Left"and"MuzzlePartL"or"MuzzlePartR";
+end;
+end;
+return"MuzzlePart";
+end;
+P.on=function()local i=n and S.third==true;
+return i;
+end;
+P.name=function()if n then
+    if S.third then
+        return R.name;
+    end;
+end;
+return nil;
+end;
+P.model=function()if n then
+    if not(S.third)then
+        return nil;
+    end;
+else
+    return nil;
+end;
+local i=R.char;
+local Y=i and(i:FindFirstChild("WeaponModel"));
+i=Y and(Y:FindFirstChild("Equipped"));
+if i then
+    if i:IsA("Model")then
+        return i;
+    end;
+end;
+return nil;
+end;
+P.muzzle=function(i)local Y=P.model();
+local O=Y and(Y:FindFirstChild("Interactables"));
+if not(O)then
+    return nil;
+end;
+Y=O:FindFirstChild(i or G());
+if Y then
+    if Y:IsA("BasePart")then
+        return Y;
+    end;
+end;
+Y=O:FindFirstChild("MuzzlePart");
+if Y then
+    if Y:IsA("BasePart")then
+        return Y;
+    end;
+end;
+return nil;
+end;
+P.step=function()local G=S.third==true;
+local i=G~=d or G and S.third_dist~=w;
+if i then
+    local Y;
+    Y,d=S.third_dist,G;
+    w=Y;
+    t(G);
+end;
+if not(I)then
+    return;
+end;
+i=G and B()or nil;
+if not i then
+    if n then
+        X();
+    elseif  next(R)~=nil then
+        X();
+    end;
+    return;
+end;
+q(i);
+end;
+h=K.weapon;
+K=type(h)=="table"and b.shared.fields[h]or nil;
+local G,i=K and K.shoot or(type(h)=="table"and rawget(h,"shoot")or nil),j.getups;
+if type(x)=="function"and type(p)=="function"and type(G)=="function"and type(i)=="function"then K,j=pcall(i,G);
+if K and type(j)=="table"then for h,Y in j,nil,nil do
+    if Y==x then
+        b.upvalue(G,h,function(j,h,...)if not(E)then
+            if n then
+                if S.third then
+                    if typeof(j)=="Instance"then if type(h)=="string"then local S=P.muzzle(j.Name);
+                    local Y=S and(S:FindFirstChild(h));
+                    if Y then
+                        pcall(p,Y);
+                    end;
+                end;
+            end;
+        end;
+    end;
+end;
+return x(j,h,...);
+end);
+break;
+end;
+end;
+end;
+end;
+i=type(T)=="table"and T.VFX or nil;
+G=type(i)=="table"and i.CreateCharacterMuzzleFlash or nil;
+if type(G)=="table"then if type(G.Listen)=="function"then K,T=pcall(G.Listen,function(j)if type(j)=="table"then if j.UserId==o.UserId then
+    E=true;
+end;
+end;
+end);
+if K then
+    if type(T)=="function"then b.adopt(T);
+end;
+end;
+end;
+end;
+b.teardown(function()if I then
+    X();
+end;
+if d then
+    d=false;
+    t(false);
+end;
+end);
+return P;
+        end)()
+
+        -- ---------- shitaro: the game switches perspective itself, keep it in third person ----------
+        do
+            local b, K, S, h = supervisor, modules, settings, nil
+h=K.camera;
+if type(h)=="table"then if type(h.setPerspective)=="function"then b.field(h,"setPerspective",function(K)return function(X,q,U)if S.third then
+    return K(false,q,S.third_dist);
+end;
+return K(X,q,U);
+end;
+end);
+end;
+end;
         end
-        for index, value in getter(shoot) do
-            if value == flash then
-                setter(shoot, index, function(model, name, ...)
-                    if not serverFlash and typeof(model) == "Instance" and type(name) == "string" then
-                        local part = muzzle(model.Name)
-                        local effect = part and part:FindFirstChild(name)
-                        if effect then pcall(emit, effect) end
+
+        -- ---------- shitaro: hide the first person arms and gun while in third person ----------
+        local syncViewmodel, restoreViewmodel = (function()
+            local b = table.clear
+            local i = workspace
+            local function trim(list, count)
+                for index = #list, count + 1, -1 do list[index] = nil end
+                return list
+            end
+            local function weak() return setmetatable({}, { __mode = "k" }) end
+            local h, a, B, N = { HumanoidRootPart = true, Camera = true, ViewmodelLight = true, MuzzlePart = true },
+                { SurfaceGui = 1, BillboardGui = 1, Beam = 1, Trail = 1, Highlight = 1, PointLight = 1, SpotLight = 1,
+                    SurfaceLight = 1, Smoke = 1, Fire = 1, Sparkles = 1, ParticleEmitter = 2, Decal = 3 },
+                { Shirt = "ShirtTemplate", Pants = "PantsTemplate" }, { WeaponModel = true, WeaponAttachments = true }
+            local I = NumberSequence.new(1)
+            local E, d, w = weak(), weak(), weak()
+            local r, Z, X, q = weak(), {}, {}, nil
+            local U, z = true, 0
+            local S = trim
+local function j(T,J)local f=T.Name;
+if f=="Left Arm"then return true;
+elseif  f=="Right Arm"then return true;
+elseif  f=="Glove"then return true;
+elseif  f=="Sleeve"then return true;
+end;
+local k=T.Parent;
+while k and k~=J do
+    f=k.Name;
+    if f=="Left Arm"then return true;
+elseif  f=="Right Arm"then return true;
+elseif  f=="Arms"then return true;
+end;
+k=k.Parent;
+end;
+return false;
+end;
+local function T(J,f)local k=J.Parent;
+while k and k~=f do
+    if N[k.Name]then
+        if k.Parent==f then
+            return true;
+        end;
+    end;
+    k=k.Parent;
+end;
+return false;
+end;
+local function N()local J=i.CurrentCamera;
+if J~=q then
+    for i=#X,1,-1 do
+        X[i]:Disconnect();
+        X[i]=nil;
+    end;
+    q,U=J,true;
+    if J then
+        local function i()U=true;
+    end;
+    X[1]=J.ChildAdded:Connect(i);
+    X[2]=J.ChildRemoved:Connect(i);
+end;
+end;
+if U then
+    U=false;
+    local i=0;
+    if J then
+        local f=J:GetChildren();
+        for J=1,#f,1 do
+            local k=f[J];
+            if k:IsA("Model")then
+                i+=1;
+                Z[i]=k;
+            else
+            end;
+        end;
+    else
+    end;
+    S(Z,i);
+end;
+return Z;
+end;
+local function i(J,f)local k,g=r[J];
+if k then
+    g=k;
+else
+    g={parts={},texs={},arms={},vis={},cloth={},dirty=true};
+    r[J]=g;
+    local function k()g.dirty=true;
+end;
+g.added=J.DescendantAdded:Connect(k);
+g.gone=J.DescendantRemoving:Connect(k);
+end;
+if g.dirty then
+    g.dirty=false;
+    g.arm_tops=nil;
+    g.tool_tops=nil;
+    local k,Q,c,H,_=g.parts,g.texs,g.arms,g.vis,g.cloth;
+    b(c);
+    local b,s,F,v,u=J:GetDescendants(),0,0,0,0;
+    for V=1,#b,1 do
+        local e=b[V];
+        if not(f)then
+            if T(e,J)then
+                continue;
+            end;
+        end;
+        if e:IsA("BasePart")then
+            V=e.Name;
+            if f then
+                if h[V]then
+                else
+                    s+=1;
+                    k[s]=e;
+                    c[e]=j(e,J);
+                end;
+            else
+                if V~="HumanoidRootPart"then if V~="CameraPart"then local j=s+1;
+                k[j]=e;
+                s=j;
+            else
+            end;
+        else
+        end;
+    end;
+else
+    if e:IsA("Texture")then
+        F+=1;
+        Q[F]=e;
+    else
+        if f then
+            if a[e.ClassName]then
+                v+=1;
+                H[v]=e;
+            else
+            end;
+        else
+            if e.ClassName=="Decal"then v+=1;
+            H[v]=e;
+        else
+            if B[e.ClassName]then
+                u+=1;
+                _[u]=e;
+            else
+            end;
+        end;
+    end;
+end;
+end;
+end;
+S(k,s);
+S(Q,F);
+S(H,v);
+S(_,u);
+end;
+return g;
+end;
+local function j()for h,b in r,nil,nil do
+    if not(h.Parent)then
+        if b.added then
+            b.added:Disconnect();
+        end;
+        if b.gone then
+            b.gone:Disconnect();
+        end;
+        r[h]=nil;
+    end;
+end;
+end;
+local function T(J,f)local k=E[J];
+if k then
+    k.gen=f;
+else
+    E[J]={t=J.Transparency,gen=f};
+end;
+if J.Transparency~=1 then
+    J.Transparency=1;
+end;
+end;
+local function J(f)local k=E[f];
+if not(k)then
+    return;
+end;
+E[f]=nil;
+if f.Parent then
+    f.Transparency=k.t;
+end;
+end;
+local function f(k,g)local Q=d[k];
+if Q then
+    Q.gen=g;
+else
+    d[k]={t=k.Transparency,gen=g};
+end;
+if k.Transparency<1 then
+    k.Transparency=1;
+end;
+end;
+local function k(g)local Q=d[g];
+if not(Q)then
+    return;
+end;
+d[g]=nil;
+if g.Parent then
+    g.Transparency=Q.t;
+end;
+end;
+local function g(Q,c)local H=a[Q.ClassName];
+if not(H)then
+    return;
+end;
+local a=w[Q];
+if a then
+    a.gen=c;
+else
+    a={k=H,gen=c};
+    if H==3 then
+        a.t=Q.Transparency;
+    else
+        a.e=Q.Enabled;
+        if H==2 then
+            a.t=Q.Transparency;
+        end;
+    end;
+    w[Q]=a;
+end;
+if H==3 then
+    if Q.Transparency<1 then
+        Q.Transparency=1;
+    end;
+else
+    if Q.Enabled then
+        Q.Enabled=false;
+    end;
+    if H==2 then
+        if Q.Transparency~=I then
+            Q.Transparency=I;
+        end;
+    end;
+end;
+end;
+local function a(I)local Q=w[I];
+if not(Q)then
+    return;
+end;
+w[I]=nil;
+if not(I.Parent)then
+    return;
+end;
+if Q.k==3 then
+    I.Transparency=Q.t;
+else
+    if Q.k==2 then
+        I.Transparency=Q.t;
+    end;
+    I.Enabled=Q.e;
+end;
+end;
+
+            local function sync() -- the third person branch of shitaro's chams sync
+                local on = settings.third
+                if not on and next(E) == nil and next(d) == nil and next(w) == nil then return end
+                local list = N()
+                z += 1
+                local generation = z
+                if on then
+                    for _, model in list do
+                        local scanned = i(model, true)
+                        for _, part in scanned.parts do T(part, generation) end
+                        for _, texture in scanned.texs do f(texture, generation) end
+                        for _, effect in scanned.vis do g(effect, generation) end
                     end
-                    return flash(model, name, ...)
-                end)
-                undoFlash = function() setter(shoot, index, flash) end
-                return
+                end
+                for part, saved in E do if saved.gen ~= generation then J(part) end end
+                for texture, saved in d do if saved.gen ~= generation then k(texture) end end
+                for effect, saved in w do if saved.gen ~= generation then a(effect) end end
+                j()
             end
-        end
-        error("shoot has no flash upvalue")
-    end)
-    if not flashOk then warn("[NoirThird] muzzle flash:", flashErr) end
-
-    local undoTracer = nil
-    local tracerOk, tracerErr = pcall(function()
-        local trace = library("Components", "Common", "VFXLibary", "CreateTracer") -- OK: used by shitaro
-        local weapon = library("Components", "Weapon")
-        local shoot = type(weapon) == "table" and rawget(weapon, "shoot")
-        local getter = getupvalues or debug.getupvalues
-        local setter = setupvalue or debug.setupvalue
-        if type(trace) ~= "function" or type(shoot) ~= "function" then error("tracer module not found") end
-        for index, value in getter(shoot) do
-            if value == trace then
-                setter(shoot, index, function(first, origin, ...)
-                    local part = muzzle()
-                    return trace(first, part and part.Position or origin, ...)
-                end)
-                undoTracer = function() setter(shoot, index, trace) end
-                return
+            local function restore()
+                for part in E do J(part) end
+                for texture in d do k(texture) end
+                for effect in w do a(effect) end
+                for index = #X, 1, -1 do X[index]:Disconnect(); X[index] = nil end
+                for model, saved in r do
+                    if saved.added then saved.added:Disconnect() end
+                    if saved.gone then saved.gone:Disconnect() end
+                    r[model] = nil
+                end
+                q, U = nil, true
             end
-        end
-        error("shoot has no tracer upvalue")
-    end)
-    if not tracerOk then warn("[NoirThird] tracer:", tracerErr) end
+            return sync, restore
+        end)()
 
-    globals.NoirThird = {
-        muzzle = muzzle,
-        unload = function()
-            if undoFlash then pcall(undoFlash) end
-            if undoTracer then pcall(undoTracer) end
-            connection:Disconnect()
-            if revert then revert() end
-            undress()
-            if shownOn then camera(false) end
-            globals.NoirThird = nil
-        end,
-    }
+        -- ---------- shitaro: bullet tracers start at the third person muzzle and end at the real hit ----------
+        local shot = (function()
+            local S, K, j = modules, supervisor, services
+            local t, G, M, a = third, { tracers = false }, math.abs, nil
+            local i = { items = {}, head = 1, tail = 0 }
+            function i:count() return self.tail - self.head + 1 end
+            function i:peek() return self.items[self.head] end
+            function i:push(item)
+                self.tail += 1
+                self.items[self.tail] = item
+            end
+            function i:shift()
+                if self.head > self.tail then return end
+                self:remove(self.head)
+            end
+            function i:remove(index)
+                table.remove(self.items, index)
+                self.tail -= 1
+            end
+            local T, E, o, d
+local function O(p)while true do
+    local A=i:peek();
+    if A then
+        if p-A.time<=0.75 then
+            break;
+        end;
+    else
+        break;
+    end;
+    i:shift();
+end;
+while i:count()>64 do
+    i:shift();
+end;
+end;
+local function p(A,a)O((os.clock()));
+local B=i.items;
+for I=i.head,i.tail,1 do
+    local P=B[I].packet;
+    if type(P)=="table"then if type(P.Distance)=="number"then if typeof(P.Direction)=="Vector3"then if M(P.Distance-A)<=0.001 then
+        if(P.Direction-a).Magnitude<=1.0E-5 then
+            i:remove(I);
+            return P;
+        end;
+    end;
+end;
+end;
+end;
+end;
+return nil;
+end;
+local function Y(x,N)local I=x.Hits;
+if type(I)~="table"then return nil,nil;
+end;
+local P;
+for r=#I,1,-1 do
+    local L=I[r];
+    if L and typeof(L.Position)=="Vector3"then P=L.Position;
+    break;
+end;
+end;
+P=P or(if typeof(x.Origin)=="Vector3"then if typeof(x.Direction)=="Vector3"then if type(x.Distance)=="number"then if x.Distance>0 then
+    x.Origin+x.Direction*x.Distance
+else
+    P
+else
+    P
+else
+    P
+else
+    P);
+    if not(P)then
+        return nil,nil;
+    end;
+    I=P-N;
+    N=I.Magnitude;
+    if N<0.05 then
+        return nil,nil;
+    end;
+    return N,I/N;
+end;
+local x;
+do
+    local N=S.tracer_fx;
+    if type(N)=="function"then local function I(P,r,L,...)if t.on()then
+        local X=t.muzzle();
+        r=if X then
+            X.Position
+        else
+            r;
+        else
+        end;
+        if typeof(P)=="number"then if P>0 then
+            if typeof(r)=="Vector3"then if typeof(L)=="Vector3"then if M(L.Magnitude-1)<=0.02 then
+                local M=p(P,L);
+                if M then
+                    if G.tracers then
+                        pcall(a,r,M);
+                    end;
+                    local p,a=Y(M,r);
+                    if p then
+                        if a then
+                            return N(p,r,a,...);
+                        end;
+                    end;
+                end;
+            end;
+        end;
+    end;
+end;
+end;
+return N(P,r,L,...);
+end;
+T=S.weapon;
+E=type(T)=="table"and rawget(T,"shoot")or nil;
+if type(E)=="function"and type(j.getups)=="function"then o,d=pcall(j.getups,E);
+if o and type(d)=="table"then for o,Y in d,nil,nil do
+    if Y==N then
+        if K.upvalue(E,o,I)then
+            x=E;
+        else
+        end;
+        break;
+    end;
+end;
+else
+end;
+else
+end;
+else
+end;
+end;
+
+            return function(packet) -- called with every bullet packet the game creates
+                if x and t.on() then
+                    O(os.clock())
+                    if type(packet) == "table" and typeof(packet.Origin) == "Vector3" and typeof(packet.Direction) == "Vector3"
+                        and type(packet.Distance) == "number" and packet.Distance > 0 then
+                        i:push({ packet = packet, time = os.clock() })
+                    end
+                end
+            end
+        end)()
+
+        local heartbeat = RunService.Heartbeat:Connect(function()
+            local good, err = pcall(third.step)
+            if not good then warn("[NoirThird]", err) end
+        end)
+        local binding = "NoirThirdHands"
+        RunService:BindToRenderStep(binding, Enum.RenderPriority.Last.Value + 1, syncViewmodel)
+
+        globals.NoirThird = {
+            shot = shot,
+            muzzle = function(name) return third.muzzle(name) end,
+            unload = function()
+                heartbeat:Disconnect()
+                RunService:UnbindFromRenderStep(binding)
+                restoreViewmodel()
+                for index = #undo, 1, -1 do pcall(undo[index]) end
+                for _, item in adopted do
+                    if type(item) == "function" then pcall(item) end
+                end
+                globals.NoirThird = nil
+            end,
+        }
+    end
+    install()
 end
 -- ===== end of Noir Third Person =====
 
