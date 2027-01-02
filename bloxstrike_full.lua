@@ -3382,10 +3382,11 @@ do
             local kind, model, skin = fields()
             local weapon = draft[model] or "Stock"
             local names = { "Stock" }
-            local good, all = pcall(api.read, weapon)
-            if good and type(all) == "table" then
-                names = all[1] or names
-                images[skin] = all[2] or {}
+            -- api.read returns TWO values: pcall delivers them as (good, names, images)
+            local good, readNames, readImages = pcall(api.read, weapon)
+            if good and type(readNames) == "table" then
+                names = readNames
+                images[skin] = type(readImages) == "table" and readImages or {}
             end
             local query = string.lower(catalogSearch.Text)
             for _, name in names do
